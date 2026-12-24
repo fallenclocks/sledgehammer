@@ -3,6 +3,7 @@
 //! that work their names out are part of it.
 
 use iced_x86::code_asm::*;
+use iced_x86::{Code as Op, Instruction, MemoryOperand, Register};
 use sledgehammer_emu::frozen::types::{find, Code, Field, Function, Member, Shape, TypeList};
 use sledgehammer_emu::frozen::{Region, Source, World};
 use sledgehammer_scan::testing::{
@@ -31,25 +32,28 @@ const STYLE: Style = Style {
     texts: true,
 };
 
-// A type: class table, size, list of fields, name, parent, list of functions.
+// A type: class table, size, list of fields, name, parent, list of functions, and the type
+// that was made before it.
 const TYPE_SIZE: u64 = 0x08;
 const TYPE_FIELDS: u64 = 0x10;
 const TYPE_NAME: u64 = 0x28;
 const TYPE_PARENT: u64 = 0x30;
 const TYPE_FUNCTIONS: u64 = 0x38;
-// A field: name, offset, flags, type, kind, number.
-const FIELD_OFFSET: u64 = 0x08;
-const FIELD_FLAGS: u64 = 0x0C;
+const TYPE_BEFORE: u64 = 0x50;
+// A field: name, number, offset, type, kind, flags.
+const FIELD_NUMBER: u64 = 0x08;
+const FIELD_OFFSET: u64 = 0x0C;
 const FIELD_OWNER: u64 = 0x10;
 const FIELD_KIND: u64 = 0x18;
-const FIELD_NUMBER: u64 = 0x20;
+const FIELD_FLAGS: u64 = 0x20;
 /// Among the flags: the value stands in a block of its own.
 const APART: u32 = 1 << 3;
-// A function: name, number, list of parameters, result, type.
+// A function: name, number, list of parameters, list of what it keeps, type, result.
 const FUNCTION_NUMBER: u64 = 0x08;
 const FUNCTION_TAKES: u64 = 0x10;
-const FUNCTION_RESULT: u64 = 0x28;
-const FUNCTION_OWNER: u64 = 0x30;
+const FUNCTION_KEEPS: u64 = 0x20;
+const FUNCTION_OWNER: u64 = 0x38;
+const FUNCTION_RESULT: u64 = 0x40;
 
 struct Game {
     image: Vec<u8>,
@@ -150,8 +154,10 @@ impl Builder {
 
     /// What stands for a name in a record.
     fn name(&mut self, text: &str) -> u64 {
-        let at = self.space(text.len() + 1);
+        // What stands before a text may look like a letter.
+        let at = self.space(text.len() + 2) + 1;
         if self.style.texts {
+            self.put(at - 1, b"!");
             self.put(at, text.as_bytes());
         }
         if self.style.hashed {
@@ -184,11 +190,19 @@ impl Builder {
     }
 }
 
+/// `lea register, [rip + the distance to address]`.
+fn load_address(register: Register, address: u64) -> Instruction {
+    let place = MemoryOperand::with_base_displ(Register::RIP, address as i64);
+    Instruction::with2(Op::Lea_r64_m, register, place).unwrap()
+}
+
 /// The addresses that the tests compare with.
 struct Key {
     fighter: u64,
     lamp: u64,
     get_armor: u64,
+    /// The class table of a type that no object in memory has.
+    ghosts: u64,
 }
 
 /// Builds the game.
@@ -211,11 +225,15 @@ fn game(style: Style) -> (Game, Key) {
         at
     };
     let whole = plain(&mut b, "Uint32", 4);
-    let decimal = plain(&mut b, "Float", 4);
+    // This one does not say how large it is.
+    let decimal = plain(&mut b, "Float", 0);
     let truth = plain(&mut b, "Bool", 1);
     let handle = plain(&mut b, "handle:Lungs", 8);
-    let new_type = |b: &mut Builder, text: &str, size: u32, parent: u64| {
+    let mut before = 0;
+    let mut new_type = |b: &mut Builder, text: &str, size: u32, parent: u64| {
         let at = b.space(0x60);
+        b.put_u64(at + TYPE_BEFORE, before);
+        before = at;
         b.put_u64(at, of_types);
         b.put_u32(at + TYPE_SIZE, size);
         let name = b.name(text);
@@ -226,11 +244,19 @@ fn game(style: Style) -> (Game, Key) {
     let place = new_type(&mut b, "Place", 8, 0);
     let thing = new_type(&mut b, "Thing", 0x18, 0);
     let fighter = new_type(&mut b, "Fighter", 0x50, thing);
-    let door = new_type(&mut b, "Door", 0x28, thing);
+    // Nothing but its name, and no object of its own.
+    let opening = new_type(&mut b, "Opening", 0x18, thing);
+    let door = new_type(&mut b, "Door", 0x28, opening);
+    let ghost = new_type(&mut b, "Ghost", 0x20, thing);
     let script = new_type(&mut b, "Script", 0x28, thing);
     let lamp = new_type(&mut b, "Lamp", 0x28, script);
     let places = new_type(&mut b, "array:Place", 0x10, 0);
     b.put_u64(places + TYPE_FIELDS, place);
+    // A reference has other things where a type has the size of its objects.
+    let reference = new_type(&mut b, "handle:Door", 0x2500_0000, 0);
+    let size = b.function(&|a| a.mov(eax, 8));
+    let of_references = b.table(&[destroy, name, size]);
+    b.put_u64(reference, of_references);
 
     let field = |b: &mut Builder, owner: u64, i: usize, (text, offset, kind, flags)| {
         let at = b.space(0x28);
@@ -240,7 +266,7 @@ fn game(style: Style) -> (Game, Key) {
         b.put_u32(at + FIELD_FLAGS, flags);
         b.put_u64(at + FIELD_OWNER, owner);
         b.put_u64(at + FIELD_KIND, kind);
-        b.put_u32(at + FIELD_NUMBER, i as u32);
+        b.put_u32(at + FIELD_NUMBER, i as u32 + 1);
         at
     };
     let shades: Vec<String> = (0..20).map(|i| format!("shade{i}")).collect();
@@ -274,6 +300,10 @@ fn game(style: Style) -> (Game, Key) {
                 ("lock", 0x1C, whole, 4),
                 ("key", 0x20, whole, 1),
             ],
+        ),
+        (
+            ghost,
+            vec![("fear", 0x18, whole, 1), ("seen", 0x1C, truth, 1)],
         ),
         (lamp, shades),
     ] {
@@ -315,6 +345,42 @@ fn game(style: Style) -> (Game, Key) {
         a.setne(al)?;
         a.mov(byte_ptr(r8), al)
     });
+    let is_awake = b.function(&|a| {
+        next(a)?;
+        a.cmp(byte_ptr(rcx + 0x35), 0)?;
+        a.setne(al)?;
+        a.mov(byte_ptr(r8), al)
+    });
+    // Nothing without lungs, and otherwise worked out from what they hold.
+    let get_breath_left = b.function(&|a| {
+        let mut none = a.create_label();
+        next(a)?;
+        a.xor(eax, eax)?;
+        a.mov(rcx, qword_ptr(rcx + 0x38))?;
+        a.test(rcx, rcx)?;
+        a.je(none)?;
+        a.mov(eax, 0x5060_7080)?;
+        a.sub(eax, dword_ptr(rcx + 0x1C))?;
+        a.set_label(&mut none)?;
+        answer(a)
+    });
+    // The armor times a factor, which is 1 for everybody.
+    let get_full_armor = b.function(&|a| {
+        next(a)?;
+        a.movzx(edx, byte_ptr(rcx + 0x36))?;
+        a.mov(eax, dword_ptr(rcx + 0x30))?;
+        a.imul_2(eax, edx)?;
+        answer(a)
+    });
+    // Two lungs, unless there are none.
+    let count_lungs = b.function(&|a| {
+        next(a)?;
+        a.mov(edx, 2)?;
+        a.xor(eax, eax)?;
+        a.cmp(qword_ptr(rcx + 0x38), 0)?;
+        a.cmovne(eax, edx)?;
+        answer(a)
+    });
     let get_level_left = b.function(&|a| {
         next(a)?;
         a.mov(eax, 100)?;
@@ -324,6 +390,8 @@ fn game(style: Style) -> (Game, Key) {
     let get_lungs = b.function(&|a| {
         next(a)?;
         a.mov(rax, qword_ptr(rcx + 0x38))?;
+        // Counts who refers to them.
+        a.inc(dword_ptr(rax))?;
         a.mov(qword_ptr(r8), rax)
     });
     let get_spot = b.function(&|a| {
@@ -342,16 +410,24 @@ fn game(style: Style) -> (Game, Key) {
         get_level_left,
         get_lungs,
         get_spot,
+        is_awake,
+        get_breath_left,
+        count_lungs,
+        get_full_armor,
     ];
     for (i, native) in (1..).zip(natives) {
         b.data.put_u64(0x100 + i * 8, native);
     }
     let function =
         |b: &mut Builder, owner, (text, number, result, takes): (&str, u32, u64, u64)| {
-            let at = b.space(0x40);
+            let at = b.space(0x50);
             let name = b.name(text);
             b.put_u64(at, name);
             b.put_u32(at + FUNCTION_NUMBER, number);
+            if text == "OnUse" {
+                let kept = field(b, 0, 0, ("i", 0, whole, 0));
+                b.list(at + FUNCTION_KEEPS, &[kept]);
+            }
             if takes != 0 {
                 let parameter = field(b, 0, 0, ("amount", 0, takes, 0));
                 b.list(at + FUNCTION_TAKES, &[parameter]);
@@ -363,8 +439,12 @@ fn game(style: Style) -> (Game, Key) {
             b.put_u64(at + FUNCTION_OWNER, owner);
             at
         };
+    // More functions than fields, on a list that is made in the same way.
+    let events: Vec<String> = (0..40).map(|i| format!("Event{i}")).collect();
+    let events = events.iter().map(|name| (name.as_str(), 0, 0, 0));
+    let of_things = [("GetSeven", 1, whole, 0), ("OnUse", 0, 0, 0)];
     for (owner, functions) in [
-        (thing, vec![("GetSeven", 1, whole, 0), ("OnUse", 0, 0, 0)]),
+        (thing, of_things.into_iter().chain(events).collect()),
         (
             fighter,
             vec![
@@ -375,6 +455,10 @@ fn game(style: Style) -> (Game, Key) {
                 ("GetLevelLeft", 6, whole, 0),
                 ("GetLungs", 7, handle, 0),
                 ("GetSpot", 8, place, 0),
+                ("IsAwake", 9, truth, 0),
+                ("GetBreathLeft", 10, whole, 0),
+                ("CountLungs", 11, whole, 0),
+                ("GetFullArmor", 12, whole, 0),
             ],
         ),
     ] {
@@ -396,6 +480,19 @@ fn game(style: Style) -> (Game, Key) {
     let native = b.function(&|a| a.mov(rax, script));
     let own = b.function(&|a| a.mov(rax, qword_ptr(rcx + 0x18)));
     let scripts = b.table(&[nothing, native, own]);
+    // No object of these two is in memory: only the code that makes them knows the table.
+    let native = b.function(&|a| a.mov(rax, ghost));
+    let ghosts = b.table(&[nothing, native, native]);
+    b.function(&|a| {
+        a.add_instruction(load_address(Register::RAX, ghosts))?;
+        a.mov(qword_ptr(rcx), rax)
+    });
+    let native = b.function(&|a| a.mov(rax, reference));
+    let references = b.table(&[nothing, native, native]);
+    b.function(&|a| {
+        a.add_instruction(load_address(Register::R9, references))?;
+        a.mov(qword_ptr(rcx), r9)
+    });
     let mut first_fighter = 0;
     let mut first_lamp = 0;
     for i in 0..24u32 {
@@ -408,12 +505,13 @@ fn game(style: Style) -> (Game, Key) {
             first_fighter = if i == 1 { at } else { first_fighter };
             let lungs = b.space(0x20);
             b.put(lungs + 0x18, &(20.5 + i as f32).to_le_bytes());
+            b.put_u32(lungs + 0x1C, 30 + i);
             b.put(at + 0x18, &(87.0 - i as f32).to_le_bytes());
             b.put_u32(at + 0x1C, 3 + i);
             b.put_u32(at + 0x28, 0x4000_0000 + i);
             b.put_u32(at + 0x2C, 0x4100_0000 + i);
             b.put_u32(at + 0x30, 40 + i);
-            b.put(at + 0x34, &[i as u8]);
+            b.put(at + 0x34, &[i as u8, u8::from(i % 8 == 1), 1]);
             b.put_u64(at + 0x38, lungs);
         }
         if table == scripts {
@@ -457,6 +555,7 @@ fn game(style: Style) -> (Game, Key) {
         fighter: first_fighter,
         lamp: first_lamp,
         get_armor,
+        ghosts,
     };
     (game, key)
 }
@@ -502,8 +601,11 @@ const STYLES: [Style; 3] = [
 #[test]
 fn types_and_fields_are_found_however_they_are_laid_out() {
     for style in STYLES {
-        let (list, _) = read(style);
-        assert_eq!(list.types.len(), 6, "{style:?}");
+        let (list, key) = read(style);
+        let ghost = list.tables.get(&key.ghosts).map(|of| list.name(*of));
+        assert_eq!(ghost, Some("Ghost"));
+        let names: Vec<&str> = list.types.values().map(|t| t.name.as_str()).collect();
+        assert_eq!(names.len(), 8, "{style:?} {names:?}");
         for (name, wanted) in [
             ("Place", "Place 8 x@0:Float y@4:Float"),
             ("Thing", "Thing 18 serial@8:Uint32 x@c:Float y@10:Float"),
@@ -514,8 +616,10 @@ fn types_and_fields_are_found_however_they_are_laid_out() {
             ),
             (
                 "Door",
-                "Door<Thing 28 open@18:Bool lock@1c:Uint32 key@20:Uint32",
+                "Door<Opening<Thing 28 open@18:Bool lock@1c:Uint32 key@20:Uint32",
             ),
+            ("Opening", "Opening<Thing 18 "),
+            ("Ghost", "Ghost<Thing 20 fear@18:Uint32 seen@1c:Bool"),
             ("Script", "Script<Thing 28 "),
         ] {
             assert_eq!(describe(&list, name), wanted, "{style:?}");
@@ -572,6 +676,7 @@ fn kinds_tell_their_name_and_size_and_what_they_hold() {
             ("Float", 4, ""),
             ("Uint32", 4, ""),
             ("array:Place", 16, "Place"),
+            ("handle:Door", 8, ""),
             ("handle:Lungs", 8, ""),
         ]
     );
@@ -581,7 +686,7 @@ fn kinds_tell_their_name_and_size_and_what_they_hold() {
 fn functions_have_their_names_and_their_native_code() {
     for style in STYLES {
         let (list, key) = read(style);
-        assert_eq!(list.functions.len(), 9);
+        assert_eq!(list.functions.len(), 53);
         assert_eq!(list.layout.functions, [TYPE_FUNCTIONS]);
         assert_eq!(list.layout.function_parameters, Some(FUNCTION_TAKES));
         assert_eq!(list.layout.function_result, Some(FUNCTION_RESULT));
@@ -623,8 +728,12 @@ fn members_that_only_functions_name_are_found() {
     assert_eq!(member("GetLungs"), wanted(&[], 0x38, 8, true));
     assert_eq!(member("GetSpot"), wanted(&[], 0x28, 8, true));
     assert_eq!(member("IsMarked"), wanted(&[], 0x34, 1, false));
+    assert_eq!(member("IsAwake"), wanted(&[], 0x35, 1, true));
+    assert_eq!(member("GetBreathLeft"), wanted(&[0x38], 0x1C, 4, false));
     assert_eq!(member("GetLevelLeft"), wanted(&[], 0x1C, 4, false));
+    assert_eq!(member("GetFullArmor"), wanted(&[], 0x30, 4, false));
     assert_eq!(member("GetSeven"), None);
+    assert_eq!(member("CountLungs"), None);
     assert_eq!(member("SetArmor"), None, "it was not called");
 }
 
@@ -648,12 +757,14 @@ fn an_address_is_named() {
         (0x2C, "spot.y", "Float"),
         (0x30, "GetArmor()", ""),
         (0x34, "IsMarked()", ""),
-        (0x36, "", ""),
+        (0x37, "", ""),
     ] {
         let place = name(fighter + u64::from(offset));
         assert_eq!(place, Some(("Fighter", offset, text.to_owned(), kind)));
     }
-    assert_eq!(name(key.lamp + 8).map(|p| p.0), Some("Lamp"));
+    // What a script's object keeps in a block of its own is not in the object.
+    let serial = Some(("Lamp", 8, "serial".to_owned(), "Uint32"));
+    assert_eq!(name(key.lamp + 8), serial);
     assert_eq!(name(fighter + 0x50), None);
     assert_eq!(name(THREAD), None);
 }

@@ -191,8 +191,13 @@ impl Records<'_> {
         while let Some(at) = open.pop() {
             let mut next = Vec::new();
             if self.types.contains(&at) {
+                // What a type extends is a type, whether or not it has fields of its own.
                 let parent = self.layout.parent.and_then(|p| self.world.u64(at + p));
-                next.extend(parent);
+                let parent = parent.filter(|p| is_object(self.world, *p));
+                if let Some(parent) = parent.filter(|p| self.types.insert(*p)) {
+                    self.kinds.remove(&parent);
+                    open.push(parent);
+                }
                 let kinds = self.elements(at).into_iter();
                 next.extend(kinds.filter_map(|e| self.world.u64(e + self.layout.field_kind)));
             } else {
@@ -569,7 +574,7 @@ fn describe(
     objects: Vec<(u64, u64)>,
 ) -> TypeList {
     let world = records.world;
-    let fields: BTreeMap<u64, Vec<u64>> = records
+    let mut fields: BTreeMap<u64, Vec<u64>> = records
         .types
         .iter()
         .map(|of| (*of, records.elements(*of)))
@@ -591,14 +596,35 @@ fn describe(
     records.layout.size = size_at;
     records.layout.field_apart = apart;
 
-    // The function that tells the size of a type tells that of every kind.
-    let known: Vec<(u64, u64)> = records
-        .types
+    // The function that tells the size of a type tells that of every kind. It also tells
+    // types from other records that an object may answer with.
+    let known: Vec<(u64, u64)> = fields
         .iter()
-        .map(|of| (*of, u64::from(size(*of))))
+        .filter(|(_, list)| !list.is_empty())
+        .map(|(of, _)| (*of, u64::from(size(*of))))
         .filter(|(_, size)| *size > 0)
         .collect();
     functions.size = function_that_tells(world, &known, u64::from(u32::MAX));
+    let empty: Vec<u64> = fields
+        .iter()
+        .filter(|(_, list)| list.is_empty())
+        .map(|(of, _)| *of)
+        .collect();
+    let told = functions.ask(world, &empty);
+    let others = empty.iter().zip(told);
+    let others: Vec<u64> = others
+        .filter(|(of, (_, told))| functions.size.is_some() && *told != size(**of))
+        .map(|(of, _)| *of)
+        .collect();
+    for of in others {
+        fields.remove(&of);
+        records.types.remove(&of);
+        records.kinds.insert(of);
+    }
+    let mut tables = tables;
+    tables.retain(|_, of| records.types.contains(of));
+    let mut objects = objects;
+    objects.retain(|o| records.types.contains(&o.1));
     let kinds: Vec<u64> = records.kinds.iter().copied().collect();
     let sizes = functions.ask(world, &kinds);
     let layout = &records.layout;

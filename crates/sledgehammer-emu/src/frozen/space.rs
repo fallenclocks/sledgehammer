@@ -13,6 +13,8 @@ const HEAP_LEN: u64 = 1 << 30;
 const STACK_LEN: u64 = 4 << 20;
 /// Bytes of one copied block that are noted as read.
 const MAX_NOTED: u64 = 256;
+/// Pages kept for the next run.
+const MAX_SPARE: usize = 1024;
 /// Entries of the page cache.
 const CACHED: usize = 4096;
 
@@ -84,7 +86,10 @@ impl<'w> Space<'w> {
     pub fn reset(&mut self) {
         for (page, bytes) in self.own.drain(..) {
             self.cache[page as usize % CACHED] = (u64::MAX, Seen::Nothing);
-            self.spare.push(bytes);
+            // One run that fills a huge block must not hold on to memory for all others.
+            if self.spare.len() < MAX_SPARE {
+                self.spare.push(bytes);
+            }
         }
         self.index.clear();
         self.allocated = 0;

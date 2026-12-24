@@ -103,56 +103,18 @@ fn member(
     if answer.wrote == 0 || cells.len() > MAX_CELLS {
         return None;
     }
-    let budget = answer.steps * 4 + 1_000;
-    // Bytes of the answer that are copies, by where its first byte would come from.
-    let mut copies: BTreeMap<u64, u64> = BTreeMap::new();
-    let mut shapers: Vec<(u64, u64)> = Vec::new();
-    for &(at, len) in &cells {
-        let len = usize::from(len).min(16);
-        let mut old = [0; 16];
-        if !world.read(at, &mut old[..len]) {
-            continue;
-        }
-        let tries: Vec<(Vec<u8>, Answer)> = changes(&old[..len])
-            .into_iter()
-            .filter_map(|new| {
-                let changed = asker.native(code, object.0, budget, &[(at, &new)])?;
-                Some((new, changed))
-            })
-            .collect();
-        let differs = |changed: &Answer| changed.bytes[..size] != answer.bytes[..size];
-        if tries.iter().any(|(_, changed)| differs(changed)) {
-            shapers.push((at, len as u64));
-        }
-        if let Some((base, bits)) = copy(&answer, &tries, at, size) {
-            *copies.entry(base).or_default() |= bits;
-        }
-    }
-    let whole = size as u32;
-    let straight = copies
-        .iter()
-        .map(|(base, bits)| (bits.trailing_ones().min(whole), *base))
-        .max_by_key(|(bytes, base)| (*bytes, std::cmp::Reverse(*base)))
-        .filter(|(bytes, _)| *bytes == whole || *bytes >= 8);
-    let (from, len, exact) = match straight.or_else(|| handle(world, &answer, &cells, size)) {
-        Some((bytes, base)) => (base, bytes, true),
-        None => {
-            // A function that finds no pointer where one was returns nothing.
-            let leads = |cell: &(u64, u64)| {
-                let Some(to) = world.u64(cell.0).filter(|_| cell.1 == 8) else {
-                    return false;
-                };
-                let block = to..to.saturating_add(MAX_MEMBER);
-                shapers.iter().any(|c| c != cell && block.contains(&c.0))
-            };
-            let shapers: Vec<&(u64, u64)> = shapers.iter().filter(|c| !leads(c)).collect();
-            let from = shapers.iter().map(|c| c.0).min()?;
-            let to = shapers.iter().map(|c| c.0 + c.1).max()?;
-            if to - from > 8 {
-                return None;
-            }
-            (from, (to - from) as u32, false)
-        }
+    let (copied, shapers) = change_each(world, asker, code, object.0, size, &answer, &cells);
+    let (from, len, exact) = if let Some((from, len)) = copied {
+        // Two members make this answer when a change of the other one changes it too, and
+        // does not only empty it.
+        let part = from..from + u64::from(len);
+        let other = |s: &Shaper| s.mixes && !s.is_pointer(world) && !part.contains(&s.at);
+        (from, len, !shapers.iter().any(other))
+    } else if let Some(at) = handle(world, &answer, &cells, size) {
+        (at, 8, true)
+    } else {
+        let (from, len) = worked_out(world, &shapers, size)?;
+        (from, len, false)
     };
     let (through, offset) = way(world, &cells, object, from)?;
     Some(Member {
@@ -162,6 +124,98 @@ fn member(
         exact,
         objects: 0,
     })
+}
+
+/// A cell of the game's memory whose change changes the answer.
+struct Shaper {
+    at: u64,
+    len: u64,
+    /// Another value makes another answer, and not only an empty one.
+    mixes: bool,
+}
+
+impl Shaper {
+    fn is_pointer(&self, world: &World<'_>) -> bool {
+        let to = world.u64(self.at).filter(|_| self.len == 8);
+        to.is_some_and(|to| world.is_own_data(to))
+    }
+}
+
+/// Changes one cell after another and calls the function again. Returns the address and
+/// length of the member that the answer is a copy of, if it is one, and all cells that the
+/// answer depends on.
+fn change_each(
+    world: &World<'_>,
+    asker: &mut Asker<'_>,
+    code: u64,
+    object: u64,
+    size: usize,
+    answer: &Answer,
+    cells: &[(u64, u8)],
+) -> (Option<(u64, u32)>, Vec<Shaper>) {
+    let budget = answer.steps * 4 + 1_000;
+    // Bytes of the answer that are copies, by where its first byte would come from.
+    let mut copies: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut shapers = Vec::new();
+    for &(at, len) in cells {
+        let mut old = vec![0; usize::from(len)];
+        if !world.read(at, &mut old) {
+            continue;
+        }
+        let tries: Vec<(Vec<u8>, Answer)> = changes(&old)
+            .into_iter()
+            .filter_map(|new| {
+                let changed = asker.native(code, object, budget, &[(at, &new)])?;
+                Some((new, changed))
+            })
+            .collect();
+        let changed: Vec<&[u8]> = tries
+            .iter()
+            .map(|(_, changed)| &changed.bytes[..size])
+            .filter(|bytes| *bytes != &answer.bytes[..size])
+            .collect();
+        if !changed.is_empty() {
+            shapers.push(Shaper {
+                at,
+                len: u64::from(len),
+                mixes: changed.iter().any(|bytes| bytes.iter().any(|b| *b != 0)),
+            });
+        }
+        if let Some((base, bits)) = copy(answer, &tries, at, size) {
+            *copies.entry(base).or_default() |= bits;
+        }
+    }
+    let whole = size as u32;
+    let copied = copies
+        .into_iter()
+        .map(|(base, bits)| (bits.trailing_ones().min(whole), std::cmp::Reverse(base)))
+        .max()
+        .filter(|(bytes, _)| *bytes == whole || *bytes >= 8)
+        .map(|(bytes, base)| (base.0, bytes));
+    (copied, shapers)
+}
+
+/// The place that an answer was worked out from, when it is a single one.
+fn worked_out(world: &World<'_>, shapers: &[Shaper], size: usize) -> Option<(u64, u32)> {
+    // A function that finds no pointer where one was returns nothing.
+    let leads = |cell: &Shaper| {
+        let Some(to) = world.u64(cell.at).filter(|_| cell.len == 8) else {
+            return false;
+        };
+        let block = to..to.saturating_add(MAX_MEMBER);
+        shapers
+            .iter()
+            .any(|s| s.at != cell.at && block.contains(&s.at))
+    };
+    let shapers: Vec<&Shaper> = shapers.iter().filter(|s| !leads(s)).collect();
+    // A pointer alone makes a yes or no, such as whether there is a target. Any other
+    // answer comes from behind it.
+    if size > 1 && shapers.iter().all(|s| s.is_pointer(world)) {
+        return None;
+    }
+    let from = shapers.iter().map(|s| s.at).min()?;
+    let end = shapers.iter().map(|s| s.at + s.len).max()?;
+    (end - from <= 8).then_some((from, (end - from) as u32))
 }
 
 /// Other values for a cell: a neighbouring one, a far one whose bytes differ from each other
@@ -181,6 +235,11 @@ fn changes(old: &[u8]) -> Vec<Vec<u8>> {
 /// new bytes of the cell and what the function answered then: the address that the
 /// answer's first byte comes from, and which bytes of the answer show it.
 fn copy(before: &Answer, tries: &[(Vec<u8>, Answer)], at: u64, size: usize) -> Option<(u64, u64)> {
+    // Emptying a pointer makes a function answer 0 whatever it is after, and 0 is what the
+    // pointer holds then.
+    if !tries.iter().any(|(new, _)| new.iter().any(|b| *b != 0)) {
+        return None;
+    }
     // A yes or no is often answered as 0 or 1 whatever the byte holds.
     let one = tries.first().is_some_and(|(new, _)| new.len() == 1);
     let tries = if one { &tries[..1] } else { tries };
@@ -201,12 +260,7 @@ fn copy(before: &Answer, tries: &[(Vec<u8>, Answer)], at: u64, size: usize) -> O
 
 /// An answer that is a pointer cannot be tried with other values, since the function
 /// follows it. It is long enough to be recognised as it stands.
-fn handle(
-    world: &World<'_>,
-    answer: &Answer,
-    cells: &[(u64, u8)],
-    size: usize,
-) -> Option<(u32, u64)> {
+fn handle(world: &World<'_>, answer: &Answer, cells: &[(u64, u8)], size: usize) -> Option<u64> {
     let value = u64::from_le_bytes(*answer.bytes.first_chunk()?);
     if size < 8 || !world.is_own_data(value) {
         return None;
@@ -216,7 +270,7 @@ fn handle(
         .filter(|(at, len)| *len >= 8 && world.u64(*at) == Some(value))
         .map(|cell| cell.0);
     let at = same.next()?;
-    same.next().is_none().then_some((8, at))
+    same.next().is_none().then_some(at)
 }
 
 /// The pointers that lead from the object to `to`, by their offsets, and the offset of `to`

@@ -101,7 +101,28 @@ pub(super) fn first_of_best(votes: &[(u64, usize)]) -> Option<u64> {
     votes.iter().find(|v| v.1 * 10 >= most * 9).map(|v| v.0)
 }
 
-/// Every class table that something in the game's memory points to.
+/// The addresses of class tables that the game's code takes, as the code that makes an
+/// object does.
+fn tables_in_code(world: &World<'_>) -> Vec<u64> {
+    let mut out = Vec::new();
+    for (section, bytes) in world.image().code_sections() {
+        let start = world.base + u64::from(section.virtual_address);
+        for (at, code) in (start..).zip(bytes.windows(7)) {
+            // lea register, [rip + distance]
+            if !matches!(code, [0x48 | 0x4C, 0x8D, ..]) || code[2] & 0xC7 != 0x05 {
+                continue;
+            }
+            let distance = i32::from_le_bytes([code[3], code[4], code[5], code[6]]);
+            let to = (at + 7).wrapping_add_signed(i64::from(distance));
+            if world.is_class_table(to) {
+                out.push(to);
+            }
+        }
+    }
+    out
+}
+
+/// Every class table that something in the game's memory points to, or its code.
 pub(super) fn class_tables(world: &World<'_>) -> Vec<u64> {
     let blocks = blocks(world);
     let parts = in_parallel(
@@ -118,6 +139,7 @@ pub(super) fn class_tables(world: &World<'_>) -> Vec<u64> {
         },
     );
     let mut out: Vec<u64> = parts.into_iter().flatten().collect();
+    out.extend(tables_in_code(world));
     out.sort_unstable();
     out.dedup();
     out
