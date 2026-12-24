@@ -329,6 +329,26 @@ impl Signature {
         }
     }
 
+    /// The instruction whose displacement a [`Self::FieldDisp`] or [`Self::FieldInsn`]
+    /// signature reads. `None` for other signatures and when it is not found on this image.
+    #[must_use]
+    pub fn field_site(&self, image: &PeImage<'_>) -> Option<Rva> {
+        let (offset, steps) = match self {
+            Self::FieldDisp { offset, .. } => (*offset, 0),
+            Self::FieldInsn {
+                offset, insn_index, ..
+            } => (*offset, *insn_index),
+            _ => return None,
+        };
+        let anchor = self.code_anchor(image)?.ok()?;
+        let mut at = anchor.0.checked_add_signed(offset)?;
+        for _ in 0..steps {
+            let insn = x64::decode_insn(read_code_window(image, at)?)?;
+            at = at.checked_add(u32::from(insn.len))?;
+        }
+        Some(Rva(at))
+    }
+
     /// The `offset` and `rip` follow-up of a pattern or string signature.
     #[must_use]
     pub const fn follow(&self) -> Option<(i32, Option<RipOperand>)> {

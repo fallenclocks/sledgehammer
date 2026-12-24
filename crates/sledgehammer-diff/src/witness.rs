@@ -61,6 +61,11 @@ impl Witness {
         (!witness.new_of.is_empty()).then_some(witness)
     }
 
+    /// Every `(old, new)` pair.
+    pub(crate) fn pairs(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.new_of.iter().map(|(o, n)| (*o, *n))
+    }
+
     /// What it says about the old function that starts at `old` being at `new` now.
     pub(crate) fn verdict(&self, old: u32, new: u32) -> Verdict {
         match (self.new_of.get(&old), self.old_of.get(&new)) {

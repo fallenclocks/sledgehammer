@@ -216,6 +216,17 @@ fn resolves_across_disp0_disp8_disp32_and_earlier_insn_growth() {
         let res = resolve(&table, SHA_UNKNOWN, &image, &ResolveOptions::default());
         assert!(res.failed.is_empty(), "failures: {:#?}", res.failed);
 
+        // Both signatures of this anchor go to one instruction, by different ways.
+        let sites: Vec<Option<Rva>> = table.anchors["actor.gpr_vtable"]
+            .signatures
+            .iter()
+            .map(|s| s.field_site(&image))
+            .collect();
+        let site = sites[0].expect("the signature is in the image");
+        assert_eq!(sites, [Some(site); 2]);
+        let load = encode_mov_eax_rcx(target);
+        assert_eq!(image.read(site, load.len()), Some(load.as_slice()));
+
         for id in [
             "actor.gpr_vtable",
             "actor.sse_movss",

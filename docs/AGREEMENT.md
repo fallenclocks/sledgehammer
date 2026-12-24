@@ -130,6 +130,26 @@ so it is a little stricter than patch day.
 Measured with public symbols as the answer key, as in
 [BENCHMARK.md](BENCHMARK.md#signatures-and-repairs-checked-by-the-matcher).
 
+## Fields found again by the code that uses them
+
+A field's signature reads the offset out of one or two instructions. When an update changes
+those, other functions still use the same object, so with the old EXE `patch-diff` asks them.
+It lines up each matched function with its old version and notes which new offset stands
+where the old one did. Functions that hand an object on to each other, or that sit in one
+method table, are taken to use the same object.
+
+* The answer is rated `high`, and so applied without review, only when the function that the
+  signature read and at least one other both name the offset, each with an instruction that
+  no look-alike stands near, and fewer functions name another offset that clearly.
+* Everything else goes to review as `medium` or `low`, with the offsets ranked.
+* A field that resolved to an offset that this code does not name, or that differs from the
+  one it settles on, is `suspect`.
+* When a structural diff names another offset, the repair is `medium` at most.
+
+Most broken fields still need a review, and a signature in a constructor can still land on a
+neighbouring field without a flag. The numbers are in
+[BENCHMARK.md](BENCHMARK.md#fields-found-again-by-the-code-that-uses-them).
+
 ## Two roads per ID on patch day
 
 `patch-diff --match-report <match.json> [--calibration <cal.json>] [--claims <claims.json>]`

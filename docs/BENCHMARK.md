@@ -346,6 +346,33 @@ Of the 42 right addresses that no longer go through on their own, 12 are flagged
 are near-copies the matcher could not match, or matched wrongly too. The matcher adds 1
 to 4 seconds on D3D12 Core (4.5 MB) and 7 to 12 seconds on DXC (18 MB).
 
+### Fields found again by the code that uses them
+
+`patch-diff` follows a field through the other functions that use the same object
+([AGREEMENT.md](AGREEMENT.md#fields-found-again-by-the-code-that-uses-them)). To measure it,
+fields were picked at random from 14 updates of two open-source libraries (ChakraCore 1.4.1
+to 1.11.24 and Skia 3.119.4 to 4.158.1). Each got one signature on the old build, and patch
+day ran with high repairs applied. The class layouts in the public PDBs of both builds say
+which offsets are right.
+
+| 7,043 fields | Before | Now |
+| --- | ---: | ---: |
+| Signature still right | 4,666 | 4,643 |
+| Signature still right, but flagged `suspect` | 6 | 29 |
+| Signature reads another field, not flagged | 22 | 11 |
+| Signature reads another field, flagged `suspect` | 3 | 14 |
+| Signature broke | 2,346 | 2,346 |
+| ... repaired without review, right | 0 | 235 |
+| ... repaired without review, wrong | 0 | 0 |
+| ... waits for review, first suggestion right | 0 | 1,598 |
+| ... waits for review, first suggestion wrong | 0 | 63 |
+| ... nothing found | 2,346 | 450 |
+
+The rule itself was also asked about every field that it could find in the same updates and
+in 12 bigger jumps between versions of the same libraries. With high confidence it was right
+11,556 times and wrong 0 times, and 4,472 of those fields had moved. The 11 wrong ones that
+are left unflagged are mostly in constructors. Neither library is a game.
+
 ## Live In-Game Watchpoint & Approval Inbox Field Trial (`-WatchOnly`, M6 — counts only)
 
 To validate the complete live-discovery loop without starting the 1 kHz thread-suspending stack sampler (which causes VEH collisions in engines such as Unreal Engine 5), `scripts/live-session.ps1 -WatchOnly` opens `\\.\pipe\sledgehammer-live` (`memscan` + `DR0..=DR3` hardware watchpoints) with kernel-checked `ReadProcessMemory` / `WriteProcessMemory`, TEB stack-bounds checks inside the single-step VEH, and full-FPS gameplay until exit.
