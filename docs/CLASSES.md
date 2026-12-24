@@ -16,7 +16,7 @@ sledgehammer-discover classes Game.exe --out .sledgehammer-local\classes.json
 | Option of `who-uses` | Meaning |
 | --- | --- |
 | `--at <rva>` | An instruction that reads or writes the member, or the one right after it, as a watchpoint reports it. Repeatable |
-| `--function <rva> --offset <hex>` | Instead: the start of a function and the offset in its instruction |
+| `--function <rva> --offset <offset>` | Instead: the start of a function and the offset in its instruction. Write hexadecimal numbers with `0x` |
 | `--out <report.json>` | Write the answers (`sledgehammer.member-users/1`) |
 | `--json` | Print the answers instead of a summary |
 

@@ -107,7 +107,7 @@ Private offline projects (share only the report's counts.json):
   classes <game.exe> [--find <text>] [--out <report.json>] [--json]
                                         the classes of a program without type names:
                                         parents, sizes, members and who uses them
-  who-uses <game.exe> (--at <rva> | --function <rva> --offset <hex>)
+  who-uses <game.exe> (--at <rva> | --function <rva> --offset <offset>)
         [--out <report.json>] [--json]
                                         every function that reads or writes the same
                                         member as one instruction

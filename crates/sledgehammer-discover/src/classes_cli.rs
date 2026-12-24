@@ -22,7 +22,7 @@ Options:
 
 const USERS_USAGE: &str = "\
 Usage: sledgehammer-discover who-uses <game.exe> --at <rva> [options]
-       sledgehammer-discover who-uses <game.exe> --function <rva> --offset <hex> [options]
+       sledgehammer-discover who-uses <game.exe> --function <rva> --offset <offset> [options]
 
 Tells which functions read or write the same member of the same class as one instruction:
 who else changes the health that this code changes? Also shows the class and the members
@@ -32,7 +32,7 @@ Options:
   --at <rva>            An instruction that reads or writes the member, or the one right
                         after it, as a watchpoint reports it (repeatable)
   --function <rva>      The start of a function that uses the member
-  --offset <hex>        With --function: the offset in its instruction, such as 0x1A8
+  --offset <offset>     With --function: the offset in its instruction, such as 0x1A8
   --out <report.json>   Write the answers (sledgehammer.member-users/1); keep it private
   --json                Print the answers instead of a summary";
 
@@ -92,18 +92,15 @@ fn parse(args: &[String], users: bool) -> Result<Request, String> {
     Ok(request)
 }
 
+/// Numbers are read as everywhere else in this program: hexadecimal with `0x` only.
 fn parse_offset(text: &str) -> Result<i64, String> {
-    let (minus, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text),
+    let (sign, digits) = match text.strip_prefix('-') {
+        Some(rest) => (-1, rest),
+        None => (1, text),
     };
-    let digits = digits
-        .strip_prefix("0x")
-        .or(digits.strip_prefix("0X"))
-        .unwrap_or(digits);
-    let offset = i64::from_str_radix(digits, 16)
-        .map_err(|_| format!("--offset needs a hexadecimal number, not '{text}'"))?;
-    Ok(if minus { -offset } else { offset })
+    let offset = parse_rva_token(digits)
+        .map_err(|_| format!("--offset needs a number such as 0x1A8, not '{text}'"))?;
+    Ok(sign * i64::from(offset))
 }
 
 /// The arguments of a request, or its usage text when that was asked for.
@@ -329,7 +326,7 @@ mod tests {
     #[test]
     fn a_question_names_a_program_and_a_member() {
         let request = parse(
-            &args("game.exe --at 0x1F0 --function 1000 --offset -0x8 --out a.json"),
+            &args("game.exe --at 0x1F0 --function 0x1000 --offset -0x8 --out a.json"),
             true,
         )
         .unwrap();
@@ -348,6 +345,7 @@ mod tests {
             "game.exe --function 0x1000",
             "game.exe --offset 0x10",
             "game.exe --function 0x1000 --offset ten",
+            "game.exe --function 0x1000 --offset 1A8",
             "game.exe other.exe --at 0x1F0",
             "game.exe --at 0x1F0 --find x",
         ] {
