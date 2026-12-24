@@ -16,11 +16,13 @@ use super::gather::holder;
 use super::{Function, LinkKind};
 use crate::catalog::Catalog;
 
-/// Pieces with the path of a source file that it takes to tell.
-const LEAST_PIECES: usize = 40;
-/// One in this many of them may hold two paths. In eight programs that were compiled file by
-/// file at most one in 32 did, and in two that were joined at least one in four.
+/// With this many pieces that hold the path of a source file, one in [`ONE_IN`] of them may
+/// hold two. In programs that were compiled file by file at most one in 16 did.
+const MANY: usize = 40;
 const ONE_IN: usize = 10;
+/// With fewer, this many must hold two, and more than one in [`ONE_IN_FEW`].
+const LEAST_SEVERAL: usize = 3;
+const ONE_IN_FEW: usize = 4;
 
 /// Whether several source files were compiled as one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,7 +30,8 @@ const ONE_IN: usize = 10;
 pub enum Joined {
     /// Each source file was compiled on its own.
     No,
-    /// Many were joined. No border inside a group of the linker is better than a guess.
+    /// Many were joined. No border is better than a guess, but for those between the linker's
+    /// own groups.
     Yes,
     /// The program does not show it. Link-time builds never do: there, small files end up in
     /// one piece either way.
@@ -43,8 +46,9 @@ impl Joined {
             Self::No => None,
             Self::Yes => Some(
                 "Several source files were joined and compiled as one here, as big engines do. \
-                 Every border is a guess, and a run that is surely together comes from one \
-                 joined file, not from one source file.",
+                 No border is better than a guess, but for the few between the linker's own \
+                 groups. A run that is surely together comes from one joined file, not from one \
+                 source file.",
             ),
             Self::Unknown => Some(
                 "Nothing shows whether several source files were joined and compiled as one, as \
@@ -86,12 +90,13 @@ fn judge(files: impl Iterator<Item = usize>) -> Joined {
     let (all, several) = files.fold((0, 0), |(all, several), n| {
         (all + 1, several + usize::from(n > 1))
     });
-    if all < LEAST_PIECES {
-        Joined::Unknown
-    } else if several * ONE_IN > all {
+    let many = all >= MANY;
+    if many && several * ONE_IN > all || several >= LEAST_SEVERAL && several * ONE_IN_FEW > all {
         Joined::Yes
-    } else {
+    } else if many {
         Joined::No
+    } else {
+        Joined::Unknown
     }
 }
 
@@ -106,6 +111,11 @@ mod tests {
         };
         assert_eq!(pieces(36, 4), Joined::No);
         assert_eq!(pieces(35, 5), Joined::Yes);
-        assert_eq!(pieces(0, 39), Joined::Unknown);
+        assert_eq!(pieces(39, 0), Joined::Unknown);
+        // Fewer pieces must show it more clearly.
+        assert_eq!(pieces(30, 9), Joined::Unknown);
+        assert_eq!(pieces(8, 3), Joined::Yes);
+        assert_eq!(pieces(9, 3), Joined::Unknown);
+        assert_eq!(pieces(0, 2), Joined::Unknown);
     }
 }

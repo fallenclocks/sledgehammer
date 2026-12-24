@@ -19,7 +19,7 @@ const DEBUG_DIRECTORY: usize = 6;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LinkKind {
-    /// Each source file was compiled on its own.
+    /// Compiled before linking, one file after the other.
     Plain,
     /// Compiled at link time (`/LTCG`): file borders blur.
     LinkTime,
@@ -34,7 +34,7 @@ impl LinkKind {
     #[must_use]
     pub const fn words(self) -> &'static str {
         match self {
-            Self::Plain => "each source file compiled on its own",
+            Self::Plain => "not compiled at link time",
             Self::LinkTime => "compiled at link time, which blurs file borders",
             Self::ProfileGuided => "laid out by a profile, which scatters the files",
             Self::Unrecorded => "no record of how it was linked",

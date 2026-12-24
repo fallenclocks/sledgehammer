@@ -64,9 +64,9 @@ How sure each part is:
 
 | `joined` | When | What changes |
 | --- | --- | --- |
-| `no` | At least 40 pieces hold the path of a source file, and at most one in ten of them holds two | nothing |
-| `yes` | More than one in ten holds two or more | no border is `likely` any more, and a run that is surely together comes from one joined file |
-| `unknown` | Fewer pieces with a path, or a link-time build | a warning: if files were joined, the borders are much weaker than in the table |
+| `yes` | Of the pieces that hold the path of a source file, too many hold two or more: over a tenth of at least 40, or over a quarter and at least three | no border is `likely` any more, and a run that is surely together comes from one joined file |
+| `no` | At least 40 pieces hold a path, and at most a tenth of them two | nothing |
+| `unknown` | Everything else: few paths, a link-time build, or no record of how it was linked | a warning: if files were joined, the borders are much weaker than in the table |
 
 Link-time builds are always `unknown`. There, up to three in ten pieces hold two paths without any joining, because small files disappear inside large pieces.
 
@@ -132,15 +132,27 @@ On the eleven programs that the rules were made on the score is 0.66 to 0.92, an
 | Borders that would be `likely` | 38% | 2% | 29% | 0% |
 | Guesses | 18% | 1% | 4% | 0.4% |
 | Functions in the main file of their piece | 95.9% | 90.0% | 99.3% | 96.0% |
+| Runs with functions of several source files | 65% | | 65% | |
 | Pieces with a path that hold two or more | 25% | | 75% | |
 
-In eight free programs that were compiled file by file, 0 to 3% of the pieces with a path hold two. This is how the command notices, and why it calls every border here a guess. Two more games, Cyberpunk 2077 and Oblivion Remastered, are link-time builds without symbols. They get the warning, and nobody knows how good their borders are.
+In 13 free programs that were compiled file by file, 0 to 3% of the pieces with a path hold two. This is how the command notices, and why it calls the borders here guesses.
+
+The game has 443 smaller modules. Of the 92 largest, 31 were refused and 61 graded. In 47 of these at least half of the functions come from joined files.
+
+| Joined modules | |
+| --- | --- |
+| Noticed (`yes`) | 37 of 47 |
+| `yes` for one that is not joined | 0 of 14 |
+| `likely` borders right, before the command noticed anything | 1,055 of 1,756 = 60% |
+| The same where it does not say `yes` now | 507 of 632 = 80% |
+
+The rule for programs with few paths was chosen on these same modules, so expect less elsewhere. Two more games, Cyberpunk 2077 and Oblivion Remastered, are link-time builds without symbols. They get the warning, and nobody knows how good their borders are.
 
 ## Limits
 
 - **Link-time builds blur the borders.** The runs that are surely together are short there, three functions in WinMerge, against 60 to 130 in plain builds, and small files disappear inside large pieces.
 - **Large files fall apart** into several pieces when nothing ties their functions together.
-- **Several source files compiled as one**, as big engines do, cannot be told apart. The command notices this in plain builds only.
+- **Several source files compiled as one**, as big engines do, cannot be told apart. The command notices this in plain builds only, and not in all of them.
 - **Few texts, few hints.** Code for audio, physics and other mathematics says little about itself.
 - **The refusals for small programs and mixed orders** were set on the programs above. Between two that are close to the limit, chance decides.
 - **Members** are what the function itself does with its first argument. A free function has a first argument too, and it need not be an object.
