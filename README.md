@@ -75,6 +75,8 @@ An AI session is such a session with the model watching. The developer starts a 
 
 `catalog` is the harvester, the first stage of the discovery pipeline. It collects everything the image reveals without a hand-written list: every RTTI class, every string the code uses (with the functions that use it), and every *registry*, meaning a place where the engine pairs names with functions (script natives, console commands, event handlers). It finds registries in two shapes: tables of name and function pointers in data, and one function called over and over with a name (a string or a 64-bit hash) and a function loaded just before each call. Later stages name what the catalog finds, verify it in the running game and turn it into new anchors.
 
+For a game that nobody has mapped, start with [`first-look`](docs/FIRST-LOOK.md): `sledgehammer-discover first-look "D:\Games\Example"` reads the game's files, says whether the code can be read and whether there is a database, a list of types, names for functions, a script system or a readable save, and lists what to try first.
+
 Start with the [read-only investigation workflow](docs/INVESTIGATIONS.md), including `--research-only` MCP conflict triage (`triage_conflicts`, `inspect_struct_diff`, `inspect_object_graph`). It reads a published project without opening the game, exposing the live tools or modifying names. An optional loopback worker can propose hypotheses in batches.
 
 [`frozen`](docs/FROZEN.md) takes one copy of a running game's memory, calls every function of the game in that copy, and lists the ones that change the numbers on the screen. It needs one paused screen and no play, and the game itself is only read.

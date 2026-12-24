@@ -724,6 +724,7 @@ version = "0.0.0"
 dependencies = [
  "ctrlc",
  "ed25519-dalek",
+ "flate2",
  "fs4",
  "getrandom",
  "iced-x86",
@@ -733,6 +734,7 @@ dependencies = [
  "sledgehammer-abi",
  "sledgehammer-diff",
  "sledgehammer-emu",
+ "sledgehammer-gate",
  "sledgehammer-goals",
  "sledgehammer-index",
  "sledgehammer-rt",

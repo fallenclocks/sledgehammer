@@ -173,6 +173,13 @@ impl ModuleSet {
             }
         }
         candidates.sort_unstable();
+        if candidates.len() > MAX_FILES {
+            // By name alone, a game of many libraries would show its audio and analytics.
+            let size = |path: &Path| fs::symlink_metadata(root.join(path)).map_or(0, |m| m.len());
+            candidates.sort_by_cached_key(|(priority, _, path, _)| {
+                (*priority, std::cmp::Reverse(size(path)))
+            });
+        }
         let skipped = candidates.len().saturating_sub(MAX_FILES);
         let mut budget = TOTAL_LIMIT;
         let mut inputs = Vec::new();

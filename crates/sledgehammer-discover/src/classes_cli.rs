@@ -20,6 +20,7 @@ runs nothing.
 Options:
   --find <text>         Show one class, by its name or label, such as \"vtable 0x48DA80\"
                         (repeatable)
+  --no-names            Leave out every name, for a report that others may see or a blind test
   --out <report.json>   Write the whole list (sledgehammer.classes/1); keep it private
   --json                Print the list instead of a summary";
 
@@ -50,6 +51,7 @@ struct Request {
     questions: Vec<Question>,
     out: Option<String>,
     json: bool,
+    no_names: bool,
 }
 
 fn parse(args: &[String], users: bool) -> Result<Request, String> {
@@ -59,6 +61,10 @@ fn parse(args: &[String], users: bool) -> Result<Request, String> {
     while let Some(arg) = args.next() {
         if arg == "--json" {
             request.json = true;
+            continue;
+        }
+        if arg == "--no-names" && !users {
+            request.no_names = true;
             continue;
         }
         if !arg.starts_with("--") {
@@ -123,6 +129,10 @@ fn find(request: &Request) -> Result<Classes, String> {
     let bytes = read(&request.game)?;
     let img = image(&request.game, &bytes)?;
     let mut classes = Classes::find(&img)?;
+    if request.no_names {
+        classes.forget_names();
+        return Ok(classes);
+    }
     let naming = classes.name_by(&img, &type_list::read(&img, &|_| {}));
     if naming.classes > 0 {
         eprintln!(
