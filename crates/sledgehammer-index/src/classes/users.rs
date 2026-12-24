@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use super::facts::{Access, Facts, Node, Use};
+use super::facts::{Access, Node, Use};
 use super::groups::compare;
-use super::kin::{By, Reached};
+use super::kin::{shape, By, Reached};
 use super::report::{hex, MemberReport};
 use super::spread::{Class, Shape, Typed};
 use super::{Classes, Grade, Holds};
@@ -139,6 +139,11 @@ impl Evidence {
                 By::Global => "it takes its object from the same global",
                 By::Field => "it takes its object from the same member of another class",
             };
+            if reached.mixed {
+                let why =
+                    "the same object is handed to it, by code that has objects of several kinds";
+                return Some((Grade::Lead, why));
+            }
             if reached.shift != 0 {
                 return Some((
                     Grade::Lead,
@@ -260,8 +265,8 @@ impl Classes {
         let (members, at) = match place {
             Some((class, at)) => (self.members(class), at),
             None => {
-                let shape = self.shape(n, access.value);
                 let f = &self.spread.code.facts[n];
+                let shape = shape(f, access.value);
                 (
                     MemberReport::of_function(f, access.value, &shape),
                     access.offset,
@@ -354,30 +359,20 @@ impl Classes {
         known.then_some(place)
     }
 
-    /// How a function uses what a value points to.
-    fn shape(&self, n: usize, value: Node) -> Shape {
-        let mut shape = Shape::new();
-        let f: &Facts = &self.spread.code.facts[n];
-        for a in f.accesses.iter().filter(|a| a.value == value) {
-            shape.entry(a.offset).or_default().insert((a.width, a.kind));
-        }
-        shape
-    }
-
     /// Every other function that may use the member, with what speaks for it.
     pub(super) fn others(&self, n: usize, access: &Access) -> BTreeMap<usize, Vec<Found>> {
         let facts = &self.spread.code.facts;
         let place = self.place(n, access);
         let id = self.kin.id(n, access.value);
         let base = |id: u32| self.types[id as usize].map(|t| t.1);
-        let mine = self.shape(n, access.value);
+        let mine = shape(&self.spread.code.facts[n], access.value);
         let end = |shape: &Shape| shape.keys().next_back().copied().unwrap_or(0);
         let certain = |id: u32| place.is_some_and(|p| self.anchored(id, p.0));
         let table = place.is_some_and(|p| matches!(p.0, Class::Table(_)));
 
         let evidence = |m: usize, value: Node, linked: Option<Reached>, there: Option<Typed>| {
             let other = self.kin.id(m, value);
-            let shape = self.shape(m, value);
+            let shape = shape(&facts[m], value);
             // Both counted from the same start of the object.
             let shift = match linked {
                 Some(reached) => reached.shift,

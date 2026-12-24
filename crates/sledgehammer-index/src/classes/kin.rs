@@ -10,7 +10,8 @@
 use std::collections::HashMap;
 
 use super::facts::{Facts, Node, Target, Value};
-use super::spread::{Class, Typed};
+use super::groups::compare;
+use super::spread::{Class, Shape, Typed};
 
 /// A value of the whole program: the values of all functions in one row.
 pub(super) type Id = u32;
@@ -20,6 +21,8 @@ const UP: usize = 3;
 const DOWN: usize = 3;
 /// Values looked at in each direction.
 const MOST: usize = 4000;
+/// Functions compared to find out whether a value holds objects of several kinds.
+const COMPARED: usize = 16;
 
 /// A place that a pointer is kept in, or an object at a fixed address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -50,12 +53,16 @@ pub(super) struct Reached {
     pub shift: i64,
     pub steps: u8,
     pub by: By,
+    /// The way there leads through a function that hands objects of several kinds to
+    /// different functions.
+    pub mixed: bool,
 }
 
 const START: Reached = Reached {
     shift: 0,
     steps: 0,
     by: By::Call,
+    mixed: false,
 };
 
 /// Rows of links, one for each value.
@@ -79,6 +86,15 @@ impl Links {
     }
 }
 
+/// How a function reads and writes what a value points to.
+pub(super) fn shape(f: &Facts, value: Node) -> Shape {
+    let mut shape = Shape::new();
+    for a in f.accesses.iter().filter(|a| a.value == value) {
+        shape.entry(a.offset).or_default().insert((a.width, a.kind));
+    }
+    shape
+}
+
 /// The links between all values of a program.
 #[derive(Default)]
 pub(super) struct Kin {
@@ -91,6 +107,8 @@ pub(super) struct Kin {
     /// The spot that a value comes from or goes to.
     spots: HashMap<Id, Spot>,
     at_spot: HashMap<Spot, Vec<Id>>,
+    /// Values that hold objects of several kinds, sorted.
+    mixed: Vec<Id>,
 }
 
 impl Kin {
@@ -143,9 +161,40 @@ impl Kin {
             down: Links::new(down),
             spots: HashMap::new(),
             at_spot: HashMap::new(),
+            mixed: Vec::new(),
         };
         kin.find_fixed(facts, object);
+        kin.find_mixed(facts);
         kin
+    }
+
+    /// Values that go to functions which read the object in ways that cannot all be right for
+    /// one class. That is how code looks that first asks for the kind of an object and then
+    /// calls the function for that kind.
+    fn find_mixed(&mut self, facts: &[Facts]) {
+        for from in self.down.rows.chunk_by(|a, b| a.0 == b.0) {
+            let mut shapes: Vec<Shape> = Vec::new();
+            for &(_, to, shift) in from {
+                if shapes.len() == COMPARED {
+                    break;
+                }
+                let (n, value) = self.value(to);
+                let shape = shape(&facts[n], value);
+                if !shape.is_empty() {
+                    shapes.push(shape.into_iter().map(|(at, w)| (at + shift, w)).collect());
+                }
+            }
+            let (mut clashes, mut pairs) = (0, 0);
+            for (n, a) in shapes.iter().enumerate() {
+                for b in &shapes[..n] {
+                    pairs += 1;
+                    clashes += usize::from(compare(a, b).1 > 0);
+                }
+            }
+            if clashes > 0 && 10 * clashes >= pairs {
+                self.mixed.push(from[0].0);
+            }
+        }
     }
 
     /// Objects at fixed addresses, and pointers kept there.
@@ -210,12 +259,16 @@ impl Kin {
         for steps in 1..=up as u8 {
             let mut next = Vec::new();
             for from in now {
-                let shift = origins[&from].shift;
+                let Reached { shift, mixed, .. } = origins[&from];
                 for &(_, to, offset) in self.up.of(from) {
                     if origins.len() < MOST && !origins.contains_key(&to) {
-                        let shift = shift + offset;
-                        let by = By::Call;
-                        origins.insert(to, Reached { shift, steps, by });
+                        let reached = Reached {
+                            shift: shift + offset,
+                            steps,
+                            by: By::Call,
+                            mixed: mixed || self.mixed.binary_search(&to).is_ok(),
+                        };
+                        origins.insert(to, reached);
                         next.push(to);
                     }
                 }
@@ -232,6 +285,7 @@ impl Kin {
             let reached = Reached {
                 shift: reached.shift,
                 steps: reached.steps + 1,
+                mixed: reached.mixed,
                 by: match spot {
                     Spot::Cell(_) | Spot::Object(_) => By::Global,
                     Spot::Field(_) => By::Field,
@@ -262,7 +316,7 @@ impl Kin {
                         let reached = Reached {
                             shift: reached.shift - offset,
                             steps: reached.steps + 1,
-                            by: reached.by,
+                            ..reached
                         };
                         next.push((to, reached));
                     }
