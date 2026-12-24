@@ -6,8 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::facts::{Kind, Node, Target, Value};
 use super::spread::{Argument, Class, Finding, Ground, Returned, Shape, Spread, Typed};
+use crate::values::{Kind, Node, Target, Value};
 
 /// Something that holds an object of a class still unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -219,7 +219,7 @@ impl Spread {
                 let Target::Direct(to) = call.target else {
                     continue;
                 };
-                for (place, n) in call.arguments.iter().zip(0u8..) {
+                for (place, n) in f.arguments(call).iter().zip(0u8..) {
                     let Some((value, 0)) = *place else { continue };
                     let key = self.key(to, n);
                     if !self.shapes.contains_key(&(to, n)) || self.arguments.contains_key(&key) {
@@ -261,7 +261,7 @@ impl Spread {
 
     fn holder(
         &self,
-        f: &super::facts::Facts,
+        f: &crate::values::Facts,
         node: Node,
         types: &[Option<Typed>],
     ) -> Option<Holder> {

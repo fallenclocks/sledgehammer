@@ -8,9 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::cleanup::{Cleanups, Object};
-use super::facts::{Facts, Kind, Node, Place, Target, Value};
-use super::program::Layout;
 use super::tables::{Code, Counter, Table, Tables};
+use crate::values::Layout;
+use crate::values::{Facts, Kind, Node, Place, Target, Value};
 
 /// A class without a name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -296,7 +296,7 @@ impl Spread {
                 }
             }
             for call in &f.calls {
-                for (place, n) in call.arguments.iter().zip(0u8..) {
+                for (place, n) in f.arguments(call).iter().zip(0u8..) {
                     let Some(key) = place.and_then(|p| argument(p.0)) else {
                         continue;
                     };
@@ -390,11 +390,11 @@ impl Spread {
         for f in &self.code.facts {
             let mut ran: HashMap<Place, BTreeSet<u32>> = HashMap::new();
             for call in &f.calls {
-                let (Target::Direct(to), Some(object)) = (call.target, call.arguments[0]) else {
+                let (Target::Direct(to), Some(object)) = (call.target, f.argument(call, 0)) else {
                     continue;
                 };
                 if self.tables.free.contains(&to) && object.1 == 0 {
-                    if let Some(size) = f.constant(call.arguments[1]) {
+                    if let Some(size) = f.constant(f.argument(call, 1)) {
                         for &d in ran.get(&object).into_iter().flatten() {
                             *sizes.entry(d).or_default().entry(size).or_default() += 1;
                         }
@@ -691,7 +691,7 @@ impl Spread {
         match *self.results.get(&function)? {
             Returned::Typed(t) => Some(t),
             Returned::Argument(n, offset) => {
-                let (v, o) = call.arguments[usize::from(n)]?;
+                let (v, o) = f.argument(call, usize::from(n))?;
                 type_of(v).map(|t| (t.0, t.1 + o + offset))
             }
         }
@@ -950,7 +950,7 @@ fn touches_object(f: &Facts) -> bool {
     f.accesses.iter().any(|a| first(a.value))
         || f.calls
             .iter()
-            .any(|c| c.arguments[0].is_some_and(|(v, o)| o > 0 && first(v)))
+            .any(|c| f.argument(c, 0).is_some_and(|(v, o)| o > 0 && first(v)))
 }
 
 /// One function during one round.
@@ -1108,7 +1108,7 @@ impl Look<'_> {
                 if spread.code.position(to).is_none() || spread.tables.free.contains(&to) {
                     continue;
                 }
-                for (&place, n) in call.arguments.iter().zip(0u8..) {
+                for (&place, n) in self.f.arguments(call).iter().zip(0u8..) {
                     if !spread.used.contains(&(to, n)) {
                         continue;
                     }

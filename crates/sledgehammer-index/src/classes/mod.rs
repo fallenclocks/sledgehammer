@@ -13,10 +13,8 @@
 //! takes a fact on top: the function gets the very same object, or is one of the class's own.
 
 mod cleanup;
-mod facts;
 mod groups;
 mod kin;
-mod program;
 mod report;
 mod spread;
 mod tables;
@@ -37,7 +35,7 @@ pub use report::{
 pub use users::{MemberUsers, Owner, Question, User, MEMBER_USERS_SCHEMA};
 
 use crate::engine_pack::build_epoch::rich_entries;
-use facts::{Kind, Value};
+use crate::values::{self, Kind, Value};
 use kin::{Id, Kin, Spot};
 use spread::{Class, Ground, Spread, Typed};
 
@@ -164,7 +162,7 @@ impl Classes {
                 );
             }
         }
-        let program = program::Program::new(image);
+        let program = values::Program::new(image);
         let count = program.functions.len();
         if count == 0 {
             return Err("no functions found: this does not look like a 64-bit program".into());
@@ -281,8 +279,8 @@ fn own_arguments(spread: &Spread, kin: &Kin, types: &[Option<Typed>]) -> Vec<(Id
     let mut shared = Vec::new();
     for (n, f) in facts.iter().enumerate() {
         for call in &f.calls {
-            let (facts::Target::Direct(to), Some((value, offset))) =
-                (call.target, call.arguments[0])
+            let (values::Target::Direct(to), Some((value, offset))) =
+                (call.target, f.argument(call, 0))
             else {
                 continue;
             };

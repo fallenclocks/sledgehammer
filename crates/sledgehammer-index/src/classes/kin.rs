@@ -9,9 +9,9 @@
 
 use std::collections::HashMap;
 
-use super::facts::{Facts, Node, Target, Value};
 use super::groups::compare;
 use super::spread::{Class, Shape, Typed};
+use crate::values::{Facts, Node, Target, Value};
 
 /// A value of the whole program: the values of all functions in one row.
 pub(super) type Id = u32;
@@ -138,7 +138,7 @@ impl Kin {
                     continue;
                 };
                 let Some(to) = position(to) else { continue };
-                for (place, n) in call.arguments.iter().zip(0u8..) {
+                for (place, n) in f.arguments(call).iter().zip(0u8..) {
                     let Some((value, offset)) = *place else {
                         continue;
                     };

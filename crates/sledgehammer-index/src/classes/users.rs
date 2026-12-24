@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use super::facts::{Access, Node, Use};
 use super::groups::compare;
 use super::kin::{shape, By, Reached};
 use super::report::{hex, MemberReport};
 use super::spread::{Class, Shape, Typed};
 use super::{Classes, Grade, Holds};
+use crate::values::{Access, Node, Use};
 
 /// Schema of [`MemberUsers`].
 pub const MEMBER_USERS_SCHEMA: &str = "sledgehammer.member-users/1";

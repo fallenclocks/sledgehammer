@@ -94,6 +94,15 @@ Every statement was compared with the debug files that the makers publish. The c
 
 The last kind of code in the list above was the reason for the 91%. With a rule against it the shader compiler gets 96% and 93%, but it no longer counts as a program that the rules have not seen. ONNX Runtime stays at 97% and 90%. XAudio2 and MsQuic were measured once, with that rule.
 
+**Eight more programs were gathered apart from the work** and scored once with the finished code, with the same strict count: a game, two parts of a level editor, a media player, a debugger, a large desktop program, a renderer laid out by a profile, and a graphics library built with Clang.
+
+| | `sure` users right | `likely` users right |
+| --- | --- | --- |
+| Seven built with Microsoft's compiler | 98.5% of 5,941 (97.7 to 99.5%) | 88% of 12,790 (77 to 96%) |
+| One built with Clang | 98.6% of 2,225 | 88% of 1,972 |
+
+In their class lists, 96 of 100 `sure` members stand at the right place, and 91 have the right width and kind too. Sizes are right for 1,943 of 1,944 classes with a table and parents for 501 of 518. For a class known by its destructor, a `likely` argument is right in 76%, and in another 19% it is a parent, a child or the first member.
+
 **How much is found.** Asked about one use of a member, `sure` finds 15% of the other functions that use it, and `sure` and `likely` together 28% (11 of these programs, 12,146 questions). Half of the questions get an answer. Going through the virtual functions of the class only, as [`struct_slice`](AI-ASSISTANTS.md) does, finds 3%.
 
 **The class list**, on ONNX Runtime and the shader compiler with that rule: the class of an argument is right in 99% of the `sure` statements, size and parent in nearly all of 1,820. The place of a `sure` member is right in 99%, place, width and kind together in 94%.

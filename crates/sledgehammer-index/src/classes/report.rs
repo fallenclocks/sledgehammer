@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use super::cleanup::Object;
-use super::facts::{Facts, Kind, Node, Use, Value};
 use super::spread::{Class, Shape, Typed};
 use super::tables::{most_common, Counter};
 use super::users::offset;
 use super::{Classes, Grade, Holds};
+use crate::values::{Facts, Kind, Node, Use, Value};
 
 /// Schema of [`ClassesReport`].
 pub const CLASSES_SCHEMA: &str = "sledgehammer.classes/1";

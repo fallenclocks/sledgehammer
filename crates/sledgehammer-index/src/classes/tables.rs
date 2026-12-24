@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::cleanup::Cleanups;
-use super::facts::{self, Facts, Node, Place, Target, Value};
-use super::program::Program;
+use crate::values::Program;
+use crate::values::{self, Facts, Node, Place, Target, Value};
 
 /// Tables of the virtual functions are known by the address of their first entry.
 pub(super) type Table = u32;
@@ -19,7 +19,7 @@ pub(super) struct Code {
 
 impl Code {
     pub fn new(program: &Program<'_>) -> Self {
-        let mut facts = facts::collect(program);
+        let mut facts = values::collect(program, true);
         let mut jumps = HashMap::new();
         for f in &facts {
             if let (1, [call]) = (f.size, f.calls.as_slice()) {
@@ -198,7 +198,7 @@ impl Tables {
             for call in &facts.calls {
                 if let Target::Direct(to) = call.target {
                     if flags
-                        && facts.is_argument(call.arguments[0], 0)
+                        && facts.is_argument(facts.argument(call, 0), 0)
                         && self.stores_own_table(code, to)
                     {
                         self.destructors.insert(to);
@@ -270,7 +270,7 @@ impl Tables {
                     continue;
                 };
                 if other != table
-                    && f.is_argument(call.arguments[0], 0)
+                    && f.is_argument(f.argument(call, 0), 0)
                     && self.destructors.contains(&to) == self.destructors.contains(&function)
                 {
                     *votes.entry(table).or_default().entry(other).or_default() += 1;
@@ -358,9 +358,9 @@ impl Tables {
         let mut frees: BTreeMap<u32, usize> = BTreeMap::new();
         for f in self.slots.keys().filter_map(|&f| code.get(f)) {
             for call in &f.calls {
-                let size = f.constant(call.arguments[1]);
+                let size = f.constant(f.argument(call, 1));
                 if let (Target::Direct(to), Some(size)) = (call.target, size) {
-                    if f.is_argument(call.arguments[0], 0) && SIZES.contains(&size) {
+                    if f.is_argument(f.argument(call, 0), 0) && SIZES.contains(&size) {
                         *frees.entry(to).or_default() += 1;
                     }
                 }
@@ -384,8 +384,8 @@ impl Tables {
                 let Target::Direct(to) = call.target else {
                     continue;
                 };
-                if self.free.contains(&to) && f.is_argument(call.arguments[0], 0) {
-                    let size = f.constant(call.arguments[1]);
+                if self.free.contains(&to) && f.is_argument(f.argument(call, 0), 0) {
+                    let size = f.constant(f.argument(call, 1));
                     if let (Some(size), Some(table)) = (size, self.introduces(function)) {
                         *sizes.entry(table).or_default().entry(size).or_default() += 3;
                     }
@@ -510,7 +510,7 @@ fn made_by(f: &Facts, value: Node) -> Option<(u32, [Option<Place>; 4])> {
     };
     let call = f.calls.get(call as usize)?;
     match call.target {
-        Target::Direct(to) => Some((to, call.arguments)),
+        Target::Direct(to) => Some((to, f.arguments(call))),
         _ => None,
     }
 }

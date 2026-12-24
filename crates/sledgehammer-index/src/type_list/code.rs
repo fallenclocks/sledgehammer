@@ -245,7 +245,7 @@ impl<'a> Reader<'a> {
         match call.target {
             Target::Direct(_) => self.target(call).map(Target::Direct),
             Target::Virtual { .. } => Some(call.target),
-            Target::Unknown => None,
+            Target::Pointer | Target::Unknown => None,
         }
     }
 
