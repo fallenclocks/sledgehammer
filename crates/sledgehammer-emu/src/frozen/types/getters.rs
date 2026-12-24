@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use super::super::world::World;
 use super::super::{in_parallel, FastMap};
-use super::ask::{Answer, Asker, ANSWER};
+use super::ask::{Answer, Asker, Change, ANSWER};
 use super::{Member, TypeList};
 
 /// Objects that each function is called on.
@@ -162,13 +162,20 @@ fn change_each(
         if !world.read(at, &mut old) {
             continue;
         }
+        let mut counted = false;
         let tries: Vec<(Vec<u8>, Answer)> = changes(&old)
             .into_iter()
             .filter_map(|new| {
-                let changed = asker.native(code, object, budget, &[(at, &new)])?;
+                let change = Change { at, bytes: &new };
+                let changed = asker.native(code, object, budget, Some(change))?;
+                counted |= asker.counted((at, len));
                 Some((new, changed))
             })
             .collect();
+        // This counts the users of something that nobody uses, so there was no answer.
+        if counted {
+            continue;
+        }
         let changed: Vec<&[u8]> = tries
             .iter()
             .map(|(_, changed)| &changed.bytes[..size])

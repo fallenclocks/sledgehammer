@@ -267,8 +267,9 @@ fn hashed(world: &World<'_>, wanted: &FastSet<u64>) -> Vec<(u64, String)> {
     in_parallel(
         pieces.len(),
         1,
-        || vec![0; BLOCK + LONGEST],
-        |buffer, i| {
+        // The same text stands in many places, often millions.
+        || (vec![0; BLOCK + LONGEST], FastSet::<u64>::default()),
+        |(buffer, seen), i| {
             let (start, len) = pieces[i];
             let bytes = read_block(world, start, &mut buffer[..len]);
             let mut found = Vec::new();
@@ -279,7 +280,7 @@ fn hashed(world: &World<'_>, wanted: &FastSet<u64>) -> Vec<(u64, String)> {
                 for from in 0..run.len().min(STARTS) {
                     let text = &run[from..];
                     let hash = text.iter().fold(FNV_START, |hash, b| fnv(hash, *b));
-                    if wanted.contains(&hash) {
+                    if wanted.contains(&hash) && seen.insert(hash) {
                         found.push((hash, String::from_utf8_lossy(text).into_owned()));
                     }
                 }

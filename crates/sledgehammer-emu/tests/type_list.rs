@@ -402,6 +402,44 @@ fn game(style: Style) -> (Game, Key) {
         a.set_label(&mut none)?;
         a.mov(byte_ptr(r8), al)
     });
+    // Finds out once and remembers.
+    let is_ready = b.function(&|a| {
+        let mut known = a.create_label();
+        next(a)?;
+        a.movzx(eax, byte_ptr(rcx + 0x14))?;
+        a.test(al, al)?;
+        a.jne(known)?;
+        a.mov(eax, 1)?;
+        a.mov(byte_ptr(rcx + 0x14), al)?;
+        a.set_label(&mut known)?;
+        a.mov(byte_ptr(r8), al)
+    });
+    // The same in a way that is safe between threads.
+    let get_enemy_number = b.function(&|a| {
+        let mut known = a.create_label();
+        next(a)?;
+        a.mov(r9, qword_ptr(rcx + 0x20))?;
+        a.mov(eax, dword_ptr(r9 + 0x1C))?;
+        a.test(eax, eax)?;
+        a.jne(known)?;
+        a.mov(eax, 0x1234_5678)?;
+        a.lock().or(dword_ptr(r9 + 0x1C), eax)?;
+        a.set_label(&mut known)?;
+        answer(a)
+    });
+    // Would tell about the enemy, but nobody uses that any more.
+    let get_enemy_health = b.function(&|a| {
+        let mut gone = a.create_label();
+        next(a)?;
+        a.mov(r9, qword_ptr(rcx + 0x20))?;
+        a.xor(eax, eax)?;
+        a.cmp(dword_ptr(r9), 0)?;
+        a.je(gone)?;
+        a.lock().inc(dword_ptr(r9))?;
+        a.mov(eax, dword_ptr(r9 + 0x18))?;
+        a.set_label(&mut gone)?;
+        answer(a)
+    });
     // Two lungs, unless there are none.
     let count_lungs = b.function(&|a| {
         next(a)?;
@@ -446,6 +484,9 @@ fn game(style: Style) -> (Game, Key) {
         get_full_armor,
         has_lungs,
         get_seen_armor,
+        is_ready,
+        get_enemy_health,
+        get_enemy_number,
     ];
     for (i, native) in (1..).zip(natives) {
         b.data.put_u64(0x100 + i * 8, native);
@@ -502,6 +543,9 @@ fn game(style: Style) -> (Game, Key) {
                 ("GetFullArmor", 12, whole, 0),
                 ("HasLungs", 13, truth, 0),
                 ("GetSeenArmor", 14, whole, 0),
+                ("IsReady", 15, truth, 0),
+                ("GetEnemyHealth", 16, whole, 0),
+                ("GetEnemyNumber", 17, whole, 0),
             ],
         ),
     ] {
@@ -563,6 +607,10 @@ fn game(style: Style) -> (Game, Key) {
             b.put_u32(at + 0x30, 40 + i);
             b.put(at + 0x34, &[i as u8, u8::from(i % 8 == 1), 1]);
             b.put_u64(at + 0x38, lungs);
+            b.put(at + 0x14, &[u8::from(i % 8 == 1)]);
+            let enemy = b.space(0x20);
+            b.put_u32(enemy + 0x18, 70 + i);
+            b.put_u64(at + 0x20, enemy);
         }
         if table == scripts {
             first_lamp = if i == 3 { at } else { first_lamp };
@@ -742,7 +790,7 @@ fn kinds_tell_their_name_and_size_and_what_they_hold() {
 fn functions_have_their_names_and_their_native_code() {
     for style in STYLES {
         let (list, key) = read(style);
-        assert_eq!(list.functions.len(), 55);
+        assert_eq!(list.functions.len(), 58);
         assert_eq!(list.layout.functions, [TYPE_FUNCTIONS]);
         assert_eq!(list.layout.function_parameters, Some(FUNCTION_TAKES));
         assert_eq!(list.layout.function_result, Some(FUNCTION_RESULT));
@@ -789,6 +837,9 @@ fn members_that_only_functions_name_are_found() {
     assert_eq!(member("GetLevelLeft"), wanted(&[], 0x1C, 4, false));
     assert_eq!(member("GetFullArmor"), wanted(&[], 0x30, 4, false));
     assert_eq!(member("GetSeenArmor"), wanted(&[], 0x30, 4, true));
+    assert_eq!(member("IsReady"), wanted(&[], 0x14, 1, false));
+    assert_eq!(member("GetEnemyHealth"), None);
+    assert_eq!(member("GetEnemyNumber"), wanted(&[0x20], 0x1C, 4, true));
     assert_eq!(member("HasLungs"), wanted(&[], 0x38, 8, false));
     assert_eq!(member("GetSeven"), None);
     assert_eq!(member("CountLungs"), None);

@@ -388,7 +388,7 @@ fn table_start(
                     continue;
                 };
                 let blank = asker.blank();
-                match asker.native(code, blank, SHORT, &[]).map(|a| a.wrote) {
+                match asker.native(code, blank, SHORT, None).map(|a| a.wrote) {
                     Some(wrote) if wrote == *size => right += 1,
                     None | Some(0) => {}
                     Some(_) => wrong += 1,

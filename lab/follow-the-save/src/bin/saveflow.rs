@@ -83,7 +83,7 @@ fn product(source: &dyn Source, out: Option<&str>, find: &[String]) {
     let same = Same(source, regions); let world = product::frozen::World::new(&same).unwrap();
     match product::frozen::types::find(&world, &|line| println!("{:?} {line}", t0.elapsed())) {
         Err(e) => println!("{:?} {e}", t0.elapsed()),
-        Ok(list) => { let r = sledgehammer_discover::frozen_types::report(world.base, "", "held", &list, &[]); println!("{:?}, {} MB read, layout {}", t0.elapsed(), world.bytes_read() >> 20, serde_json::to_string(&r.layout).unwrap()); print!("{}", sledgehammer_discover::frozen_types::summary(&r, find)); if let Some(o) = out { std::fs::write(o, serde_json::to_vec(&r).unwrap()).unwrap() } }
+        Ok(list) => { let r = sledgehammer_discover::frozen_types::report(world.base, "", "held", &list, &[]); println!("{:?}, {} MB read, layout {}", t0.elapsed(), world.bytes_held() >> 20, serde_json::to_string(&r.layout).unwrap()); print!("{}", sledgehammer_discover::frozen_types::summary(&r, find)); if let Some(o) = out { std::fs::write(o, serde_json::to_vec(&r).unwrap()).unwrap() } }
     }
 }
 

@@ -179,6 +179,7 @@ impl<'w> Runner<'w> {
             let stop = match ins {
                 Some(ins) => {
                     let ins = &self.decoded[ins];
+                    self.space.locked = ins.has_lock_prefix();
                     steps += 1;
                     match cpu.step(ins, &mut self.space) {
                         Ok(()) => None,

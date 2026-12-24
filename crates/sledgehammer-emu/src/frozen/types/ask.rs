@@ -26,6 +26,13 @@ pub(super) struct Answer {
     pub steps: u64,
 }
 
+/// Another value for a cell of the game's memory, for one call.
+#[derive(Clone, Copy)]
+pub(super) struct Change<'b> {
+    pub at: u64,
+    pub bytes: &'b [u8],
+}
+
 impl<'w> Asker<'w> {
     pub(super) fn new(world: &'w World<'w>) -> Self {
         Self {
@@ -111,14 +118,13 @@ impl<'w> Asker<'w> {
     }
 
     /// Runs native code the way scripts do: with the object, a frame that says where the
-    /// script stands, and a place for the answer. `changes` stand in the game's memory for
-    /// this call. None when it does not return.
+    /// script stands, and a place for the answer. None when it does not return.
     pub(super) fn native(
         &mut self,
         code: u64,
         object: u64,
         budget: u64,
-        changes: &[(u64, &[u8])],
+        change: Option<Change<'_>>,
     ) -> Option<Answer> {
         let space = &self.runner.space;
         let (frame, script, place) = (space.blank(1), space.blank(2), space.blank(3));
@@ -133,8 +139,8 @@ impl<'w> Asker<'w> {
             |space| {
                 space.write(frame, &script.to_le_bytes());
                 space.write(place, &[FILLER; ANSWER]);
-                for (at, bytes) in changes {
-                    space.write(*at, bytes);
+                if let Some(Change { at, bytes }) = change {
+                    space.write(at, bytes);
                 }
             },
             |_, _| (),
@@ -153,8 +159,13 @@ impl<'w> Asker<'w> {
         })
     }
 
-    /// The same, with every cell of the game's memory that it read, as address and length,
-    /// in order.
+    /// Whether the last call counted this cell (address and length) up or down.
+    pub(super) fn counted(&self, cell: (u64, u8)) -> bool {
+        self.runner.space.counted(cell)
+    }
+
+    /// The same as [`Asker::native`], with every cell of the game's memory that it read, as
+    /// address and length, in order.
     pub(super) fn watched(
         &mut self,
         code: u64,
@@ -162,7 +173,7 @@ impl<'w> Asker<'w> {
         budget: u64,
     ) -> Option<(Answer, Vec<(u64, u8)>)> {
         self.runner.space.note_reads();
-        let answer = self.native(code, object, budget, &[]);
+        let answer = self.native(code, object, budget, None);
         let mut read = Vec::new();
         for cell in self.runner.space.take_reads() {
             if !read.contains(&cell) {

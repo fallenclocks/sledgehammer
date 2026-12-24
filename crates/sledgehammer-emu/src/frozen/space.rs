@@ -49,15 +49,12 @@ pub struct Space<'w> {
     start: Vec<(u64, Box<Page>)>,
     /// Pages that nothing else has needed, when somebody passes through all of memory.
     passing: Option<Vec<Box<Page>>>,
-    /// What a run has read and written of the game's own memory, when somebody asked for it.
-    log: Option<Log>,
-}
-
-/// Cells by address and length, in order.
-#[derive(Default)]
-struct Log {
-    read: Vec<(u64, u8)>,
-    written: Vec<(u64, u8)>,
+    /// What a run has read of the game's own memory, when somebody asked for it.
+    log: Option<Vec<(u64, u8)>>,
+    /// The instruction at hand has a `lock` prefix.
+    pub(super) locked: bool,
+    /// Cells that the run counted up or down in a way that is safe between threads.
+    counted: Vec<(u64, u8)>,
 }
 
 impl<'w> Space<'w> {
@@ -75,6 +72,8 @@ impl<'w> Space<'w> {
             start: Vec::new(),
             passing: None,
             log: None,
+            locked: false,
+            counted: Vec::new(),
         }
     }
 
@@ -117,6 +116,7 @@ impl<'w> Space<'w> {
             self.cache.fill((u64::MAX, Seen::Nothing));
         }
         self.index.clear();
+        self.counted.clear();
         self.allocated = 0;
         self.sizes.clear();
     }
@@ -194,17 +194,20 @@ impl<'w> Space<'w> {
 
     /// Starts to note what is read of the game's own memory.
     pub(super) fn note_reads(&mut self) {
-        self.log = Some(Log::default());
+        self.log = Some(Vec::new());
     }
 
-    /// The cells that were read since [`Space::note_reads`], as address and length, in order.
-    /// Notes no more. Cells that were written too are left out: what a run counts up, such as
-    /// the users of an object, is no value that it looks up.
+    /// The notes since [`Space::note_reads`], as address and length, in order. Notes no more.
     pub(super) fn take_reads(&mut self) -> Vec<(u64, u8)> {
-        let Log { mut read, written } = self.log.take().unwrap_or_default();
-        let end = |cell: &(u64, u8)| cell.0 + u64::from(cell.1);
-        read.retain(|r| !written.iter().any(|w| r.0 < end(w) && w.0 < end(r)));
-        read
+        self.log.take().unwrap_or_default()
+    }
+
+    /// Whether the last run counted this cell up or down, as code does with the number of
+    /// users of an object that it is about to look at.
+    pub(super) fn counted(&self, (at, len): (u64, u8)) -> bool {
+        let end = |at: u64, len: u8| at + u64::from(len);
+        let mut counted = self.counted.iter();
+        counted.any(|c| c.0 < end(at, len) && at < end(c.0, c.1))
     }
 
     /// Copies memory at `address` into `into`. `false` when some of it is not there.
@@ -299,8 +302,7 @@ impl<'w> Space<'w> {
         if let Some(log) = self.log.as_mut().filter(|_| own) {
             // In the pieces that a compiler would have copied it in.
             let pieces = (0..bytes.min(MAX_NOTED)).step_by(8);
-            log.read
-                .extend(pieces.map(|at| (from + at, (bytes - at).min(8) as u8)));
+            log.extend(pieces.map(|at| (from + at, (bytes - at).min(8) as u8)));
         }
         let mut block = vec![0; bytes as usize];
         self.read(from, &mut block) && self.write(to, &block)
@@ -346,15 +348,20 @@ impl Memory for Space<'_> {
     fn read(&mut self, address: u64, size: usize) -> Option<u128> {
         let own = !self.is_scratch(address);
         if let Some(log) = self.log.as_mut().filter(|_| own) {
-            log.read.push((address, size as u8));
+            log.push((address, size as u8));
         }
         let mut b = [0; 16];
         Space::read(self, address, &mut b[..size]).then(|| u128::from_le_bytes(b))
     }
     fn write(&mut self, address: u64, size: usize, value: u128) -> Option<()> {
-        let own = !self.is_scratch(address);
-        if let Some(log) = self.log.as_mut().filter(|_| own) {
-            log.written.push((address, size as u8));
+        if self.locked && !self.is_scratch(address) {
+            let mut b = [0; 16];
+            Space::read(self, address, &mut b[..size]);
+            let old = u128::from_le_bytes(b);
+            let by = |a: u128, b: u128| a.wrapping_sub(b) << (128 - size * 8);
+            if by(value, old) == by(1, 0) || by(old, value) == by(1, 0) {
+                self.counted.push((address, size as u8));
+            }
         }
         Space::write(self, address, &value.to_le_bytes()[..size]).then_some(())
     }
