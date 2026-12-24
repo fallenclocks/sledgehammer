@@ -610,6 +610,7 @@ fn game(style: Style) -> (Game, Key) {
             b.put(at + 0x14, &[u8::from(i % 8 == 1)]);
             let enemy = b.space(0x20);
             b.put_u32(enemy + 0x18, 70 + i);
+            b.put_u32(enemy + 0x1C, 900 + i);
             b.put_u64(at + 0x20, enemy);
         }
         if table == scripts {
@@ -839,7 +840,7 @@ fn members_that_only_functions_name_are_found() {
     assert_eq!(member("GetSeenArmor"), wanted(&[], 0x30, 4, true));
     assert_eq!(member("IsReady"), wanted(&[], 0x14, 1, false));
     assert_eq!(member("GetEnemyHealth"), None);
-    assert_eq!(member("GetEnemyNumber"), wanted(&[0x20], 0x1C, 4, true));
+    assert_eq!(member("GetEnemyNumber"), wanted(&[0x20], 0x1C, 4, false));
     assert_eq!(member("HasLungs"), wanted(&[], 0x38, 8, false));
     assert_eq!(member("GetSeven"), None);
     assert_eq!(member("CountLungs"), None);
