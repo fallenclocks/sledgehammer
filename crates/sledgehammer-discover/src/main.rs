@@ -12,6 +12,7 @@ mod frozen_cli;
 mod guide_stream;
 mod marked_cli;
 mod pack_cli;
+mod self_names_cli;
 mod trace_cli;
 mod trials_cli;
 mod types_cli;
@@ -23,7 +24,7 @@ use std::process::ExitCode;
 use serde::Serialize;
 use sledgehammer_discover::bindings::{self, BindOptions};
 use sledgehammer_discover::live::Harvest;
-use sledgehammer_discover::naming::{file_sha256, Evidence, NameBook};
+use sledgehammer_discover::naming::{file_sha256, Evidence, NameBook, NameRecord};
 use sledgehammer_discover::{catalog, discover, drill, DrillScore};
 use sledgehammer_scan::{enumerate_classes, PeImage};
 
@@ -104,6 +105,11 @@ Private offline projects (share only the report's counts.json):
                                         (invariants appear as hashes)
   sqlite <game.exe> [--json]            SQLite inside a game: its version and where its
                                         functions are, from the list it carries
+  self-names <game.exe> [--find <text>] [--out <self-names.json>] [--book <names.json>]
+        [--json]                        function names, source files and lines from the
+                                        program's own assertions and logs
+                                        (sledgehammer.self-names/1); --book offers the
+                                        sure ones to the game's name book
   address-db --exe <game.exe> --out <db.json> [--runtime-out <rt.json>]
         [--domain <name>] [--json]
                                         build a clean-room universal address database
@@ -537,6 +543,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "frozen" {
         return frozen_cli::run_frozen(rest);
+    }
+    if command == "self-names" {
+        return self_names_cli::run_self_names(rest);
     }
     if command == "types" {
         return types_cli::run_types(rest);
@@ -4982,10 +4991,38 @@ fn run_narration_align(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Offers names to the name book at `path`, which is made if it is missing. Returns how
+/// many it took.
+fn offer_to_book(
+    path: &str,
+    exe_sha256: &str,
+    records: impl IntoIterator<Item = NameRecord>,
+) -> Result<usize, String> {
+    use sledgehammer_discover::naming::{Offer, NAME_BOOK_FORMAT};
+
+    let (mut book, previous) = if Path::new(path).exists() {
+        let bytes = read(path)?;
+        let book = NameBook::open(&bytes, exe_sha256).map_err(|e| format!("{path}: {e}"))?;
+        (book, Some(file_sha256(&bytes)))
+    } else {
+        let book = NameBook {
+            format: NAME_BOOK_FORMAT,
+            exe_sha256: exe_sha256.to_owned(),
+            names: std::collections::BTreeMap::new(),
+        };
+        (book, None)
+    };
+    let mut taken = 0;
+    for record in records {
+        taken += usize::from(!matches!(book.offer(record), Offer::Kept));
+    }
+    book.save(Path::new(path), exe_sha256, previous.as_deref())?;
+    Ok(taken)
+}
+
 fn run_subtract_library(args: &[String]) -> Result<ExitCode, String> {
     use sledgehammer_discover::library_match::{records, subtract, LibraryNames, SubtractOptions};
     use sledgehammer_discover::match_builds::match_builds;
-    use sledgehammer_discover::naming::{Offer, NAME_BOOK_FORMAT};
 
     let mut flags = std::collections::BTreeMap::<&str, &str>::new();
     let mut json = false;
@@ -5058,29 +5095,7 @@ fn run_subtract_library(args: &[String]) -> Result<ExitCode, String> {
 
     let mut offered = None;
     if let Some(book_path) = flags.get("--book") {
-        let path = Path::new(book_path);
-        let (mut book, previous) = if path.exists() {
-            let bytes = read(book_path)?;
-            let book =
-                NameBook::open(&bytes, &game_sha).map_err(|e| format!("{book_path}: {e}"))?;
-            (book, Some(file_sha256(&bytes)))
-        } else {
-            (
-                NameBook {
-                    format: NAME_BOOK_FORMAT,
-                    exe_sha256: game_sha.clone(),
-                    names: std::collections::BTreeMap::new(),
-                },
-                None,
-            )
-        };
-        let mut taken = 0usize;
-        for r in records(&found) {
-            if !matches!(book.offer(r), Offer::Kept) {
-                taken += 1;
-            }
-        }
-        book.save(path, &game_sha, previous.as_deref())?;
+        let taken = offer_to_book(book_path, &game_sha, records(&found))?;
         offered = Some((book_path, taken));
     }
 

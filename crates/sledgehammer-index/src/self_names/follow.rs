@@ -108,7 +108,9 @@ impl<'a, 'b> Program<'a, 'b> {
     /// Eight bytes of the image: an address in it, or a number.
     fn constant(&self, rva: u32) -> Value {
         match self.image.read_u64(Rva(rva)) {
-            Some(n) if self.is_constant(rva) => self.pointer(n).map_or(Value::Number(n), Value::Address),
+            Some(n) if self.is_constant(rva) => {
+                self.pointer(n).map_or(Value::Number(n), Value::Address)
+            }
             _ => Value::Unknown,
         }
     }
@@ -209,11 +211,15 @@ fn vector(r: Register) -> Option<usize> {
 
 /// Does any instruction point at a text? Most functions have none and need not be followed.
 fn mentions_text(program: &Program<'_, '_>, graph: &Graph) -> bool {
-    graph.blocks.values().flat_map(|b| &b.instructions).any(|i| {
-        i.is_ip_rel_memory_operand()
-            && u32::try_from(i.ip_rel_memory_address())
-                .is_ok_and(|rva| program.text(rva).is_some())
-    })
+    graph
+        .blocks
+        .values()
+        .flat_map(|b| &b.instructions)
+        .any(|i| {
+            i.is_ip_rel_memory_operand()
+                && u32::try_from(i.ip_rel_memory_address())
+                    .is_ok_and(|rva| program.text(rva).is_some())
+        })
 }
 
 /// The calls of the function at `entry` that are given a text, in the order of its code.
@@ -260,7 +266,10 @@ pub(super) fn calls(program: &Program<'_, '_>, entry: Rva) -> Vec<Call> {
         }
     }
     // The last visit of a block saw what is true on every path.
-    walk.calls.into_values().filter(|c| !c.texts.is_empty()).collect()
+    walk.calls
+        .into_values()
+        .filter(|c| !c.texts.is_empty())
+        .collect()
 }
 
 fn keep_equal<T: PartialEq>(old: &mut BTreeMap<i64, T>, new: &BTreeMap<i64, T>) -> bool {
@@ -380,10 +389,12 @@ impl Walk<'_, '_, '_> {
         match Self::address(state, i) {
             Value::Stack(at) => state.slot(at),
             Value::Address(rva) if self.program.imports.contains(&rva) => Value::Global(rva),
-            Value::Address(rva) if i.memory_size().size() == 8 => match self.program.constant(rva) {
-                Value::Unknown => Value::Global(rva),
-                known => known,
-            },
+            Value::Address(rva) if i.memory_size().size() == 8 => {
+                match self.program.constant(rva) {
+                    Value::Unknown => Value::Global(rva),
+                    known => known,
+                }
+            }
             Value::Unknown if i.memory_index() == Register::None => {
                 Value::Member(i.memory_displacement64() as i64)
             }
@@ -416,7 +427,8 @@ impl Walk<'_, '_, '_> {
             Value::Stack(at) => (state.slot(at), state.slot(at + 8)),
             Value::Address(rva) => (
                 self.program.constant(rva),
-                rva.checked_add(8).map_or(Value::Unknown, |rva| self.program.constant(rva)),
+                rva.checked_add(8)
+                    .map_or(Value::Unknown, |rva| self.program.constant(rva)),
             ),
             _ => (Value::Unknown, Value::Unknown),
         }
@@ -440,8 +452,18 @@ impl Walk<'_, '_, '_> {
                 let value = self.characters(state, i);
                 Self::set(state, i, value);
             }
-            M::Movups | M::Movaps | M::Movupd | M::Movapd | M::Movdqu | M::Movdqa | M::Vmovups
-            | M::Vmovaps | M::Vmovupd | M::Vmovapd | M::Vmovdqu | M::Vmovdqa
+            M::Movups
+            | M::Movaps
+            | M::Movupd
+            | M::Movapd
+            | M::Movdqu
+            | M::Movdqa
+            | M::Vmovups
+            | M::Vmovaps
+            | M::Vmovupd
+            | M::Vmovapd
+            | M::Vmovdqu
+            | M::Vmovdqa
                 if i.memory_size().size() <= 16 =>
             {
                 let value = self.halves(state, i, 1);
@@ -573,7 +595,10 @@ impl Walk<'_, '_, '_> {
     fn other(&mut self, state: &mut State, i: &Instruction) {
         let writes = |access| {
             use OpAccess as A;
-            matches!(access, A::Write | A::ReadWrite | A::CondWrite | A::ReadCondWrite)
+            matches!(
+                access,
+                A::Write | A::ReadWrite | A::CondWrite | A::ReadCondWrite
+            )
         };
         let used = self.info.info(i);
         let into_memory = i.op_count() > 0 && writes(used.op0_access());

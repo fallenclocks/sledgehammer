@@ -45,21 +45,29 @@ pub(super) fn is_condition(text: &str) -> bool {
     let calls = text
         .char_indices()
         .any(|(i, c)| c == '(' && text[..i].ends_with(is_word));
-    let signs = ["==", "!=", "<=", ">=", "&&", "||", "->", " < ", " > ", "nullptr", "NULL"];
+    let signs = [
+        "==", "!=", "<=", ">=", "&&", "||", "->", " < ", " > ", "nullptr", "NULL",
+    ];
     calls || text.starts_with('!') || signs.iter().any(|sign| text.contains(sign))
 }
 
 /// A text with places for values in it: `%d`, `%-5s`, `{}` or `{0:x}`.
 pub(super) fn is_format(text: &str) -> bool {
     let printf = text.replace("%%", "").split('%').skip(1).any(|after| {
-        let kind = after.trim_start_matches(|c: char| c.is_ascii_digit() || "-+ #.*lhzjtILw".contains(c));
+        let kind =
+            after.trim_start_matches(|c: char| c.is_ascii_digit() || "-+ #.*lhzjtILw".contains(c));
         kind.starts_with(|c| "diouxXcCpneEfFgGaAsS".contains(c))
     });
     printf
         || text.split('{').skip(1).any(|after| {
             let inside = after.split(':').next().unwrap_or("");
             after.contains('}')
-                && inside.split('}').next().unwrap_or("").bytes().all(|b| b.is_ascii_digit())
+                && inside
+                    .split('}')
+                    .next()
+                    .unwrap_or("")
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
         })
 }
 
@@ -107,7 +115,8 @@ pub(super) fn is_compound(name: &str) -> bool {
     let b = name.as_bytes();
     name.contains("::")
         || name.trim_matches('_').contains('_')
-        || b.windows(2).any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+        || b.windows(2)
+            .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
 }
 
 #[cfg(test)]
@@ -140,7 +149,13 @@ mod tests {
             Some("Unit::Heal")
         );
         assert_eq!(name("Pool<Unit>::~Pool").as_deref(), Some("Pool::~Pool"));
-        for no in ["Heal the unit", "count(x)", "%s::%d", "Unit::Heal::<lambda_1>::operator ()", ""] {
+        for no in [
+            "Heal the unit",
+            "count(x)",
+            "%s::%d",
+            "Unit::Heal::<lambda_1>::operator ()",
+            "",
+        ] {
             assert_eq!(name(no), None, "{no}");
         }
         assert!(is_compound("HealUnit") && is_compound("heal_unit") && is_compound("Unit::Heal"));

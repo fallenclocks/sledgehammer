@@ -234,3 +234,302 @@ pub fn learn(image: &PeImage<'_>, exe_sha256: &str) -> Report {
     }
     report
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sledgehammer_scan::testing::{
+        section_rva, Blob, PeBuilder, DEFAULT_IMAGE_BASE, SCN_CODE, SCN_RDATA,
+    };
+
+    /// A program under construction: functions, and the texts they point at.
+    struct Game {
+        code: Blob,
+        at: usize,
+        data: Blob,
+        texts: usize,
+        functions: Vec<(u32, u32)>,
+    }
+
+    /// Where the called functions are. They only return.
+    const REPORT: u32 = 0x10;
+    const LOG: u32 = 0x20;
+    const REGISTER: u32 = 0x30;
+    const MAKE_STRING: u32 = 0x40;
+    const UNWIND: usize = 0x4000;
+
+    const RCX: [u8; 3] = [0x48, 0x8D, 0x0D];
+    const RDX: [u8; 3] = [0x48, 0x8D, 0x15];
+    const R9: [u8; 3] = [0x4C, 0x8D, 0x0D];
+
+    impl Game {
+        fn new() -> Self {
+            let mut code = Blob::code(section_rva(0), 0x8000);
+            for f in [REPORT, LOG, REGISTER, MAKE_STRING] {
+                code.put(f as usize, &[0xC3]);
+            }
+            Self {
+                code,
+                at: 0x100,
+                data: Blob::data(section_rva(1), 0x8000),
+                texts: 0,
+                functions: Vec::new(),
+            }
+        }
+
+        fn put(&mut self, bytes: &[u8]) {
+            self.code.put(self.at, bytes);
+            self.at += bytes.len();
+        }
+
+        fn point(&mut self, register: [u8; 3], rva: u32) {
+            self.put(&register);
+            let next = self.code.rva + self.at as u32 + 4;
+            self.put(&rva.wrapping_sub(next).to_le_bytes());
+        }
+
+        fn text(&mut self, register: [u8; 3], text: &str) {
+            let rva = self.data.put_cstr(self.texts, text);
+            self.texts += text.len() + 1;
+            self.point(register, rva);
+        }
+
+        fn wide_text(&mut self, register: [u8; 3], text: &str) {
+            self.texts += self.texts % 2;
+            let wide: Vec<u8> = text
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            let rva = self.data.put(self.texts, &wide);
+            self.texts += wide.len();
+            self.point(register, rva);
+        }
+
+        fn call(&mut self, function: u32) {
+            let next = self.at as u32 + 5;
+            self.put(&[0xE8]);
+            self.put(&function.wrapping_sub(next).to_le_bytes());
+        }
+
+        /// One function with its frame. Returns its address.
+        fn function(&mut self, body: impl FnOnce(&mut Self)) -> Rva {
+            let start = self.at;
+            self.put(&[0x48, 0x83, 0xEC, 0x58]);
+            body(self);
+            self.put(&[0x48, 0x83, 0xC4, 0x58, 0xC3]);
+            let rva = |at| section_rva(0) + at as u32;
+            self.functions.push((rva(start), rva(self.at)));
+            self.at = (self.at + 31) & !15;
+            Rva(rva(start))
+        }
+
+        /// `Report("condition", "file", line, "function")`.
+        fn assertion(&mut self, name: &str, file: &str, line: u32) {
+            self.text(RCX, &format!("count > {line}"));
+            self.text(RDX, file);
+            self.put(&[0x41, 0xB8]);
+            self.put(&line.to_le_bytes());
+            self.text(R9, name);
+            self.call(REPORT);
+        }
+
+        /// Enough of a program to see what `REPORT` takes: some functions in some files.
+        fn filled(mut self) -> Self {
+            for file in ["map", "net", "path", "sound"] {
+                for (line, name) in [(20, "Load"), (40, "Save")] {
+                    self.function(|g| {
+                        g.assertion(
+                            &format!("{file}::{name}All"),
+                            &format!(r"src\{file}.cpp"),
+                            line,
+                        );
+                    });
+                }
+            }
+            self
+        }
+
+        fn learn(mut self) -> Report {
+            // Unwind data of version 1 that describes nothing.
+            self.data.put(0x7F00, &[1, 0, 0, 0]);
+            for (k, &(start, end)) in self.functions.iter().enumerate() {
+                self.data.put_u32(UNWIND + 12 * k, start);
+                self.data.put_u32(UNWIND + 12 * k + 4, end);
+                self.data
+                    .put_u32(UNWIND + 12 * k + 8, section_rva(1) + 0x7F00);
+            }
+            let bytes = PeBuilder::new()
+                .section(".text", SCN_CODE, self.code.bytes)
+                .section(".rdata", SCN_RDATA, self.data.bytes)
+                .data_directory(
+                    3,
+                    section_rva(1) + UNWIND as u32,
+                    12 * self.functions.len() as u32,
+                )
+                .build_mapped();
+            let image = PeImage::from_mapped(&bytes, DEFAULT_IMAGE_BASE).unwrap();
+            learn(&image, &"AB".repeat(32))
+        }
+    }
+
+    fn named(report: &Report, function: Rva) -> Option<&SelfName> {
+        report.names.iter().find(|n| n.function == function)
+    }
+
+    #[test]
+    fn an_assertion_names_its_function_with_file_and_line() {
+        let mut game = Game::new().filled();
+        let heal = game.function(|g| {
+            g.assertion("Unit::Heal", r"src\unit.cpp", 120);
+            g.assertion("ClampValue", r"src\math.h", 9);
+            g.assertion("Unit::Heal", r"src\unit.cpp", 110);
+        });
+        let hurt = game.function(|g| {
+            g.assertion("ClampValue", r"src\math.h", 9);
+            g.assertion("Unit::Hurt", r"src\unit.cpp", 140);
+        });
+        let clamp = game.function(|g| g.assertion("ClampValue", r"src\math.h", 9));
+        let report = game.learn();
+
+        assert_eq!(
+            (report.functions_seen, report.functions_with_texts),
+            (11, 11)
+        );
+        assert_eq!(report.exe_sha256, "ab".repeat(32));
+        assert_eq!(report.note, None);
+        let name = named(&report, heal).unwrap();
+        assert_eq!(
+            (name.name.as_str(), name.grade),
+            ("Unit::Heal", Grade::Sure)
+        );
+        assert_eq!(
+            (name.file.as_deref(), name.line),
+            (Some(r"src\unit.cpp"), Some(110))
+        );
+        let clamped = Contained {
+            name: "ClampValue".into(),
+            file: Some(r"src\math.h".into()),
+            line: Some(9),
+        };
+        assert_eq!(name.contains, [clamped]);
+        assert_eq!(named(&report, hurt).unwrap().name, "Unit::Hurt");
+        assert_eq!(
+            named(&report, clamp).unwrap().doubt,
+            Some(Doubt::SaidElsewhere)
+        );
+
+        // Only sure names go to the name book.
+        let records: Vec<NameRecord> = report.records().collect();
+        assert_eq!(records.len(), 10);
+        assert!(records
+            .iter()
+            .all(|r| r.rva != clamp && r.evidence == Evidence::SelfNamed));
+        let record = records.iter().find(|r| r.rva == heal).unwrap();
+        assert_eq!(record.name, "Unit::Heal");
+        assert_eq!(
+            record.notes[1..],
+            [r"src\unit.cpp, line 110", "contains ClampValue"]
+        );
+    }
+
+    #[test]
+    fn a_log_that_gets_the_same_name_from_all_calls_of_a_function_takes_its_name() {
+        let mut game = Game::new();
+        let functions: Vec<Rva> = ["DropUnit", "FindUnit", "HealUnit", "MoveUnit"]
+            .iter()
+            .enumerate()
+            .map(|(k, name)| {
+                game.function(|g| {
+                    for part in 0..2 {
+                        g.wide_text(RCX, name);
+                        g.text(RDX, &format!("part {k}{part}: %d"));
+                        g.call(LOG);
+                    }
+                })
+            })
+            .collect();
+        let report = game.learn();
+        assert_eq!(report.names.len(), 4);
+        let name = named(&report, functions[2]).unwrap();
+        assert_eq!((name.name.as_str(), name.grade), ("HealUnit", Grade::Sure));
+        assert_eq!((&name.file, name.line), (&None, None));
+    }
+
+    #[test]
+    fn a_list_that_functions_enter_names_in_names_nothing() {
+        // The same as the log, but nothing tells that a message is reported.
+        let mut game = Game::new();
+        for (k, name) in ["DropUnit", "FindUnit", "HealUnit", "MoveUnit"]
+            .iter()
+            .enumerate()
+        {
+            game.function(|g| {
+                for part in 0..2 {
+                    g.text(RCX, name);
+                    g.text(RDX, &format!("part {k}{part}"));
+                    g.call(REGISTER);
+                }
+            });
+        }
+        let report = game.learn();
+        assert_eq!(report.functions_with_texts, 4);
+        assert!(report.names.is_empty());
+        assert!(report.note.unwrap().contains("No function has a sure name"));
+    }
+
+    #[test]
+    fn a_text_in_a_string_object_is_followed() {
+        let mut game = Game::new().filled();
+        let heal = game.function(|g| {
+            // MakeString(&name, "Unit::Heal"), which returns the object.
+            g.put(&[0x48, 0x8D, 0x4C, 0x24, 0x30]);
+            g.text(RDX, "Unit::Heal");
+            g.call(MAKE_STRING);
+            g.put(&[0x49, 0x89, 0xC1]);
+            g.text(RCX, "count > 1");
+            g.text(RDX, r"src\unit.cpp");
+            g.put(&[0x41, 0xB8, 77, 0, 0, 0]);
+            g.call(REPORT);
+        });
+        let report = game.learn();
+        let name = named(&report, heal).unwrap();
+        assert_eq!((name.name.as_str(), name.line), ("Unit::Heal", Some(77)));
+    }
+
+    #[test]
+    fn a_text_that_only_one_path_brings_is_not_known() {
+        let game = |jump: &[u8]| {
+            let mut game = Game::new().filled();
+            let f = game.function(|g| {
+                g.text(R9, "Unit::Heal");
+                g.text(RCX, "count > 1");
+                g.put(&[0x85, 0xD2]);
+                g.put(jump);
+                g.text(R9, "Unit::Hurt");
+                g.text(RDX, r"src\unit.cpp");
+                g.call(REPORT);
+            });
+            let report = game.learn();
+            named(&report, f).map(|n| n.name.clone())
+        };
+        assert_eq!(game(&[0x90, 0x90]).as_deref(), Some("Unit::Hurt"));
+        // jne over the second name: either may arrive at the call.
+        assert_eq!(game(&[0x75, 7]), None);
+    }
+
+    #[test]
+    fn a_program_without_functions_or_readable_code_says_so() {
+        let report = Game::new().learn();
+        assert!(report.note.unwrap().contains("no list of its functions"));
+        let mut game = Game::new().filled();
+        for _ in 0..200 {
+            let start = game.at;
+            game.function(|_| {});
+            game.code.put(start, &[0x06; 9]);
+        }
+        let report = game.learn();
+        assert!(report.names.is_empty());
+        assert!(report.note.unwrap().contains("not readable"));
+    }
+}

@@ -182,3 +182,138 @@ fn among_strangers(candidates: &[Candidate<'_>], at: usize) -> bool {
     let others = candidates[from..at].iter().chain(&candidates[at + 1..to]);
     !others.filter(near).any(|x| x.class() == Some(class))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Functions in the order of their addresses. Each says names, with a file and a line.
+    fn graded(functions: &[&[(&str, &str, u32)]]) -> Vec<(String, Option<Doubt>)> {
+        let said: Vec<Said> = (1u32..)
+            .zip(functions)
+            .map(|(k, names)| Said {
+                function: 0x1000 * k,
+                names: names
+                    .iter()
+                    .map(|&(name, file, line)| Spoken {
+                        name: name.into(),
+                        file: (!file.is_empty()).then(|| file.into()),
+                        line: (line > 0).then_some(line),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let graded = names(&said);
+        for n in &graded {
+            assert_eq!(n.grade == Grade::Sure, n.doubt.is_none());
+        }
+        graded.into_iter().map(|n| (n.name, n.doubt)).collect()
+    }
+
+    fn doubts(functions: &[&[(&str, &str, u32)]]) -> Vec<Option<Doubt>> {
+        graded(functions)
+            .into_iter()
+            .map(|(_, doubt)| doubt)
+            .collect()
+    }
+
+    #[test]
+    fn a_name_that_several_functions_say_is_a_lead() {
+        // `Clamp` was built into both. The names that only they say are their own.
+        let clamp = ("ClampValue", "math.cpp", 9);
+        assert_eq!(
+            graded(&[
+                &[clamp, ("HealUnit", "unit.cpp", 10)],
+                &[("HurtUnit", "unit.cpp", 30), clamp],
+                &[clamp],
+            ]),
+            [
+                ("HealUnit".into(), None),
+                ("HurtUnit".into(), None),
+                ("ClampValue".into(), Some(Doubt::SaidElsewhere)),
+            ]
+        );
+    }
+
+    #[test]
+    fn functions_of_the_same_name_are_told_apart_by_their_lines() {
+        let two = |file, a, b| doubts(&[&[("AddUnit", file, a)], &[("AddUnit", file, b)]]);
+        assert_eq!(two("unit.cpp", 10, 40), [None, None]);
+        let lead = Some(Doubt::SaidElsewhere);
+        assert_eq!(two("unit.cpp", 10, 10), [lead, lead]);
+        // Without a line, or from a header, it may be the same function in two places.
+        assert_eq!(two("unit.cpp", 0, 40), [lead, lead]);
+        assert_eq!(two("unit.h", 10, 40), [lead, lead]);
+    }
+
+    #[test]
+    fn names_that_are_often_of_built_in_functions_are_leads() {
+        assert_eq!(
+            doubts(&[
+                &[("Unit::~Unit", "unit.cpp", 10)],
+                &[("Unit::Heal", "unit.h", 20)],
+                &[("Unit::Hurt", "unit.cpp", 30)],
+                &[("terrain", "unit.cpp", 40)],
+                &[("Unit::At", "unit.cpp", 50)],
+                &[
+                    ("Unit::Move", "unit.cpp", 60),
+                    ("Unit::Stop", "unit.cpp", 70)
+                ],
+            ]),
+            [
+                Some(Doubt::Destructor),
+                Some(Doubt::Header),
+                None,
+                Some(Doubt::PlainWord),
+                Some(Doubt::PlainWord),
+                Some(Doubt::SeveralNames),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_out_of_the_order_of_its_file_is_a_lead() {
+        let middle = |name, line| {
+            let file = "unit.cpp";
+            let d = doubts(&[
+                &[("DropUnit", file, 10)],
+                &[(name, file, line)],
+                &[("SaveUnit", file, 30)],
+            ]);
+            assert_eq!((d[0], d[2]), (None, None));
+            d[1]
+        };
+        assert_eq!(middle("AddUnit", 20), None, "in the order of the lines");
+        assert_eq!(middle("HealUnit", 90), None, "in the order of the names");
+        assert_eq!(middle("AddUnit", 90), Some(Doubt::OutOfOrder));
+    }
+
+    #[test]
+    fn a_method_among_other_classes_is_a_lead() {
+        let d = doubts(&[
+            &[("Unit::Drop", "", 0)],
+            &[("Pool::Take", "", 0)],
+            &[("Unit::Heal", "", 0)],
+            &[("LoadAll", "", 0)],
+        ]);
+        assert_eq!(d, [None, Some(Doubt::OtherClasses), None, None]);
+    }
+
+    #[test]
+    fn the_first_line_of_each_name_is_kept() {
+        let said = [Said {
+            function: 0x1000,
+            names: [40, 20, 30]
+                .map(|line| Spoken {
+                    name: "HealUnit".into(),
+                    file: Some("unit.cpp".into()),
+                    line: Some(line),
+                })
+                .to_vec(),
+        }];
+        let names = names(&said);
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[0].line, Some(20));
+        assert!(names[0].contains.is_empty());
+    }
+}

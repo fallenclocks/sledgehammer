@@ -213,7 +213,10 @@ impl Receivers {
     /// The name of the caller in this call, if it is a log or an assertion.
     pub(super) fn spoken(&self, call: &Call) -> Option<Spoken> {
         let kind = |k: u8| self.kinds.get(&(call.callee, k)).copied();
-        let (at, text) = call.texts.iter().find(|(k, _)| kind(*k) == Some(Kind::Caller))?;
+        let (at, text) = call
+            .texts
+            .iter()
+            .find(|(k, _)| kind(*k) == Some(Kind::Caller))?;
         let name = text::function_name(text)?;
         let mut others = call.texts.iter().filter(|(k, _)| k != at);
         let message = others
