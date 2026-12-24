@@ -7,7 +7,7 @@ sledgehammer-discover self-names <game.exe> --find Heal --out .sledgehammer-loca
 ```
 
 ```
-1638 sure names and 1202 leads from 214 source files (23886 functions looked at)
+2214 sure names and 1356 leads from 412 source files (61204 functions looked at)
 
 heal: 3 functions
   0x001A2B30  Unit::Heal  unit.cpp:120  contains ClampValue
@@ -72,15 +72,15 @@ Each name was compared with the program's own symbols (PDB), which the command d
 | **OpenCV 4.9, debug build** | MSVC | **2247 of 2250 (99.9%)** | 3194 of 3199 |
 | **Azure Kinect recorder** | MSVC | **82 of 82** | 22 of 24 |
 
-The rules were made on the first three programs, and one of them was changed after a look at msquic. The programs in bold were only scored. The public symbols of OpenCV leave out static functions: 337 more sure names could not be checked.
+The programs in bold were only scored, and no rule was changed for them. The others were looked at while the rules were made. The public symbols of OpenCV leave out static functions: 337 more sure names could not be checked.
 
 A lead was the named function or had its code in it in 97 to 100 of 100 cases, wherever the symbols record what was built in. Nearly all sure names that are wrong are of a function that was built into its only caller.
 
 A program without such texts gives nothing and says so: Arx Libertatis, ChakraCore, V8 8.4, WinMerge, PhysX, the DirectX shader compiler and XAudio2 all gave no name at all.
 
-Before this, the name book held no name from these texts, and of the 9,900 functions with a sure name above, fewer than 30 had a name from another rule. Taking simply the only name-like text of a function that no other function uses would be right in 6 to 93 of 100 cases, depending on the program, and it names functions in programs that have no such logs at all, nearly always wrongly.
+Before this, the name book held no name from these texts: of the 9,985 functions with a sure name in these programs, 27 had a name from another rule. The simplest rule, to take the only name-like text of a function that no other function uses, was right in 6 to 93 of 100 cases in the programs of the table and in 0 to 63 of 100 in the programs without such logs, and nothing tells which case it is.
 
-Time and memory, on one core: 0.8 seconds and 25 MB for a game of 10,000 functions, 6 seconds and 110 MB for OpenCV with 80,000, 6 seconds and 200 MB for its debug build with 305,000. It uses all cores.
+Time and memory: 0.8 seconds of one core and 25 MB for a game of 10,000 functions, 6 seconds and 110 MB for OpenCV with 80,000, 6 seconds and 200 MB for its debug build with 305,000. The work is shared by all cores.
 
 ## Limits
 
