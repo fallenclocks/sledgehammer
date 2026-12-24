@@ -95,10 +95,10 @@ pub use sledgehammer_goals::{
 pub use sledgehammer_index::{
     access, address_db, anchor_queue, api_anchors, audit, bindings, callgraph, catalog, cfg,
     contract, decode, dehash, discover, evidence, flow, fog, ghidra, il2cpp, initializers,
-    inventory, leaf, live, live_registry, locator_synth, memory_db, module_index, naming,
-    object_graph, observations, project, recordings, reflection, reflection_live, reflection_scan,
-    registered, run_directions, shrt_writer, static_vtables, structure, structure_v2, toolchain,
-    trace, unreal, watch_observation, watch_promote,
+    inventory, leaf, live, live_registry, locator_synth, marked_save, memory_db, module_index,
+    naming, object_graph, observations, project, recordings, reflection, reflection_live,
+    reflection_scan, registered, run_directions, shrt_writer, static_vtables, structure,
+    structure_v2, toolchain, trace, unreal, watch_observation, watch_promote,
 };
 
 /// Engine packs (`sledgehammer.engine-pack/1`) plus cross-build verification (`verify`).

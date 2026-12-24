@@ -55,6 +55,7 @@ use sledgehammer_hook::{CanaryBank, ProbeBank, ProbeKind};
 use crate::feed::{evaluate_triggers, FeedRingBuffer, ReactBaseline};
 use crate::guard_hook::GuardHook;
 use crate::input_guard::InputGuard;
+use crate::marked_save::{self, GameModule, MarkedSearch};
 use crate::memscan::{Memory, Scanner, ValueType};
 use crate::player::{PlayOptions, PlayOutcome, Player};
 use crate::pointer_path::find_pointer_paths;
@@ -67,7 +68,7 @@ use crate::protocol::{
 };
 use crate::sampler::{game_has_focus, key_down, EventSink};
 use crate::shots::{Shooter, DEFAULT_MAX_SIDE, DEFAULT_QUALITY};
-use crate::watch::Watcher;
+use crate::watch::{class_of_table, Watcher};
 
 /// Longest request line accepted.
 const MAX_REQUEST: u64 = 64 * 1024;
@@ -606,6 +607,27 @@ fn main_module() -> (u64, u64) {
     (base, size)
 }
 
+/// The game module's code, as it is mapped now: a packed game has it elsewhere than its file
+/// says.
+fn game_module((base, size): (u64, u64)) -> GameModule {
+    let mut code: Vec<(u64, u64)> = Vec::new();
+    let end = base.saturating_add(size);
+    let mut addr = base;
+    while addr < end {
+        let Some(mbi) = query(addr) else { break };
+        let start = mbi.BaseAddress as u64;
+        let next = start.saturating_add(mbi.RegionSize as u64);
+        if next <= addr {
+            break;
+        }
+        if is_executable_page(&mbi) {
+            code.push((start, next.min(end)));
+        }
+        addr = next;
+    }
+    GameModule { base, size, code }
+}
+
 fn is_executable_page(mbi: &MEMORY_BASIC_INFORMATION) -> bool {
     if mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 {
         return false;
@@ -1016,6 +1038,7 @@ struct State {
     launch_id: Option<String>,
     module: (u64, u64),
     scans: BTreeMap<String, Scanner>,
+    marked: Option<MarkedSearch>,
     object_snapshots: BTreeMap<String, ObjectSnapshot>,
     watcher: Option<Watcher>,
     canary: Option<CanaryBank>,
@@ -1169,6 +1192,26 @@ impl State {
                     "scoped": range.is_some(),
                     "slots": out_slots,
                 }))
+            }
+            Request::Marked { marks } => {
+                // The last search is dropped first, so its memory is free again.
+                self.marked = None;
+                let game = game_module(self.module);
+                let (mut report, search) = marked_save::find(&mem, &game, &marks)?;
+                for group in &mut report.groups {
+                    group.class = group.vtable_rva.and_then(|rva| {
+                        class_of_table(self.module, self.module.0 + u64::from(rva))
+                    });
+                }
+                self.marked = Some(search);
+                serde_json::to_value(report).map_err(|e| e.to_string())
+            }
+            Request::MarkedMoved { mark } => {
+                let search = self
+                    .marked
+                    .as_ref()
+                    .ok_or("no search for marks yet: start with marked")?;
+                Ok(json!({ "moved": marked_save::moved(&mem, search, &mark)? }))
             }
             Request::ScanNext { filter, slot } => {
                 let slot_key = validate_slot_name(slot)?;
@@ -2390,6 +2433,7 @@ impl LiveServer {
                     launch_id: resolved_launch_id,
                     module: main_module(),
                     scans: BTreeMap::new(),
+                    marked: None,
                     object_snapshots: BTreeMap::new(),
                     watcher: None,
                     canary: None,
@@ -2599,6 +2643,7 @@ mod state_tests {
             launch_id: Some("b".repeat(32)),
             module: (0, 0),
             scans: BTreeMap::new(),
+            marked: None,
             object_snapshots: BTreeMap::new(),
             watcher: None,
             canary: None,

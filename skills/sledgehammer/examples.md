@@ -191,6 +191,13 @@ sledgehammer-discover goals watch promote \
   --value-type f32 \
   --json
 
+# Or, with a save that was edited to hold known numbers: one command, then buy something in the game
+sledgehammer-discover goals watch marked \
+  --project .sledgehammer-local/minirpg/project \
+  --exe "/path/to/MiniRpg.exe" \
+  --mark gold=743119 --mark arrows=8231 \
+  --goal gold=player.gold
+
 # 2. Check the 4-stage judge and submit to Desktop's live Approval Inbox
 sledgehammer-discover goals judge \
   --project .sledgehammer-local/minirpg/project \
