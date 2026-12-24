@@ -68,7 +68,7 @@ pub struct World<'s> {
     source: &'s dyn Source,
     /// Pages of each region, filled when first read.
     pages: Vec<Vec<LazyPage>>,
-    read: AtomicU64,
+    held: AtomicU64,
     image: Vec<u8>,
     /// Load address of the program.
     pub base: u64,
@@ -129,7 +129,7 @@ impl<'s> World<'s> {
                 .iter()
                 .map(|r| (0..r.len / PAGE as u64).map(|_| OnceLock::new()).collect())
                 .collect(),
-            read: AtomicU64::new(0),
+            held: AtomicU64::new(0),
             base,
             code,
             starts: functions.iter().map(|f| f.start).collect(),
@@ -162,10 +162,10 @@ impl<'s> World<'s> {
         PeImage::from_mapped(&self.image, self.base).expect("parsed before")
     }
 
-    /// Bytes of the game's memory read so far, the program image aside.
+    /// Bytes of the game's memory that were read and are kept, the program image aside.
     #[must_use]
-    pub fn bytes_read(&self) -> u64 {
-        self.read.load(Ordering::Relaxed)
+    pub fn bytes_held(&self) -> u64 {
+        self.held.load(Ordering::Relaxed)
     }
 
     /// The region that holds `address`.
@@ -193,10 +193,19 @@ impl<'s> World<'s> {
         self.pages[i][n]
             .get_or_init(|| {
                 let mut page = Box::new([0; PAGE]);
-                self.read.fetch_add(PAGE as u64, Ordering::Relaxed);
+                self.held.fetch_add(PAGE as u64, Ordering::Relaxed);
                 self.source.read(address, &mut page[..]).then_some(page)
             })
             .as_deref()
+    }
+
+    /// Whether the page that starts at `address` needs no more reading.
+    pub(super) fn holds(&self, address: u64) -> bool {
+        self.in_image(address).is_some()
+            || self.region_index(address).is_some_and(|i| {
+                let n = (address - self.source.regions()[i].start) as usize / PAGE;
+                self.pages[i][n].get().is_some()
+            })
     }
 
     fn in_image(&self, address: u64) -> Option<usize> {
@@ -271,6 +280,24 @@ impl<'s> World<'s> {
     #[must_use]
     pub fn globals(&self) -> &[(u64, u64)] {
         &self.writable
+    }
+
+    /// Whether `address` is in memory the game writes its own data to: what it allocated, or
+    /// the writable part of its image, and not the data of a library.
+    #[must_use]
+    pub fn is_own_data(&self, address: u64) -> bool {
+        self.region(address)
+            .is_some_and(|r| r.writable && !r.executable && (r.private || self.is_program(address)))
+    }
+
+    /// Whether `address` may be the virtual table of a class: read-only data of the program
+    /// that starts with the address of code. Unlike [`World::virtual_table`], the code need
+    /// not be a known function, since the shortest ones are listed nowhere.
+    #[must_use]
+    pub fn is_class_table(&self, address: u64) -> bool {
+        address.is_multiple_of(8)
+            && self.read_only.iter().any(|s| (s.0..s.1).contains(&address))
+            && self.u64(address).is_some_and(|first| self.in_code(first))
     }
 
     /// The function pointers of a virtual table at `address`: none when it is not one.

@@ -1,7 +1,7 @@
 //! `sledgehammer-discover`: try the discovery and patch-day tools on any game's EXE.
 //!
-//! Commands read local files and run no game code; `frozen` alone reads a running game, and
-//! runs its code in an interpreter, on a copy. `survey`, `self-check`
+//! Commands read local files and run no game code; `frozen` and `types` alone read a running
+//! game, and run its code in an interpreter, on a copy. `survey`, `self-check`
 //! and `drill` print counts only, safe to paste into an issue or a chat.
 //! Keep all game strings, names and key matching reports on your PC.
 
@@ -14,6 +14,7 @@ mod marked_cli;
 mod pack_cli;
 mod trace_cli;
 mod trials_cli;
+mod types_cli;
 mod watch_cli;
 
 use std::path::Path;
@@ -297,6 +298,12 @@ A running single-player game (Windows; the game is only read):
                                         call every function in a frozen copy of the game's
                                         memory and list the ones that change these numbers
                                         from the screen (sledgehammer.frozen-hunt/1)
+  types --process <game.exe> [--copy auto|clone|pause] [--find <text>]...
+        [--address <hex>]... [--out <report.json>] [--json]
+                                        find the game's own list of types in a frozen copy of
+                                        its memory: names, places and kinds of the fields of
+                                        its objects, and which members its script functions
+                                        return (sledgehammer.frozen-types/1)
 
 Engine packs (sledgehammer.engine-pack/1; reads files only):
   pack check <pack.json>...             load and check packs: schema, source lanes,
@@ -522,6 +529,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "frozen" {
         return frozen_cli::run_frozen(rest);
+    }
+    if command == "types" {
+        return types_cli::run_types(rest);
     }
     if command == "game" {
         return Ok(run_autopilot(args));

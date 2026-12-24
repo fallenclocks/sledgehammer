@@ -111,9 +111,22 @@ impl<'w> Runner<'w> {
         function: u64,
         args: &Args,
         budget: u64,
+        on_call: impl FnMut(u64, &Cpu),
+    ) -> Outcome {
+        self.call_with(function, args, budget, |_| (), on_call)
+    }
+
+    /// The same, with changes that `prepare` makes to the frozen moment for this call alone.
+    pub(super) fn call_with(
+        &mut self,
+        function: u64,
+        args: &Args,
+        budget: u64,
+        prepare: impl FnOnce(&mut Space<'w>),
         mut on_call: impl FnMut(u64, &Cpu),
     ) -> Outcome {
         self.space.reset();
+        prepare(&mut self.space);
         let world = self.space.world();
         let mut cpu = Cpu {
             rip: function,
@@ -166,6 +179,7 @@ impl<'w> Runner<'w> {
             let stop = match ins {
                 Some(ins) => {
                     let ins = &self.decoded[ins];
+                    self.space.locked = ins.has_lock_prefix();
                     steps += 1;
                     match cpu.step(ins, &mut self.space) {
                         Ok(()) => None,

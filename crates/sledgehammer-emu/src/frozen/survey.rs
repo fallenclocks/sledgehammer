@@ -99,7 +99,7 @@ const MAX_OBJECTS: usize = 150;
 /// Objects kept for each class.
 const KEPT: usize = 3;
 /// Bytes searched in one go.
-const BLOCK: usize = 1 << 20;
+pub(super) const BLOCK: usize = 1 << 20;
 
 struct Found {
     cells: Vec<Cell>,
@@ -194,7 +194,7 @@ pub fn survey(world: &World<'_>, numbers: &[Number]) -> Survey {
 }
 
 /// The memory the game keeps objects in, in pieces.
-fn blocks(world: &World<'_>) -> Vec<(u64, usize)> {
+pub(super) fn blocks(world: &World<'_>) -> Vec<(u64, usize)> {
     world
         .source()
         .regions()
@@ -209,7 +209,7 @@ fn blocks(world: &World<'_>) -> Vec<(u64, usize)> {
 }
 
 /// Reads one piece, page by page when some of it has gone away.
-fn read_block<'b>(world: &World<'_>, start: u64, bytes: &'b mut [u8]) -> &'b [u8] {
+pub(super) fn read_block<'b>(world: &World<'_>, start: u64, bytes: &'b mut [u8]) -> &'b [u8] {
     if !world.source().read(start, bytes) {
         for (n, page) in bytes.chunks_mut(PAGE).enumerate() {
             if !world.source().read(start + (n * PAGE) as u64, page) {
