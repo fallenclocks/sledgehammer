@@ -12,6 +12,8 @@
 //!   have exactly the bytes the right function had.
 //! * **repairs** every broken or suspect anchor with [`crate::repair`], comparing the
 //!   new build with the previous one when its EXE is available locally.
+//!   A field is found again by the other code that uses the same object
+//!   ([`crate::field_moves`]), and that code is also asked about every field that resolved.
 //! * **applies** `high` confidence repairs (when asked) and the candidates a
 //!   maintainer or agent accepted, then regenerates again so the new build's offsets
 //!   are recorded.
@@ -27,8 +29,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::field_moves::FieldMoves;
 use crate::regen::{regenerate_from, DiffStatus, NewBuild};
-use crate::repair::{Candidate, Confidence, Repair, RepairContext, RepairOptions, Source};
+use crate::repair::{
+    field_sites, Candidate, Confidence, Repair, RepairContext, RepairOptions, Source,
+};
 use crate::roads::{self, IdRoads, RoadCount, RoadInputs, RoadVerdict};
 use crate::struct_diff::{CorrespondenceMethod, DiffBucket, StructDiffReport};
 use crate::use_pairs::pairs_through_uses;
@@ -457,6 +462,18 @@ fn patch_inner(
         _ => None,
     };
 
+    // Reading how objects are used takes time, so only for a table with fields.
+    let has_fields = diff
+        .entries
+        .iter()
+        .any(|e| table.anchors[&e.id].kind == TargetKind::FieldOffset);
+    let field_moves = match (old_image, &witness) {
+        (Some(old), Some(witness)) if has_fields => {
+            Some(FieldMoves::new(old, new_image, witness.pairs()))
+        }
+        _ => None,
+    };
+
     // Checks on everything that resolved.
     let mut checks: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut struct_diff_failed: HashSet<String> = HashSet::new();
@@ -503,6 +520,12 @@ fn patch_inner(
                 entry, old_rva, new_rva, old_image, new_image, witness,
             ));
         }
+        if let (TargetKind::FieldOffset, Some(moves), Some(old)) =
+            (entry.kind, &field_moves, e.old_rva)
+        {
+            let went = moves.ask(&field_sites(entry, old_image, old.0), old.0);
+            failed.extend(went.objection(new_rva.0));
+        }
         if let (Some(sd), Some(old_rva)) = (struct_diff, e.old_rva) {
             let before = failed.len();
             check_resolved_against_struct_diff(entry, old_rva, new_rva, old_image, sd, &mut failed);
@@ -535,7 +558,8 @@ fn patch_inner(
         &anchors,
         RepairOptions::default(),
     )
-    .with_witness(witness.as_ref());
+    .with_witness(witness.as_ref())
+    .with_field_moves(field_moves.as_ref());
     ctx.prepare(&to_repair);
 
     let new_catalog: Option<Catalog> = if struct_diff.is_some() && !to_repair.is_empty() {
@@ -1739,6 +1763,72 @@ mod tests {
         assert_eq!(entry.applied, None);
         assert_eq!(entry.new_rva, None);
         assert_eq!(repair.confidence, Some(Confidence::Medium), "{repair:#?}");
+    }
+
+    /// Patch day for the field that `get` reads. Its signature goes by a string that `get`
+    /// uses on the old build; on the new build `user_of_text` uses it.
+    fn patch_field(moved_to: u32, user_of_text: &str) -> PatchEntry {
+        use crate::use_pairs::tests::{body, code, game, Op};
+        const TEXT: &str = "player health is missing";
+        let functions = |health: u32, text_in: &str| {
+            let text =
+                |name: &str, own: &'static str| Op::Text(if name == text_in { TEXT } else { own });
+            let get = vec![Op::Field(health), text("get", "health was renamed")];
+            let other = vec![Op::Field(0x88), text("other", "another message")];
+            vec![
+                (
+                    "update",
+                    code(&[
+                        body(3, 5),
+                        vec![Op::Field(health)],
+                        body(4, 3),
+                        vec![Op::Call("get"), Op::Text("update of the player")],
+                    ]),
+                ),
+                ("get", code(&[body(1, 4), get, body(2, 9)])),
+                ("other", code(&[body(5, 7), other, body(6, 2)])),
+            ]
+        };
+        let (old_file, _) = game(&functions(0x130, "get"), &[], 0);
+        let (new_file, _) = game(&functions(moved_to, user_of_text), &[], 0x100);
+        let old = PeImage::from_file_bytes(&old_file).unwrap();
+        let new = PeImage::from_file_bytes(&new_file).unwrap();
+        let signature = Signature::FieldDisp {
+            pattern: None,
+            string: Some(TEXT.to_owned()),
+            offset: -7,
+            disp_at: 3,
+            size: 4,
+        };
+        let mut table = AnchorTable::new();
+        table.anchors.insert(
+            "player.health".to_owned(),
+            Anchor::new(TargetKind::FieldOffset, vec![signature]),
+        );
+        let (table, _) = regenerate(&table, &build(&old_file, 100), &old).unwrap();
+        let options = PatchOptions {
+            apply: ApplyPolicy::High,
+            ..PatchOptions::default()
+        };
+        let (_, report) =
+            patch(&table, &build(&new_file, 200), &new, Some(&old), &options).unwrap();
+        entry(&report, "player.health").clone()
+    }
+
+    #[test]
+    fn a_field_whose_signature_broke_is_found_by_the_code_that_uses_it() {
+        let entry = patch_field(0x148, "nobody");
+        assert_eq!(entry.status, PatchStatus::Repaired, "{entry:#?}");
+        assert_eq!(entry.new_rva, Some(Rva(0x148)));
+    }
+
+    #[test]
+    fn a_signature_that_now_reads_another_field_is_suspect() {
+        let entry = patch_field(0x148, "other");
+        assert_eq!(entry.new_rva, Some(Rva(0x88)), "{entry:#?}");
+        assert_eq!(entry.status, PatchStatus::Suspect, "{entry:#?}");
+        let best = &entry.repair.as_ref().unwrap().candidates[0];
+        assert_eq!(best.target, Rva(0x148));
     }
 
     #[test]

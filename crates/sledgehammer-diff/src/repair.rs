@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use sledgehammer_scan::pattern::BytePattern;
 
+use crate::field_moves::FieldMoves;
 use crate::struct_diff::{
     CorrespondenceMethod, DiffBucket, FieldDiff, FunctionDiff, StructDiffReport,
 };
@@ -65,6 +66,10 @@ const MAX_STRINGS: usize = 8;
 const MAX_CANDIDATES: usize = 5;
 /// Candidates that get signatures built for them.
 const MAX_WITH_SIGNATURES: usize = 3;
+/// The note on a field that the structural diff does not agree with itself about.
+const DIFF_CONFLICT: &str = "structural diff flagged ambiguous/conflicting field offset or competing values; manual review required";
+/// Functions tried for a signature of one field.
+const MAX_FIELD_READERS: usize = 8;
 /// Score (percent) a candidate needs to be `high` confidence.
 pub const HIGH_SCORE: u8 = 85;
 /// Lead (percentage points) a `high` candidate needs over the runner-up.
@@ -102,6 +107,8 @@ pub enum Source {
     Manual,
     /// Matched or corroborated via two-build structural diff (`StructDiffReport`).
     StructureDiff,
+    /// Other code that uses the same object shows where the field went ([`crate::field_moves`]).
+    FieldUse,
     /// Relocated via surviving call-graph caller/callee cluster peers that resolved on both builds.
     Cluster,
 }
@@ -232,6 +239,8 @@ pub struct RepairContext<'t, 'o, 'n> {
     cached_new_synth: Option<(CatalogKey, SynthesisIndex)>,
     /// Where the build matcher puts each function.
     witness: Option<&'t Witness>,
+    /// How the fields of objects moved.
+    field_moves: Option<&'t FieldMoves<'t>>,
 }
 
 impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
@@ -279,12 +288,19 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
             cached_new_catalog: None,
             cached_new_synth: None,
             witness: None,
+            field_moves: None,
         }
     }
 
     /// Has every high-confidence repair checked against the build matcher.
     pub(crate) const fn with_witness(mut self, witness: Option<&'t Witness>) -> Self {
         self.witness = witness;
+        self
+    }
+
+    /// Lets `field_offset` anchors be repaired by how other code uses the same object.
+    pub(crate) const fn with_field_moves(mut self, moves: Option<&'t FieldMoves<'t>>) -> Self {
+        self.field_moves = moves;
         self
     }
 
@@ -443,6 +459,11 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
     /// Repairs one anchor. [`Self::prepare`] must have seen it.
     #[must_use]
     pub fn repair(&self, id: &str) -> Repair {
+        if let (Some(moves), Some(entry)) = (self.field_moves, self.entry(id)) {
+            if entry.kind == TargetKind::FieldOffset {
+                return self.repair_field_by_use(id, entry, moves);
+            }
+        }
         let mut repair = self.repair_by_body(id);
         self.heed_witness(id, &mut repair);
         repair
@@ -553,7 +574,13 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
             return Repair::nothing(format!("'{id}' is not in the table"));
         };
         if entry.kind == TargetKind::FieldOffset {
-            return self.repair_field_with_structure_diff(id, &entry, diff, new_catalog);
+            let by_diff = self.repair_field_with_structure_diff(id, &entry, diff, new_catalog);
+            return match self.field_moves {
+                Some(moves) => {
+                    join_field_repairs(by_diff, self.repair_field_by_use(id, &entry, moves))
+                }
+                None => by_diff,
+            };
         }
         if !self.sites.contains_key(id) {
             let site = self.locate_old(id);
@@ -975,10 +1002,7 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
             );
         }
         if has_conflict {
-            notes.push(
-                "structural diff flagged ambiguous/conflicting field offset or competing values; manual review required"
-                    .to_owned(),
-            );
+            notes.push(DIFF_CONFLICT.to_owned());
         }
         if by_offset.is_empty() {
             if notes.is_empty() {
@@ -1110,6 +1134,118 @@ impl<'t, 'o, 'n> RepairContext<'t, 'o, 'n> {
             candidates,
             notes,
         }
+    }
+
+    /// Finds a field again by the code that uses it on both builds ([`FieldMoves`]).
+    fn repair_field_by_use(&self, id: &str, entry: &Anchor, moves: &FieldMoves<'_>) -> Repair {
+        let Some(old_offset) = self.old_offsets.get(id).map(|r| r.0) else {
+            return Repair::nothing(
+                "the baseline build has no offset for this field anchor".to_owned(),
+            );
+        };
+        let sites = field_sites(entry, self.old, old_offset);
+        if sites.is_empty() {
+            return Repair::nothing(
+                "no signature of this field resolves to it on the old build, so there is no code to follow".to_owned(),
+            );
+        }
+        let evidence = moves.ask(&sites, old_offset);
+        let mut confidence = None;
+        let mut candidates = Vec::new();
+        let ranked = evidence.ranked();
+        for &(offset, trust) in ranked.iter().take(MAX_WITH_SIGNATURES) {
+            let readers = evidence.readers.get(&offset).copied().unwrap_or_default();
+            let others = evidence.others.get(&offset).copied().unwrap_or_default();
+            let score = match trust {
+                Confidence::High => 95,
+                Confidence::Medium => 75,
+                Confidence::Low => 45,
+            };
+            let mut candidate = Candidate {
+                target: Rva(offset),
+                function: Rva(0),
+                score,
+                similarity: if evidence.unchanged_reader { 100 } else { score },
+                sources: BTreeSet::from([Source::FieldUse]),
+                evidence: vec![
+                    format!("field +0x{old_offset:X} -> +0x{offset:X}"),
+                    format!(
+                        "{} of the functions its signatures read it in and {} other functions with the same object use it there",
+                        readers.functions, others.functions
+                    ),
+                ],
+                signatures: Vec::new(),
+                notes: Vec::new(),
+            };
+            let places = |of: &BTreeMap<u32, BTreeSet<(u32, u32)>>| -> Vec<(u32, u32)> {
+                of.get(&offset).into_iter().flatten().copied().collect()
+            };
+            let by_reader = self.sign_field(&mut candidate, &places(&evidence.reader_sites));
+            // Another function may work on a class that only shares a base with this one. The
+            // offset is the same today; a person has to say that it is the same field.
+            if !by_reader && self.sign_field(&mut candidate, &places(&evidence.other_sites)) {
+                candidate.notes.push(
+                    "the signature is in another function than before: check that it is the same object".to_owned(),
+                );
+            }
+            let trust = if by_reader {
+                trust
+            } else {
+                trust.max(Confidence::Medium)
+            };
+            confidence.get_or_insert(trust);
+            candidates.push(candidate);
+        }
+        let mut notes = Vec::new();
+        if candidates.is_empty() {
+            notes.push("no matched code shows where this field went".to_owned());
+        } else if ranked.len() > 1 {
+            notes.push("the code that uses this object names more than one offset".to_owned());
+        }
+        if evidence.doubtful_readers > 0 {
+            notes.push(
+                "the function that reads this field uses its fields in another order now, so it cannot say which is which".to_owned(),
+            );
+        }
+        Repair {
+            confidence,
+            candidates,
+            notes,
+        }
+    }
+
+    /// Gives `candidate` signatures at one of `places` (`(function, instruction)` on the new
+    /// build). Says whether it found any.
+    fn sign_field(&self, candidate: &mut Candidate, places: &[(u32, u32)]) -> bool {
+        let mut functions = BTreeSet::new();
+        for &(function, site) in places {
+            functions.insert(function);
+            if functions.len() > MAX_FIELD_READERS {
+                break;
+            }
+            let elsewhere: Vec<Rva> = places
+                .iter()
+                .filter(|(f, _)| *f != function)
+                .take(MAX_FIELD_READERS)
+                .map(|(_, s)| Rva(*s))
+                .collect();
+            match discover::propose_field_signatures(
+                self.new,
+                Rva(site),
+                candidate.target.0,
+                &elsewhere,
+            ) {
+                Ok((proposals, _)) => {
+                    candidate.function = Rva(function);
+                    candidate.signatures = proposals.into_iter().map(|p| p.signature).collect();
+                    candidate.notes.clear();
+                    return true;
+                }
+                Err(why) if candidate.notes.is_empty() => candidate.notes.push(scrub(&why)),
+                Err(_) => {}
+            }
+        }
+        false
     }
 
     /// Scores a function named by hand (an accepted RVA) and builds signatures.
@@ -1952,6 +2088,65 @@ fn is_ambiguous_current_function(diff: &StructDiffReport, rva: u32) -> bool {
     })
 }
 
+/// The old instructions that a field anchor's signatures read `offset` in.
+pub(crate) fn field_sites(entry: &Anchor, old: Option<&PeImage<'_>>, offset: u32) -> Vec<Rva> {
+    let Some(old) = old else {
+        return Vec::new();
+    };
+    let sound = entry
+        .signatures
+        .iter()
+        .filter(|sig| sig.resolve(old) == Ok(Rva(offset)));
+    sound.filter_map(|sig| sig.field_site(old)).collect()
+}
+
+/// Puts what a structural diff says about a field together with what the code that uses it
+/// says. They only make each other stronger when they name the same offset.
+fn join_field_repairs(by_diff: Repair, by_use: Repair) -> Repair {
+    let (Some(diffed), Some(used)) = (by_diff.candidates.first(), by_use.candidates.first()) else {
+        return if by_use.candidates.is_empty() {
+            by_diff
+        } else {
+            let mut repair = by_use;
+            if by_diff.notes.iter().any(|n| n == DIFF_CONFLICT) {
+                repair.confidence = repair.confidence.max(Some(Confidence::Medium));
+            }
+            repair.notes.extend(by_diff.notes);
+            repair
+        };
+    };
+    let mut repair = by_diff.clone();
+    if diffed.target == used.target {
+        let settles = by_diff.confidence == Some(Confidence::Medium)
+            && by_use.confidence == Some(Confidence::High);
+        if settles {
+            repair.confidence = by_use.confidence;
+        }
+        let best = &mut repair.candidates[0];
+        best.sources.insert(Source::FieldUse);
+        best.evidence.extend(used.evidence.iter().cloned());
+        if best.signatures.is_empty() || settles {
+            best.signatures.clone_from(&used.signatures);
+            best.function = used.function;
+        }
+        return repair;
+    }
+    repair.candidates.extend(by_use.candidates.iter().cloned());
+    repair.candidates.truncate(MAX_CANDIDATES);
+    repair.notes.push(format!(
+        "the structural diff puts this field at +0x{:X}, the code that uses the object at +0x{:X}",
+        diffed.target.0, used.target.0
+    ));
+    // Two readings that differ are for a person to settle, however sure the diff was.
+    let at_most = if by_use.confidence == Some(Confidence::High) {
+        Confidence::Low
+    } else {
+        Confidence::Medium
+    };
+    repair.confidence = repair.confidence.max(Some(at_most));
+    repair
+}
+
 fn is_ambiguous_baseline_function(diff: &StructDiffReport, rva: u32) -> bool {
     diff.functions.iter().any(|f| {
         (f.bucket == DiffBucket::AmbiguousConflicting
@@ -2084,6 +2279,55 @@ mod cluster_tests {
             .data_directory(3, pdata_rva, (fns.len() * 12) as u32)
             .build_file();
         (bytes, caller_rva, target_rva, callee_rva)
+    }
+
+    fn field_repair(target: u32, confidence: Confidence, source: Source) -> Repair {
+        let candidate = Candidate {
+            target: Rva(target),
+            function: Rva(0x1000),
+            score: 75,
+            similarity: 75,
+            sources: BTreeSet::from([source]),
+            evidence: Vec::new(),
+            signatures: Vec::new(),
+            notes: Vec::new(),
+        };
+        Repair {
+            confidence: Some(confidence),
+            candidates: vec![candidate],
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn field_repairs_that_differ_wait_for_a_person() {
+        use Confidence::{High, Low, Medium};
+        let diff = |c| field_repair(0x88, c, Source::StructureDiff);
+        for (by_diff, by_use, expected) in [
+            (High, High, Low),
+            (High, Medium, Medium),
+            (High, Low, Medium),
+            (Low, Medium, Low),
+        ] {
+            let used = field_repair(0x90, by_use, Source::FieldUse);
+            let joined = join_field_repairs(diff(by_diff), used);
+            assert_eq!(joined.confidence, Some(expected), "{by_diff:?} {by_use:?}");
+            assert_eq!(joined.candidates.len(), 2);
+        }
+    }
+
+    #[test]
+    fn field_repairs_that_agree_keep_both_sources() {
+        let joined = join_field_repairs(
+            field_repair(0x88, Confidence::Medium, Source::StructureDiff),
+            field_repair(0x88, Confidence::High, Source::FieldUse),
+        );
+        assert_eq!(joined.confidence, Some(Confidence::High));
+        assert_eq!(joined.candidates.len(), 1);
+        assert_eq!(
+            joined.candidates[0].sources,
+            BTreeSet::from([Source::StructureDiff, Source::FieldUse])
+        );
     }
 
     #[test]

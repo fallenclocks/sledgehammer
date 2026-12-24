@@ -217,7 +217,8 @@ const fn source_row(source: Source) -> Evidence {
         Source::Strings => Evidence::Strings,
         Source::Neighbor => Evidence::Position,
         Source::Manual => Evidence::Manual,
-        Source::StructureDiff => Evidence::Structure,
+        // The structural diff reads the same uses of the object, so both are one road.
+        Source::StructureDiff | Source::FieldUse => Evidence::Structure,
         Source::Cluster => Evidence::CallGraph,
     }
 }
