@@ -1,8 +1,8 @@
 //! Lists of members that a compiler laid down as tables: rows of equal size, or pointers to
 //! records.
 
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 
 use super::group::{rising, Group, List, PlaceColumn, Written, FARTHEST};
 use super::image::{Image, Places};
@@ -22,6 +22,8 @@ const FEWEST_RECORDS: usize = 3;
 const FARTHEST_NAME: u32 = 48;
 /// Fewest entries of one shape that are looked at.
 const FEWEST_ENTRIES: usize = 8;
+/// Words in which the end of a table is looked for.
+const LONGEST_TABLE: i32 = 1 << 12;
 /// Families of lists that are taken from one shape.
 const ROUNDS: usize = 4;
 
@@ -863,6 +865,74 @@ fn members(
     list.entries.iter().enumerate().map(member).collect()
 }
 
+/// What a word of a table is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Sort {
+    Number,
+    Code,
+    Data,
+}
+
+impl Sort {
+    /// `None` for an empty word.
+    fn of(image: &Image, at: u32) -> Option<Self> {
+        match image.pointer(at) {
+            Some(to) if image.is_code(to) => Some(Sort::Code),
+            Some(_) => Some(Sort::Data),
+            None => (image.number(at, 4) | image.number(at + 4, 4) != 0).then_some(Sort::Number),
+        }
+    }
+}
+
+/// Where a row of the table around `list` can start, counted from an entry. A table goes on as
+/// long as its words are of the sorts that stand in their column, also in rows whose name cannot
+/// be read. It has to end where a row ends, seen from both sides. Empty words at an end can
+/// belong to the table or lie behind it, and at a place that something points to another table
+/// can begin.
+fn edges(image: &Image, list: &List, name: i32, row: i32) -> Vec<i32> {
+    let words = row / 8;
+    let column = |k: i32| k.rem_euclid(words);
+    let (Some(&first), Some(&last)) = (list.entries.first(), list.entries.last()) else {
+        return Vec::new();
+    };
+    let Some(first_name) = first.checked_add_signed(name) else {
+        return Vec::new();
+    };
+    let sort = |k: i32| Some(Sort::of(image, first_name.checked_add_signed(8 * k)?));
+    let last = (last - first) as i32 / 8;
+    let seen: HashSet<(i32, Option<Sort>)> = (0..=last)
+        .filter_map(|k| Some((column(k), sort(k)?)))
+        .collect();
+    let starts = |with_empty: bool| -> Option<Vec<i32>> {
+        let goes_on = |k: i32| {
+            sort(k).is_some_and(|sort| {
+                let empty = || with_empty || seen.contains(&(column(k), Some(Sort::Number)));
+                seen.contains(&(column(k), sort)) || sort.is_none() && empty()
+            })
+        };
+        let is_empty = |k: &i32| sort(*k).flatten().is_none();
+        let before = (-LONGEST_TABLE..0).rev().find(|&k| !goes_on(k))?;
+        let behind = (last + 1..last + LONGEST_TABLE).find(|&k| !goes_on(k))?;
+        let first = (before + 1..0).find(|k| !is_empty(k)).unwrap_or(0);
+        let end = (last..behind).rev().find(|k| !is_empty(k))? + 1;
+        let pointed = |k: &i32| {
+            let at = first_name.checked_add_signed(8 * k);
+            at.is_some_and(|at| image.pointed.holds(at))
+        };
+        let ends = (end..=behind).chain((last + 1..behind).filter(pointed));
+        let ends: HashSet<i32> = ends.map(column).collect();
+        let starts = (before + 1..=first).chain((before + 1..=0).filter(pointed));
+        let starts: BTreeSet<i32> = starts.map(column).collect();
+        let both = starts.into_iter().filter(|c| ends.contains(c));
+        Some(both.map(|c| name + 8 * c).collect())
+    };
+    let strict = starts(false).unwrap_or_default();
+    if strict.is_empty() {
+        return starts(true).unwrap_or_default();
+    }
+    strict
+}
+
 /// Lists of a group whose numbers are no places, each judged alone: names of functions, or
 /// names of numbers.
 fn without_places(image: &Image, group: &Group<'_>, found: &mut ProgramTypes) {
@@ -875,48 +945,147 @@ fn without_places(image: &Image, group: &Group<'_>, found: &mut ProgramTypes) {
     if group.step.is_none() {
         return;
     }
+    // The names alone do not say where a row starts. The function can stand behind its name or
+    // before it, and the same program can have both. So the places that lie as far from the
+    // name in the row before and in the row behind count as well.
+    let name = group.name as i32;
+    let row = group.length() as i32;
+    let columns: Vec<i32> = (0..row)
+        .step_by(8)
+        .chain((name + 8 - row..0).step_by(8))
+        .chain((row..name + row).step_by(8))
+        .filter(|at| *at != name)
+        .collect();
+    let function = |entry: u32, at: i32| {
+        let target = image.pointer(entry.checked_add_signed(at)?);
+        target.filter(|t| image.is_code(*t))
+    };
     // A function that belongs to a name is there once. One that many rows share, such as the
     // reader of a kind of field, has a name of its own.
-    let own: HashSet<u32> = (0..group.length())
-        .step_by(8)
-        .filter(|at| {
+    let own: HashSet<i32> = columns
+        .iter()
+        .copied()
+        .filter(|&at| {
             let places = group.lists.iter().flat_map(|l| &l.entries);
-            let targets = places.filter_map(|e| image.pointer(e + at));
-            let targets: Vec<u32> = targets.filter(|t| image.is_code(*t)).collect();
+            let targets: Vec<u32> = places.filter_map(|&e| function(e, at)).collect();
             let different: HashSet<&u32> = targets.iter().collect();
             different.len() as f64 >= OWN * targets.len() as f64
         })
         .collect();
+    // Rows that point to each other are a chain. A text at the start of a row is not the name of
+    // the one that points there. The last row points nowhere, so it is none of the entries.
+    let rows: BTreeSet<u32> = group
+        .lists
+        .iter()
+        .flat_map(|l| &l.entries)
+        .copied()
+        .collect();
+    let is_chain = |entry: u32| {
+        let Some(to) = image.pointer(entry + group.name) else {
+            return false;
+        };
+        let Some(row) = rows.range(..=to).next_back() else {
+            return false;
+        };
+        // Names often lie right behind their table, where a next row would be. A real one holds
+        // functions, too.
+        let behind = (to - row) / group.length();
+        let next = row + behind * group.length();
+        let code = |at: u32| image.pointer(at).is_some_and(|to| image.is_code(to));
+        let mut words = (0..group.length()).step_by(8);
+        behind < 2 && words.any(|at| code(entry + at) && code(next + at))
+    };
     for list in &group.lists {
-        let columns = || {
-            (0..group.length())
-                .step_by(8)
-                .filter(|at| *at != group.name)
+        if list.entries.iter().any(|&e| is_chain(e)) {
+            continue;
+        }
+        let code = |at: i32| -> Option<Vec<u32>> {
+            list.entries.iter().map(|&e| function(e, at)).collect()
         };
-        let code = |at: u32| -> Option<Vec<u32>> {
-            let targets = list.entries.iter().map(|e| image.pointer(e + at));
-            targets.map(|t| t.filter(|t| image.is_code(*t))).collect()
+        // Where the first row starts, when the function stands at `at`.
+        let start = |at: i32| {
+            list.at.checked_add_signed(if at < 0 {
+                at
+            } else if at < row {
+                0
+            } else {
+                name
+            })
         };
-        if let Some((target, targets)) = columns().find_map(|at| Some((at, code(at)?))) {
+        let pointed = |at: i32| start(at).is_some_and(|s| image.pointed.holds(s));
+        // The last function of a list that ends right before the table, or the first one of a
+        // list that begins right behind it, is none of the table's.
+        let strange = |at: i32| {
+            let (end, beside) = if at < name {
+                (list.entries.first(), at - 8)
+            } else {
+                (list.entries.last(), at + 8)
+            };
+            end.is_some_and(|&e| function(e, beside).is_some())
+        };
+        let full = columns.iter().filter_map(|&at| Some((at, code(at)?)));
+        let full: Vec<(i32, Vec<u32>)> = full.collect();
+        // Of several, the one whose table something points at, or the first. One row further
+        // can stand a function for every name, too. Then the edges of the table must tell
+        // which one is right.
+        let first = full.iter().find(|c| pointed(c.0)).or(full.first());
+        let twin = first.and_then(|f| full.iter().find(|c| (c.0 - f.0).abs() == row));
+        // `Greater` when a row is more likely to hold its function at `a` than at `b`.
+        let choice = |a: i32, b: i32, neighbours: bool| {
+            let mut edge = edges(image, list, name, row).into_iter().map(|start| {
+                let start = start - if start > name { row } else { 0 };
+                let holds = |at: i32| at >= start && at < start + row;
+                holds(a).cmp(&holds(b))
+            });
+            let one = edge.next().unwrap_or(Ordering::Equal);
+            let agree = edge.all(|e| e == one);
+            let beside = strange(b).cmp(&strange(a));
+            let beside = if neighbours { beside } else { Ordering::Equal };
+            let other = match pointed(a).cmp(&pointed(b)) {
+                by_pointer if by_pointer == beside.reverse() => Ordering::Equal,
+                by_pointer => by_pointer.then(beside),
+            };
+            if agree { one } else { Ordering::Equal }.then(other)
+        };
+        let best = match (first, twin) {
+            (Some(first), Some(twin)) => match choice(first.0, twin.0, true) {
+                Ordering::Greater => Some(first),
+                Ordering::Less => Some(twin),
+                Ordering::Equal => continue,
+            },
+            // One row further, a name has no function. That can be so in the right order, too.
+            (Some(first), None) => {
+                let at = first.0;
+                let other = if at < name { at + row } else { at - row };
+                if choice(at, other, false) == Ordering::Less {
+                    continue;
+                }
+                Some(first)
+            }
+            _ => None,
+        };
+        if let Some(&(target, ref targets)) = best {
             let different: HashSet<u32> = targets.iter().copied().collect();
             if own.contains(&target) && different.len() as f64 >= OWN * targets.len() as f64 {
+                let first = start(target).unwrap_or(list.at);
+                let shift = first as i32 - list.at as i32;
                 found
                     .function_tables
                     .extend(group.step.map(|step| FunctionTable {
-                        start: list.at,
+                        start: first,
                         step,
-                        name: group.name,
-                        target,
+                        name: (name - shift) as u32,
+                        target: (target - shift) as u32,
                         rows: list.entries.len(),
-                        pointed: image.pointing(list.at).next().is_some(),
+                        pointed: image.pointing(first).next().is_some(),
                     }));
                 let rows = list.entries.iter().zip(targets);
                 found
                     .functions
-                    .extend(rows.map(|(&at, code)| NamedFunction {
+                    .extend(rows.map(|(&at, &code)| NamedFunction {
                         name: text(at),
                         code,
-                        at,
+                        at: at.wrapping_add_signed(shift),
                     }));
             }
             continue;

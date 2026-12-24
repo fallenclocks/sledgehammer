@@ -211,7 +211,7 @@ impl Kinds {
         let mut from: BTreeMap<Same, Code> = BTreeMap::new();
         for code in places {
             let f = reader.facts(code);
-            for call in f.calls.iter().filter(|c| reader.target(c) == Some(role.0)) {
+            for call in f.calls.iter().filter(|c| reader.goes_to(c) == Some(role.0)) {
                 let object = f.argument(call, role.1);
                 if result_of(f, object).is_none() {
                     continue;
@@ -241,7 +241,7 @@ impl Kinds {
         // The object of a list of values is a kind too.
         for (&code, (object, name)) in fresh {
             let f = reader.facts(code);
-            for call in f.calls.iter().filter(|c| reader.target(c) == Some(role.0)) {
+            for call in f.calls.iter().filter(|c| reader.goes_to(c) == Some(role.0)) {
                 if f.argument(call, role.1) == Some(*object) {
                     if let Some(kind) = reader.same(code, f.argument(call, role.2), 0) {
                         self.names.insert(kind, name.clone());

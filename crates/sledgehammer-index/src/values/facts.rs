@@ -319,6 +319,15 @@ struct State {
     stack: BTreeMap<i64, (Term, u8)>,
 }
 
+/// The function takes as much of the stack as a register says, which the call before this
+/// instruction has left in place.
+fn takes_stack(i: &Instruction) -> bool {
+    i.mnemonic() == Mnemonic::Sub
+        && i.op0_register() == Register::RSP
+        && i.op_kind(1) == OpKind::Register
+        && i.op1_register() == Register::RAX
+}
+
 #[derive(Default)]
 struct Block {
     code: Vec<Instruction>,
@@ -854,7 +863,7 @@ impl<'p, 'a> Walker<'p, 'a> {
     }
 
     fn run(&mut self, state: &mut State, block: &Block, mut notes: Option<&mut Notes>) {
-        for i in &block.code {
+        for (n, i) in block.code.iter().enumerate() {
             let m = i.mnemonic();
             let width = i.memory_size().size().min(64) as u8;
             let touches = !matches!(
@@ -870,6 +879,9 @@ impl<'p, 'a> Walker<'p, 'a> {
                 FlowControl::Next => {
                     self.step(state, i, memory, width, notes.as_deref_mut());
                 }
+                // It only touches the stack that the function is about to take, and changes
+                // no register. The arguments of the function still wait in theirs.
+                FlowControl::Call if block.code.get(n + 1).is_some_and(takes_stack) => {}
                 FlowControl::Call | FlowControl::IndirectCall => {
                     self.call(state, i, memory, notes.as_deref_mut(), false);
                 }
@@ -938,11 +950,17 @@ impl<'p, 'a> Walker<'p, 'a> {
                 self.set(state, i, value, memory, width, notes);
             }
             Mnemonic::Lea => {
-                let value = match i.op_register(0).size() {
-                    8 => self.address(state, i),
+                let wide = i.op_register(0).size() == 8;
+                let value = self.address(state, i);
+                let value = match self.terms.get(value) {
+                    _ if wide => value,
+                    // A small number that is made from another one, such as a size.
+                    Expr::Constant(c) if i.op_register(0).size() == 4 => {
+                        self.terms.make(Expr::Constant(i64::from(c as u32)))
+                    }
                     _ => self.terms.unknown(),
                 };
-                if let Some(notes) = notes.as_deref_mut() {
+                if let (Some(notes), true) = (notes.as_deref_mut(), wide) {
                     self.take(i, value, true, notes);
                 }
                 self.set(state, i, value, memory, width, notes);

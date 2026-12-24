@@ -21,6 +21,8 @@ const LARGEST: i64 = 1 << 24;
 const FEWEST_LISTS: usize = 20;
 /// Calls that are looked at to find out what one value can be.
 const PATIENCE: u32 = 20_000;
+/// Letters before a text that are looked at.
+const LONGEST_FRONT: u32 = 16;
 /// Entries that count up by one, as choices do and places do not.
 const CHOICES: f64 = 0.6;
 
@@ -29,8 +31,8 @@ const CHOICES: f64 = 0.6;
 pub(super) struct Word {
     pub at: u32,
     pub text: String,
-    /// It starts inside a longer text.
-    pub cut: bool,
+    /// What stands before it when it starts inside a longer text.
+    pub front: String,
 }
 
 /// One call that hands over a number that rises.
@@ -56,7 +58,9 @@ type Way = (u32, usize);
 /// Which of the first arguments are null, known or not known.
 type Pattern = [u8; 4];
 /// A call's target, the argument that is a record, and another argument.
-pub(super) type Role = (u32, usize, usize);
+pub(super) type Role = (Target, usize, usize);
+/// The same for a size. The function is known by its address.
+type SizeRole = (u32, usize, usize);
 
 /// What a value is, whether a small function was written out in place or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -228,26 +232,48 @@ impl<'a> Reader<'a> {
     }
 
     /// The text that a number stands for.
-    fn word(&self, v: i64, hashes: &HashMap<u64, String>) -> Option<(String, bool)> {
+    fn word(&self, v: i64, hashes: &HashMap<u64, String>) -> Option<(String, String)> {
         if let Some(text) = both(v).into_iter().find_map(|h| hashes.get(&h)) {
-            return Some((text.clone(), false));
+            return Some((text.clone(), String::new()));
         }
         self.text(v)
+    }
+
+    /// What a call goes to, when that can be told. A call through a class table is known by its
+    /// slot.
+    pub fn goes_to(&self, call: &Call) -> Option<Target> {
+        match call.target {
+            Target::Direct(_) => self.target(call).map(Target::Direct),
+            Target::Virtual { .. } => Some(call.target),
+            Target::Unknown => None,
+        }
+    }
+
+    /// The address leads to the end of a text, behind its last letter. A name whose front the
+    /// code leaves out ends up there when it is too short.
+    fn is_end(&self, v: i64) -> bool {
+        let before = u32::try_from(v).ok().and_then(|at| at.checked_sub(1));
+        before.is_some_and(|at| {
+            self.image.is_data(at)
+                && matches!(self.image.from(at, 2), [letter, 0] if letter.is_ascii_graphic())
+        })
     }
 
     fn is_code(&self, v: i64) -> bool {
         u32::try_from(v).is_ok_and(|at| self.image.is_code(at))
     }
 
-    /// The text at an address.
-    pub fn text(&self, v: i64) -> Option<(String, bool)> {
+    /// The text at an address, and what stands before it in the same text.
+    pub fn text(&self, v: i64) -> Option<(String, String)> {
         let at = u32::try_from(v).ok().filter(|&at| self.image.is_data(at))?;
         let text = self.image.text(at)?;
-        let before = self.image.from(at.checked_sub(1)?, 1);
-        let cut = before
-            .first()
-            .is_some_and(|b| b.is_ascii_graphic() || *b == b' ');
-        text.one_word().then(|| (text.to_text(), cut))
+        let start = at.checked_sub(LONGEST_FRONT)?;
+        let before = self.image.from(start, LONGEST_FRONT as usize);
+        let front = before
+            .iter()
+            .rposition(|b| !(b.is_ascii_graphic() || *b == b' '));
+        let front = String::from_utf8_lossy(&before[front.map_or(0, |n| n + 1)..]).into_owned();
+        text.one_word().then(|| (text.to_text(), front))
     }
 
     /// The texts that a function takes up. An address that is never stored nor handed over is
@@ -257,8 +283,8 @@ impl<'a> Reader<'a> {
             .taken
             .iter()
             .filter_map(|&(at, v)| {
-                let (text, cut) = self.word(v, hashes)?;
-                Some((v, Word { at, text, cut }))
+                let (text, front) = self.word(v, hashes)?;
+                Some((v, Word { at, text, front }))
             })
             .collect();
         if words.len() > 1 {
@@ -540,6 +566,23 @@ impl<'a> Reader<'a> {
         best
     }
 
+    /// What nearly every name is cut from, such as a mark for members that the code leaves out.
+    /// A name behind it is whole.
+    fn usual_front(&self, lists: &[List]) -> String {
+        let mut names: BTreeMap<&str, HashSet<&str>> = BTreeMap::new();
+        for list in lists {
+            let words = &self.words[list.code as usize];
+            for e in &list.entries {
+                let own = &words[e.words.end - 1];
+                names.entry(&own.front).or_default().insert(&own.text);
+            }
+        }
+        let all: usize = names.values().map(HashSet::len).sum();
+        let most = names.iter().max_by_key(|n| n.1.len());
+        most.filter(|n| n.1.len() >= FEWEST_LISTS && 2 * n.1.len() > all)
+            .map_or_else(String::new, |n| (*n.0).to_owned())
+    }
+
     /// Whether texts between two calls say more about the call before them, not about the one
     /// after. The more alike words decide.
     fn looks_back(&self, lists: &[List]) -> bool {
@@ -553,6 +596,10 @@ impl<'a> Reader<'a> {
             for pair in list.entries.windows(2) {
                 let (x, y) = (&words[pair[0].words.end - 1], &words[pair[1].words.end - 1]);
                 for w in &words[pair[1].words.start..pair[1].words.end - 1] {
+                    // The name itself, taken up twice, tells nothing.
+                    if w.text == x.text || w.text == y.text {
+                        continue;
+                    }
                     match (like(&w.text, &x.text), like(&w.text, &y.text)) {
                         (true, false) => before += 1,
                         (false, true) => after += 1,
@@ -590,13 +637,13 @@ impl<'a> Reader<'a> {
     /// Finds the call that makes a type known, with its size and maybe its kind; then every
     /// such call in the program is a type. Gives the role of the kind.
     fn read_records(&mut self, last: &HashMap<i64, i64>, kinds: &Paths) -> Option<Option<Role>> {
-        let mut sizes: BTreeMap<Role, Vec<(i64, i64, i64)>> = BTreeMap::new();
+        let mut sizes: BTreeMap<SizeRole, Vec<(i64, i64, i64)>> = BTreeMap::new();
         let mut links: BTreeMap<Role, HashMap<i64, Same>> = BTreeMap::new();
         for (&record, &farthest) in last {
             for &code in self.mentions.get(&record).into_iter().flatten() {
                 let f = self.facts(code);
                 for call in &f.calls {
-                    let Some(to) = self.target(call) else {
+                    let Some(goes_to) = self.goes_to(call) else {
                         continue;
                     };
                     let is_record = |&n: &usize| f.constant(f.argument(call, n)) == Some(record);
@@ -606,13 +653,13 @@ impl<'a> Reader<'a> {
                     for n in (0..FOLLOWED).filter(|&n| n != place) {
                         let argument = f.argument(call, n);
                         let size = f.constant(argument).filter(|&v| self.is_size(code, v));
-                        if let Some(size) = size {
+                        if let (Some(size), Target::Direct(to)) = (size, goes_to) {
                             let sizes = sizes.entry((to, place, n)).or_default();
                             sizes.push((size, farthest, record));
                         }
                         if let Some(same) = self.same(code, argument, 0) {
                             links
-                                .entry((to, place, n))
+                                .entry((goes_to, place, n))
                                 .or_default()
                                 .insert(record, same);
                         }
@@ -620,7 +667,7 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        let mut best: Option<((usize, f64), Role)> = None;
+        let mut best: Option<((usize, f64), SizeRole)> = None;
         for (&role, sizes) in &sizes {
             let larger = sizes.iter().filter(|s| s.0 > s.1).count();
             let records: HashSet<i64> = sizes.iter().map(|s| s.2).collect();
@@ -665,10 +712,10 @@ impl<'a> Reader<'a> {
                 }
                 let handed = named_by.and_then(|n| self.text(number(n)?));
                 let name = match handed {
-                    Some((text, cut)) => Some(Word {
+                    Some((text, front)) => Some(Word {
                         at: call.at,
                         text,
-                        cut,
+                        front,
                     }),
                     None => {
                         let words = &self.words[code as usize];
@@ -678,7 +725,7 @@ impl<'a> Reader<'a> {
                 };
                 let kind = role.and_then(|role| {
                     let call = f.calls.iter().rfind(|c| {
-                        self.target(c) == Some(role.0)
+                        self.goes_to(c) == Some(role.0)
                             && f.constant(f.argument(c, role.1)) == Some(record)
                     })?;
                     self.same(code, f.argument(call, role.2), 0)
@@ -820,6 +867,7 @@ struct Found {
     owners: HashMap<Code, BTreeSet<i64>>,
     kinds: Paths,
     back: bool,
+    front: String,
     choices: bool,
 }
 
@@ -833,6 +881,7 @@ pub(super) fn read(image: &Image, facts: &[Facts], tell: &dyn Fn(String)) -> Pro
     for (way, lists, by_one) in ways {
         let (different, owners) = reader.owners(way, &lists);
         let back = reader.looks_back(&lists);
+        let front = reader.usual_front(&lists);
         if 2 * owners.len() < lists.len() || 2 * different < lists.len() {
             let fresh = reader.fresh(way, &lists);
             let names: HashSet<&String> = fresh.values().map(|f| &f.1).collect();
@@ -883,6 +932,7 @@ pub(super) fn read(image: &Image, facts: &[Facts], tell: &dyn Fn(String)) -> Pro
             owners,
             kinds,
             back,
+            front,
             choices,
         });
     }
@@ -974,12 +1024,25 @@ impl Reader<'_> {
             };
             let more = &words[near];
             // The text of a cut name stands whole beside it.
+            let is_cut = |w: &Word| !w.front.is_empty() && w.front != way.front;
             let whole = more
                 .iter()
-                .rfind(|w| own.cut && !w.cut && w.text.ends_with(&own.text));
+                .rfind(|w| is_cut(own) && !is_cut(w) && w.text.ends_with(&own.text));
+            // The call takes up a name that cannot be read. Then the text belongs to another one.
+            let taken = &self.facts(list.code).taken;
+            let empty = taken
+                .iter()
+                .any(|&(at, v)| (own.at + 1..e.at).contains(&at) && self.is_end(v));
             let mut others: Vec<String> = Vec::new();
+            // The name of the next member can be taken up twice.
+            let next = list
+                .entries
+                .get(n + 1)
+                .map(|e| &words[e.words.end - 1].text);
+            let next = next.filter(|_| way.back);
             for w in more.iter().chain(whole.map(|_| own)) {
-                if w.text != whole.unwrap_or(own).text && !others.contains(&w.text) {
+                let new = w.text != whole.unwrap_or(own).text && Some(&w.text) != next;
+                if new && !others.contains(&w.text) {
                     others.push(w.text.clone());
                 }
             }
@@ -996,7 +1059,7 @@ impl Reader<'_> {
                     way.kinds.of.get(&(list.code, e.at)),
                 ),
                 grade: Grade::Sure,
-                doubt: (own.cut && whole.is_none()).then_some(Doubt::Name),
+                doubt: (empty || is_cut(own) && whole.is_none()).then_some(Doubt::Name),
                 part: false,
                 at: e.at,
             });

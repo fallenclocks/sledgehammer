@@ -152,9 +152,27 @@ In 18 other programs, such as `x265` and `libcurl`, the command finds no type. I
 
 **Speed and memory** on 4 processors: 1.1 seconds and 122 MB for V8 (44,509 functions), 1.3 seconds and 149 MB for `dxcompiler` (41,786), and 3.7 seconds and 402 MB for OpenCV (90 MB, 147,547 functions).
 
+**Three games**, read on a player's PC with this code. The truth is a list from the running game for the first one, and the symbols that come with the game for the second:
+
+| | Cyberpunk 2077, an engine of its own | Satisfactory, two Unreal Engine 5 modules |
+| --- | ---: | ---: |
+| Types | 9,078 | 10,402 |
+| Sizes right and wrong | 8,436 and 0 | 9,396 and 0 |
+| Sure places right and wrong | 14,501 and 4 | 28,415 and 0 |
+| Leads right and wrong | 2,691 and 12 | 3,335 and 50 |
+| Parents right and wrong | 7,287 and 0 | none given |
+| Kinds right and wrong | 16,801 and 207 | not compared |
+| Named functions right and wrong | not compared | 20,501 and 10 |
+| Time and memory | 3.8 s, 0.7 GB | 2.3 s and 3.2 s, 0.24 GB |
+
+The running game knows 11,100 types, so about one in four is missing from the file's list or has no size there. Oblivion Remastered, an Unreal game in one large program without symbols, gives 17,445 types, 56,464 sure places and about 33,700 named functions in 17 seconds. Nobody can check those.
+
+These games showed what free programs had not: sizes made with a 32-bit `lea`, names that all start behind the same two letters of a longer text, and functions with a large stack. The rules for them were made on Cyberpunk, so its column is no blind test. The places in the Unreal modules were right at the first run.
+
+**Names of functions** were the weak spot. In the first version, 728 of 11,498 names in the two modules belonged to the function of the row beside. A table of names and functions does not say where a row starts, and one program can hold both orders. Now the two ends of the table tell: it goes on as long as its columns hold the same sort of thing, and has to end where a row ends. A table that can still be read in two ways names nothing. The programs that were gathered apart from the work had two more such tables, with 21 wrong names. They are right now, or left out.
+
 ### Limits of reading a file
 
-- **Real games.** The rules were checked on free programs and made-up ones. An earlier version in Python was graded on two games with symbols or a list from the running game: in Unreal Engine 5 modules 15,629 places right and 14 wrong, and in a game with an engine of its own 16,511 right and 15 wrong. This version has not run on them yet.
 - **No size, no sure place.** Lists whose types have no size anywhere give leads only.
 - **Short tables.** Tables of one to three rows, one behind the other, can pass for one table of longer rows, or be missed. They are leads.
 - **Switches** that share a byte are the likeliest sure places to be wrong. Of the 9 wrong ones above, 5 have the right byte and lack the bit.
