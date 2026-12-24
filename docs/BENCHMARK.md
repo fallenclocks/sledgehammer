@@ -346,6 +346,38 @@ Of the 42 right addresses that no longer go through on their own, 12 are flagged
 are near-copies the matcher could not match, or matched wrongly too. The matcher adds 1
 to 4 seconds on D3D12 Core (4.5 MB) and 7 to 12 seconds on DXC (18 MB).
 
+### Functions that the matcher repairs by itself
+
+`patch-diff` also applies the matcher's own answer when it is beyond doubt
+([AGREEMENT.md](AGREEMENT.md#when-the-matcher-repairs-a-function-by-itself)). The rule was
+measured on every matcher answer for functions whose own signatures broke, with public
+symbols as the key. The first version was tuned on nine updates of D3D12 Core and DXC, and
+then confirmed 8 wrong functions of about 3,080 on 16 others. It was tightened, and tried on
+21 updates it had not seen: Skia, the D3D12 debug layer, and three of ChakraCore.
+
+| Matcher answers for broken functions | Right | Wrong | Confirmed, right | Confirmed, wrong |
+| --- | ---: | ---: | ---: | ---: |
+| 26 updates seen while the rule was made | 20,605 | 204 | 4,690 | 0 |
+| 21 updates not seen | 9,749 | 101 | 2,187 | 0 |
+
+Another 154 confirmed functions have a new name, mostly with a changed argument or type,
+and are not scored.
+
+Whole patch days on 23 of these updates, 42,626 IDs with high repairs applied:
+
+| | Before | Now |
+| --- | ---: | ---: |
+| Waits for review | 13,969 | 12,575 |
+| Repaired without review | 791 | 2,185 |
+| ... of those wrong | 4 | 4 |
+
+The matcher made 1,394 repairs: 1,331 right and 63 of functions whose name changed, which
+were read by hand and are the same function, but for one that cannot be told. The 4 wrong
+ones were already made by the body comparison. The list gets shorter by a fifth to a third on
+small updates and by a tenth over all. The rest are functions that the matcher did not find,
+or found with less than this rule asks for. None of the programs is a game. On one DXC update
+(18 MB) patch day took 75 seconds instead of 74.
+
 ### Fields found again by the code that uses them
 
 `patch-diff` follows a field through the other functions that use the same object
@@ -368,10 +400,24 @@ which offsets are right.
 | ... waits for review, first suggestion wrong | 0 | 63 |
 | ... nothing found | 2,346 | 450 |
 
+Two more checks were added later: a signature that finds another instruction than the one it
+was made for, and a reader that can be mistaken while others clearly name another offset.
+They were tuned on the 14 updates above and then tried on 12 bigger jumps between versions
+of the same libraries.
+
+| Signature still finds a field | 14 updates, before | Now | 12 jumps, before | Now |
+| --- | ---: | ---: | ---: | ---: |
+| Right | 4,643 | 4,619 | 3,366 | 3,352 |
+| Right, but flagged `suspect` | 29 | 53 | 13 | 27 |
+| Another field, not flagged | 11 | 3 | 9 | 7 |
+| Another field, flagged `suspect` | 14 | 22 | 8 | 10 |
+
+Of the 10 that are left, 3 are the same mistake of the answer key: a lambda whose number
+changed. Most of the others are in constructors.
+
 The rule itself was also asked about every field that it could find in the same updates and
 in 12 bigger jumps between versions of the same libraries. With high confidence it was right
-11,556 times and wrong 0 times, and 4,472 of those fields had moved. The 11 wrong ones that
-are left unflagged are mostly in constructors. Neither library is a game.
+11,556 times and wrong 0 times, and 4,472 of those fields had moved. Neither library is a game.
 
 ## Live In-Game Watchpoint & Approval Inbox Field Trial (`-WatchOnly`, M6 — counts only)
 

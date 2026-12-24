@@ -219,7 +219,8 @@ const fn source_row(source: Source) -> Evidence {
         Source::Manual => Evidence::Manual,
         // The structural diff reads the same uses of the object, so both are one road.
         Source::StructureDiff | Source::FieldUse => Evidence::Structure,
-        Source::Cluster => Evidence::CallGraph,
+        // Its callers and callees are part of every proof but the slot of a method table.
+        Source::Cluster | Source::Matcher => Evidence::CallGraph,
     }
 }
 
@@ -262,7 +263,10 @@ pub(crate) fn count(
 ) -> RoadCount {
     let mut claims = Vec::new();
     if let Some(c) = ctx.applied {
-        for &s in &c.sources {
+        // The matcher's own claim is added below, on the evidence that its pass rests on.
+        let claimed = ctx.old_rva.is_some_and(|o| by_old.contains_key(&o.0));
+        let own = |s: &&Source| **s != Source::Matcher || !claimed;
+        for &s in c.sources.iter().filter(own) {
             claims.push(RoadClaim {
                 road: format!("repair:{}", format!("{s:?}").to_ascii_lowercase()),
                 evidence: source_row(s),

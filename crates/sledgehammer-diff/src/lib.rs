@@ -10,6 +10,7 @@
 mod behaviour;
 pub mod calibration;
 pub mod carry;
+mod confirm;
 pub mod field_moves;
 pub mod held_out;
 pub mod library_match;

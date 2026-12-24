@@ -49,7 +49,7 @@ const MAX_SOURCES: usize = 3000;
 const MAX_GROUP: usize = 20_000;
 
 /// What an instruction does, without the numbers and registers that an update changes.
-type Shape = (u16, [u8; 3], u16);
+pub(crate) type Shape = (u16, [u8; 3], u16);
 
 /// An object as one function sees it: the function and the argument that holds a pointer.
 type Seat = (u32, u32);
@@ -145,14 +145,19 @@ impl FieldEvidence {
     }
 
     /// Why a signature that finds the field at `found` should not be believed: the code
-    /// settles on another offset, or it names offsets and this is none of them.
+    /// settles on another offset, or it names offsets and this is none of them, or only the
+    /// reader names this one, with an instruction that can be mistaken for another, while
+    /// other functions cannot be mistaken about theirs.
     #[must_use]
     pub fn objection(&self, found: u32) -> Option<String> {
         let ranked = self.ranked();
-        let best = ranked.first()?.0;
+        let mistakable = self.readers.get(&found).is_some_and(|v| v.plain == 0)
+            && !self.others.contains_key(&found)
+            && self.others.values().any(|v| v.plain > 0);
+        let best = ranked.iter().map(|r| r.0).find(|offset| *offset != found)?;
         let elsewhere = match self.settled() {
             Some(offset) => offset != found,
-            None => ranked.iter().all(|(offset, _)| *offset != found),
+            None => mistakable || ranked.iter().all(|(offset, _)| *offset != found),
         };
         elsewhere.then(|| {
             format!("the code that uses this object has the field at +0x{best:X}, not +0x{found:X}")
@@ -253,6 +258,15 @@ impl<'a> FieldMoves<'a> {
             code: Mutex::default(),
             pairs: Mutex::default(),
         }
+    }
+
+    /// Whether the old instruction at `site`, which a signature was made for, is the one at
+    /// `now`, which the signature finds. `None` when its function was not matched or cannot
+    /// be read.
+    #[must_use]
+    pub fn same_place(&self, site: Rva, now: Rva) -> Option<bool> {
+        let pair = self.pair(self.old.function_start(site.0)?.0)?;
+        Some(pair.lined_up.get(&site.0) == Some(&now.0))
     }
 
     /// What is known about the field at `old_offset` that the instructions `sites` of the
@@ -493,7 +507,7 @@ enum Reading {
     Nothing,
 }
 
-fn shape_of(insn: &Instruction) -> Shape {
+pub(crate) fn shape_of(insn: &Instruction) -> Shape {
     let mut kinds = [0; 3];
     for (n, kind) in (0..insn.op_count()).zip(&mut kinds) {
         *kind = match insn.op_kind(n) {
@@ -790,6 +804,22 @@ mod tests {
         assert_eq!(found.readers[&0x18].functions, 1, "{found:?}");
         assert_eq!(found.others[&0x18].functions, 1);
         assert_eq!(found.settled(), None);
+    }
+
+    #[test]
+    fn a_mistakable_reader_does_not_outweigh_a_function_that_is_sure() {
+        let votes = |functions, plain| Votes { functions, plain };
+        let mut found = FieldEvidence {
+            readers: BTreeMap::from([(0x18, votes(1, 0))]),
+            others: BTreeMap::from([(0x20, votes(2, 1))]),
+            ..FieldEvidence::default()
+        };
+        let why = found.objection(0x18).unwrap();
+        assert!(why.contains("+0x20, not +0x18"), "{why}");
+        found.others.insert(0x18, votes(1, 0));
+        assert_eq!(found.objection(0x18), None);
+        found.others = BTreeMap::from([(0x20, votes(2, 0))]);
+        assert_eq!(found.objection(0x18), None);
     }
 
     #[test]
