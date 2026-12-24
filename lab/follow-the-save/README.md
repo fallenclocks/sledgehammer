@@ -12,6 +12,14 @@ catch ... --entry <function> --take 0:1 --once copy when that function starts
 
 **`saveflow <moment.json> resume --buffers --out trace.txt`** goes on in the copy from where the stopped thread stood. Nothing it does reaches the game or the disk; files it would write are caught. `py/flow.py` turns the trace into fields.
 
+**`saveflow <moment.json> registry --tables <list> --out registry.json`** reads the game's own list of types from the copy, when it has one: types, parents, sizes, fields with name, kind and place. No layout is given. Objects answer with their type; a type's fields are the list whose elements point back to it; names are the numbers that are the FNV-1a hash of a text in memory. `--tables` is a list of class tables (from `../classes-without-rtti` or `py/fields.py`) and can be given more than once.
+
+With `--saved saved.txt --look <unpacked save> --named names.txt [--nodes nodes.json] [--tags tags.tsv]` it then names the place behind every byte of the save, as `type.field[3].inner`, also inside structures, lists and the separate block that holds the values of scripted classes. `--tags` (from `py/tagged.py`) gives the names that a save writes itself. Then it also looks for the live object of every record, by class and number, and compares field by field; another object of the same class is the control. The names stay private; it prints counts.
+
+`toy/registry.cpp` is a stand-in for such a game. On it all 656 values get the right name.
+
+**A right save does not prove a live value.** Many games pack a part of their state before the save job starts. The trace then ends at the packed copy: changing it changes the save, but not the game. `py/poke.py` cannot tell the two apart; the comparison with the live object can.
+
 **`toysave <folder>`** is a small stand-in for a game with a job system, for trying all this without a game.
 
 The feature `free-games` can write the memory to a file, for free games in the lab only. Everything written stays in the private output folder; share counts and offsets only.

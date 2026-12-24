@@ -284,6 +284,7 @@ impl<'w> Taint<'w> {
             M::Movmskps | M::Movmskpd | M::Pmovmskb => { let b = self.operand(ins, 1, cpu, s); let l = self.join_of(&b); self.put(ins, 0, &[l; 16], cpu, s) }
             M::Vzeroupper | M::Vzeroall | M::Nop | M::Ret | M::Jmp | M::Endbr64 | M::Pause | M::Mfence | M::Lfence | M::Sfence | M::Prefetchnta | M::Prefetcht0 | M::Prefetcht1 | M::Prefetcht2 | M::Prefetchw | M::Cld | M::Std | M::Ldmxcsr => {}
             M::Cpuid | M::Rdtsc | M::Rdtscp | M::Xgetbv => { for r in [0, 1, 2, 3] { self.g[r] = [0; 8] } }
+            M::Packuswb | M::Packsswb | M::Packusdw | M::Packssdw => { let b = self.operand(ins, 1, cpu, s).0; let a = self.x[ins.op0_register().number()]; self.put(ins, 0, &packed(m, &a, &b), cpu, s) }
             _ if is_shuffle(m) => {
                 let one = ins.op_count() >= 2 && ins.op_kind(1) != OpKind::Immediate8;
                 let a = self.x[ins.op0_register().number()];
@@ -364,6 +365,12 @@ impl<'w> Taint<'w> {
         let _ = s; out.sort_unstable(); out
     }
     pub fn is_many(l: L) -> bool { l == MANY }
+}
+
+/// A pack keeps the low half of every lane: the lanes of the first source, then those of the second.
+pub(super) fn packed(m: M, a: &[L; 16], b: &[L; 16]) -> [L; 16] {
+    let half = if matches!(m, M::Packuswb | M::Packsswb) { 1 } else { 2 };
+    std::array::from_fn(|i| { let (v, i) = if i < 8 { (a, i) } else { (b, i - 8) }; v[i / half * half * 2 + i % half] })
 }
 
 /// Bytes that go together in an operation on vectors.

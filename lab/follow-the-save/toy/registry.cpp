@@ -1,0 +1,57 @@
+// registry <folder>: a stand-in for a game that keeps its own list of types with named fields, as many engines do.
+// Objects say their type through their first virtual function. Every 3 seconds it saves them by that list: name, kind and value of each field.
+// It prints the answer key: address and full name of every saved value.
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <direct.h>
+#include <string>
+#include <vector>
+#include <windows.h>
+typedef uint64_t u64; typedef uint32_t u32;
+static u64 fnv(const char* s) { u64 h = 0xCBF29CE484222325ull; while (*s) h = (h ^ (uint8_t)*s++) * 0x100000001B3ull; return h; }
+static u64 intern(const char* s) { static std::vector<char*> pool; char* p = (char*)malloc(strlen(s) + 9); memset(p, 0, 8); strcpy(p + 8, s); pool.push_back(p); return fnv(s); }
+struct Kind { virtual u64 name() { return n; } virtual u32 bytes() { return size; } u64 pad = 0, n = 0; u32 size = 0; };
+template <class T> struct List { T* a = nullptr; u32 room = 0, count = 0; void add(T x) { if (count == room) { room = room ? room * 2 : 4; a = (T*)realloc(a, room * sizeof(T)); } a[count++] = x; } };
+struct Type; struct Field { Kind* kind; u64 name, group; Type* owner; u32 place, more; u64 flags; };
+struct Type : Kind { Type* parent = nullptr; List<Field*> fields; u32 total = 0; };
+struct Elements : Kind { Type* inner = nullptr; u32 fixed = 0; };
+struct Object { virtual Type* type() = 0; virtual Type* real() { return type(); } virtual ~Object() {} };
+static Kind U32, F32, B8; struct Part { u32 id; float worth; };
+struct Thing : Object { static Type T; u32 serial = 0; float x = 0, y = 0; Type* type() override { return &T; } };
+struct Fighter : Thing { static Type T; float health = 0; u32 level = 0; bool alive = true; List<Part> bag; Type* type() override { return &T; } };
+struct Door : Thing { static Type T; bool open = false; u32 lock = 0; Type* type() override { return &T; } };
+// A class made by a script: the object has the table of `Script`, its real type stands in it, and its values lie in a block of their own.
+struct Script : Thing { static Type T; Type* mine = &T; char* block = nullptr; Type* type() override { return &T; } Type* real() override { return mine; } };
+Type Thing::T, Fighter::T, Door::T, Script::T; static Type Lamp, Radio; static Type PartType; static Elements PartList, PartPair;
+static void field(Type& t, Kind& k, const char* n, u32 at, bool apart = false) { t.fields.add(new Field{&k, intern(n), intern("saved"), &t, at, 0, apart ? 33u : 1u}); }
+static void type(Type& t, const char* n, Type* up, u32 size) { t.n = intern(n); t.parent = up; t.total = size; }
+struct Out { char* a = (char*)malloc(1 << 20); size_t n = 0; void put(const void* p, size_t k) { memcpy(a + n, p, k); n += k; } };
+static void save(Out& o, Type* t, char* object, char* block, const std::string& path, bool say) {
+    if (t->parent) save(o, t->parent, object, block, path, say);
+    for (u32 i = 0; i < t->fields.count; i++) {
+        Field* f = t->fields.a[i]; char* base = f->flags & 32 ? block : object; o.put(&f->name, 8); o.put(&f->kind->n, 8); std::string at = path + "." + std::to_string(f->name);
+        if (f->kind == &PartList) { auto& l = *(List<Part>*)(base + f->place); o.put(&l.count, 4); for (u32 k = 0; k < l.count; k++) save(o, &PartType, (char*)&l.a[k], nullptr, at + "[" + std::to_string(k) + "]", say); }
+        else if (f->kind == &PartPair) for (u32 k = 0; k < 2; k++) save(o, &PartType, base + f->place + k * sizeof(Part), nullptr, at + "[" + std::to_string(k) + "]", say);
+        else { o.put(base + f->place, f->kind->size); if (say) printf("V %p %u %s\n", base + f->place, f->kind->size, at.c_str()); }
+    }
+}
+int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IOFBF, 1 << 20); U32.n = intern("Uint32"); U32.size = 4; F32.n = intern("Float"); F32.size = 4; B8.n = intern("Bool"); B8.size = 1; PartList.n = intern("array:gamePart"); PartList.size = 16; PartList.inner = &PartType; PartPair.n = intern("[2]gamePart"); PartPair.size = 2 * sizeof(Part); PartPair.inner = &PartType; PartPair.fixed = 2;
+    type(PartType, "gamePart", nullptr, sizeof(Part)); field(PartType, U32, "id", 0); field(PartType, F32, "worth", 4);
+    Fighter f0; Door d0; Thing* t0 = &f0; auto off = [](void* o, void* m) { return (u32)((char*)m - (char*)o); };
+    type(Thing::T, "gameThing", nullptr, sizeof(Thing)); field(Thing::T, U32, "serial", off(t0, &t0->serial)); field(Thing::T, F32, "x", off(t0, &t0->x)); field(Thing::T, F32, "y", off(t0, &t0->y));
+    type(Fighter::T, "gameFighter", &Thing::T, sizeof(Fighter)); field(Fighter::T, F32, "health", off(&f0, &f0.health)); field(Fighter::T, U32, "level", off(&f0, &f0.level)); field(Fighter::T, B8, "alive", off(&f0, &f0.alive)); field(Fighter::T, PartList, "bag", off(&f0, &f0.bag));
+    type(Door::T, "gameDoor", &Thing::T, sizeof(Door)); field(Door::T, B8, "open", off(&d0, &d0.open)); field(Door::T, U32, "lock", off(&d0, &d0.lock));
+    type(Script::T, "gameScript", &Thing::T, sizeof(Script)); type(Lamp, "Lamp", &Script::T, sizeof(Script)); type(Radio, "Radio", &Lamp, sizeof(Script));
+    field(Lamp, B8, "lit", 0, true); field(Lamp, F32, "bright", 4, true); field(Lamp, PartPair, "bulbs", 8, true); for (u32 i = 0; i < 30; i++) field(Radio, U32, strdup(("station" + std::to_string(i)).c_str()), 24 + i * 4, true);
+    std::vector<Object*> all; for (u32 i = 0; i < 60; i++) { Thing* t; if (i % 3) { auto* f = new Fighter; f->health = 40.5f + i; f->level = 3 + i; for (u32 k = 0; k < i % 5; k++) f->bag.add(Part{1000 + i * 10 + k, 1.25f * k + i}); t = f; } else { auto* d = new Door; d->lock = 7000 + i; d->open = i % 2; t = d; } if (i % 5 == 4) { delete t; auto* s = new Script; s->mine = i % 2 ? &Lamp : &Radio; s->block = (char*)calloc(1, 160); s->block[0] = i % 3 == 0; *(float*)(s->block + 4) = i * 0.75f; for (u32 k = 0; k < 2; k++) *(Part*)(s->block + 8 + k * 8) = Part{90000 + i * 2 + k, 3.5f + i}; for (u32 k = 0; k < 30; k++) *(u32*)(s->block + 24 + k * 4) = i * 1000 + k; t = s; }
+        t->serial = 500000 + i; t->x = i * 2.5f; t->y = -1.0f * i; all.push_back(t); }
+    std::string dir = argc > 1 ? argv[1] : "regsaves"; _mkdir(dir.c_str());
+    for (int round = 0; round < 12; round++) {
+        Sleep(3000); for (auto* o : all) ((Thing*)o)->x += 0.5f;
+        std::string slot = dir + "\\slot" + std::to_string(round); _mkdir(slot.c_str()); Out o;
+        for (size_t i = 0; i < all.size(); i++) { Type* t = all[i]->real(); auto* script = dynamic_cast<Script*>(all[i]); o.put(&t->n, 8); save(o, t, (char*)all[i], script ? script->block : nullptr, std::to_string(i), round == 0); }
+        FILE* w = fopen((slot + "\\save.dat").c_str(), "wb"); fwrite(o.a, 1, o.n, w); fclose(w); free(o.a); printf("saved %d\n", round); fflush(stdout);
+    }
+}

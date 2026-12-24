@@ -157,7 +157,7 @@ impl<'w> Trace<'w> {
             if steps >= budget { break End::Budget }
             if let Some(t) = &mut self.taint { t.step = self.steps + steps }
             if w.in_code(c.rip) {
-                away = away.filter(|a| c.gpr[RSP] != a.cpu.gpr[RSP] + 8);
+                away = away.filter(|a| c.gpr[RSP] < a.cpu.gpr[RSP] + 8);
             } else {
                 if let Some(name) = w.names.get(&c.rip) {
                     if self.team.is_some() && team::known(name) {
@@ -186,7 +186,7 @@ impl<'w> Trace<'w> {
                     let (a, b, d) = (c.gpr[RCX], c.gpr[RDX], c.gpr[R8]);
                     let ret = { let mut v = [0; 8]; self.space.read(c.gpr[RSP], &mut v); u64::from_le_bytes(v) };
                     let old = matches!(known, Library::Reallocate | Library::HeapReallocate).then(|| if known == Library::Reallocate { (a, b) } else { (d, c.gpr[R9]) });
-                    let Some(cost) = library::answer(known, c, &mut self.space) else { self.stopped = format!("gave up in {}", w.names.get(&c.rip).cloned().unwrap_or_default()); break End::GaveUp };
+                    let Some(cost) = library::answer(known, c, &mut self.space) else { self.stopped = format!("gave up in {}({a:x}, {b:x}, {d:x})", w.names.get(&c.rip).cloned().unwrap_or_default()); break End::GaveUp };
                     steps += cost;
                     if let Some(t) = &mut self.taint {
                         match known {

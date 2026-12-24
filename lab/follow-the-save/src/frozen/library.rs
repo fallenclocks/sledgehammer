@@ -35,7 +35,7 @@ pub(crate) enum Library {
 }
 
 /// Most bytes one call copies or fills.
-const MAX_BLOCK: u64 = 1 << 24;
+const MAX_BLOCK: u64 = 1 << 28;
 /// Bytes copied or filled that count as one instruction, so that a loop of large copies ends
 /// like any other.
 const BLOCK_PER_STEP: u64 = 32;

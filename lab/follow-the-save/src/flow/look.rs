@@ -38,7 +38,7 @@ impl Found<'_> {
                     for k in 0..n {
                         let at = p - back + k; if save[at] != b[i - back + k] { continue } let l = label(i - back + k); let known = l != 0 && l != super::label::MANY;
                         // a longer piece says more, and so does one whose origin is known
-                        let worth = (n as u32).min(1 << 20) + if known { 1 << 21 } else { 0 };
+                        let worth = (n as u32).min(1 << 20) * 2 + u32::from(known);
                         if worth > self.best[at] { self.best[at] = worth; self.labels[at] = l }
                     }
                 }

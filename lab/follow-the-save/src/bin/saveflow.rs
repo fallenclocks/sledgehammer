@@ -4,6 +4,11 @@ use sledgehammer_emu::flow::{label, trace::{Run, Trace}};
 use sledgehammer_emu::frozen::{Region, Source, World};
 use std::io::Write;
 
+#[path = "../registry.rs"]
+mod registry;
+#[path = "../names.rs"]
+mod names;
+
 pub struct Snap { map: memmap2::Mmap, regions: Vec<Region>, off: Vec<usize>, mods: Vec<u64>, gs: u64 }
 impl Source for Snap {
     fn regions(&self) -> &[Region] { &self.regions }
@@ -80,6 +85,7 @@ fn main() {
     let mut a: Vec<String> = std::env::args().collect(); let args = a.clone();
     let get = |n: &str| args.iter().position(|x| x == n).map(|i| args[i + 1].clone());
     let has = |n: &str| args.iter().any(|x| x == n);
+    let all = |n: &str| -> Vec<String> { args.iter().enumerate().filter(|(_, x)| *x == n).map(|(i, _)| args[i + 1].clone()).collect() };
     let moment = a[1].ends_with(".json").then(|| sledgehammer_emu::moment::Moment::load(&a[1]));
     let mut from = None;
     let source: Box<dyn Source> = if let Some(m) = &moment {
@@ -122,7 +128,7 @@ fn main() {
                 let g = regs("G "); for i in 0..16 { c.gpr[i] = h(&g[i]) } c.rip = h(&g[16]);
                 for (i, x) in regs("X ").iter().enumerate() { c.xmm[i] = u128::from_str_radix(x, 16).unwrap() }
             }
-            let mut t = Trace::new(&w, !has("--plain")); if has("--solo") { t.turn = u64::MAX } if let Some(t) = &mut t.taint { t.decisions = !has("--no-branches"); if let Some(n) = get("--most") { t.labels.most = n.parse().unwrap() } } t.buffers.steps = !has("--no-branches"); let stop_at = get("--stop-at").map(|x| w.base + h(&x)); let mut hit_stop = false; t.by_buffer = has("--buffers"); t.streams = has("--streams") || t.by_buffer; let t1 = std::time::Instant::now(); let mut quiet = 0; let mut last = (0, 0);
+            let mut t = Trace::new(&w, !has("--plain")); if has("--solo") { t.turn = u64::MAX } if let Some(t) = &mut t.taint { t.decisions = !has("--no-branches"); if let Some(n) = get("--most") { t.labels.most = n.parse().unwrap() } } t.buffers.steps = !has("--no-branches"); let stop_at = get("--stop-at").map(|x| w.base + h(&x)); let mut hit_stop = false; t.by_buffer = has("--buffers"); t.streams = has("--streams") || t.by_buffer; if let Some(n) = get("--away") { t.max_away = n.parse::<u64>().unwrap() * 1_000_000 } let t1 = std::time::Instant::now(); let mut quiet = 0; let mut last = (0, 0);
             if has("--team") { let m = moment.as_ref().expect("a moment file"); let team = sledgehammer_emu::flow::team::Team::new(m, &w); for e in &team.members { eprintln!("  thread {} {:?} in {}", e.id, e.wait, e.at) } t.team = Some(team); } let quiet_for: u64 = get("--quiet").map_or(4, |b| b.parse().unwrap());
             if let Some(g) = get("--given") { for g in g.split(',') { let (n, p) = g.split_once('=').unwrap(); t.os.given.push((n.into(), std::fs::read(p).unwrap())) } }
             let max: u64 = get("--max").map_or(3000, |m| m.parse().unwrap()); let count: Vec<u64> = get("--count").map_or(vec![], |c| c.split(',').map(|x| w.base + h(x)).collect()); let mut met: std::collections::BTreeMap<(u64, u64), u32> = Default::default(); let mut functions: sledgehammer_emu::frozen::FastSet<u64> = Default::default(); let mut said = std::time::Instant::now();
@@ -151,6 +157,10 @@ fn main() {
         }
         "blind" => blind(&w, get("--out").as_deref().unwrap_or("/dev/stdout"), get("--budget").map_or(400_000, |b| b.parse().unwrap()), get("--skip").map_or(String::new(), |x| x)),
         "types" => types(&w, &get("--new").expect("--new out.json of classes-without-rtti"), &get("--base").expect("--base base.json")),
+        "registry" => {
+            let r = registry::Registry::read(&w, &all("--tables")); r.save(&get("--out").expect("--out registry.json, a private file"));
+            if let Some(saved) = get("--saved") { names::names(&w, &r, &saved, &std::fs::read(get("--look").expect("--look <unpacked save>")).unwrap(), get("--nodes").as_deref(), get("--tags").as_deref(), &get("--named").expect("--named names.txt, a private file")) }
+        },
         c => panic!("{c}?"),
     }
     let _ = std::io::stdout().flush();

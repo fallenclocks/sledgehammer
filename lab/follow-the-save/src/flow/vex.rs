@@ -103,6 +103,10 @@ impl<'w> Taint<'w> {
             for i in 0..4 { let (to, of) = if widens { (8, 4) } else { (4, 8) }; let (p, q) = (i * of, i * to); let l = self.labels.all(&b[p / 16][p % 16..p % 16 + of]); r[q / 16][q % 16..q % 16 + to].fill(l) }
             self.wide_put(ins, 0, &r, cpu, s); return true
         }
+        if matches!(form, M::Packuswb | M::Packsswb | M::Packusdw | M::Packssdw) {
+            let (a, b) = (self.wide(ins, 1, cpu, s), self.wide(ins, 2, cpu, s));
+            let r = [super::taint::packed(form, &a[0], &b[0]), super::taint::packed(form, &a[1], &b[1])]; self.wide_put(ins, 0, &r, cpu, s); return true
+        }
         let shift = matches!(form, M::Psllw | M::Pslld | M::Psllq | M::Psrlw | M::Psrld | M::Psrlq | M::Psraw | M::Psrad);
         let lane = match m { _ if fused.is_some() => fused.unwrap().0, M::Vpsllvd | M::Vpsrlvd | M::Vpsravd => 4, M::Vpsllvq | M::Vpsrlvq => 8, _ => lane_of(form) };
         let mut sources = vec![]; let mut by = 0;
