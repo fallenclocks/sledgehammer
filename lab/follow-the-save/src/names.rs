@@ -142,7 +142,7 @@ pub fn names(w: &World<'_>, r: &Registry, saved: &str, save: &[u8], nodes: Optio
     let mut leaves: Vec<u32> = (0..m.parts.len() as u32).filter(|i| m.parts[*i as usize].leaf && m.parts[*i as usize].up != TOP).collect(); leaves.sort_unstable_by_key(|i| (m.parts[*i as usize].start, m.parts[*i as usize].len)); let starts: Vec<u64> = leaves.iter().map(|i| m.parts[*i as usize].start).collect();
     let mut whole: Vec<(u64, u64, u64)> = r.objects.iter().filter_map(|(a, ty)| r.types.get(ty).filter(|t| t.size > 0).map(|t| (*a, a + u64::from(t.size), *ty))).collect(); whole.sort_unstable();
     println!("{} objects laid out, {} values, {} lists followed; {} places to name; {:?}", r.objects.len(), m.seen, m.lists, cells.len(), t0.elapsed());
-    let find = |a: u64| -> Option<u32> { let k = starts.partition_point(|s| *s <= a); (k.saturating_sub(24)..k).rev().map(|k| leaves[k]).filter(|i| { let p = &m.parts[*i as usize]; a < p.start + u64::from(p.len) }).min_by_key(|i| m.parts[*i as usize].len) };
+    let find = |a: u64| -> Option<u32> { let k = starts.partition_point(|s| *s <= a); (k.saturating_sub(24)..k).rev().map(|k| leaves[k]).filter(|i| { let p = &m.parts[*i as usize]; a < p.start + u64::from(p.len) }).min_by_key(|i| { let p = &m.parts[*i as usize]; (p.len, match p.step { Step::Member(k) => if members[k as usize].same { 1 } else { 2 }, _ => 0 }) }) };
     let object = |a: u64| -> Option<(u64, u64)> { let k = whole.partition_point(|x| x.0 <= a); (k.saturating_sub(24)..k).rev().map(|k| whole[k]).find(|x| a < x.1).map(|x| (x.2, a - x.0)) };
     let mut memo: HashMap<u64, (Is, u64)> = HashMap::new();
     let is: Vec<(Is, u64)> = labels.iter().map(|l| *memo.entry(*l).or_insert_with(|| {
