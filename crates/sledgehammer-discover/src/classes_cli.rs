@@ -225,7 +225,7 @@ fn heading(class: &ClassReport) -> String {
         text += &format!(", from {parent}");
     }
     let (members, arguments) = (class.members.len(), class.arguments.len());
-    text + &format!(", {members} members, {arguments} arguments point to it")
+    text + &format!(", members: {members}, arguments that point to it: {arguments}")
 }
 
 fn notes(notes: &[String]) -> String {
@@ -292,7 +292,7 @@ fn answer(answer: &MemberUsers) -> String {
     if answer.users.is_empty() {
         text += "No other function that surely or likely uses it was found\n";
     } else {
-        text += &format!("{} other functions use it:\n", answer.users.len());
+        text += &format!("Other functions that use it ({}):\n", answer.users.len());
     }
     for user in &answer.users {
         let how = match (user.reads, user.writes) {
@@ -310,8 +310,8 @@ fn answer(answer: &MemberUsers) -> String {
     }
     if answer.left_out > 0 {
         text += &format!(
-            "{} more functions seem to work on this class and use this offset. Most of them are \
-             wrong, so they are not listed\n",
+            "Not listed: functions that may work on this class and use this offset, but most \
+             such guesses are wrong ({})\n",
             answer.left_out
         );
     }
