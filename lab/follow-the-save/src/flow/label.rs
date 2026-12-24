@@ -8,10 +8,12 @@ pub type L = u64;
 pub const VIA: u64 = 1 << 62;
 pub const SET: u64 = 1 << 63;
 pub const MANY: L = u64::MAX;
-const MAX: usize = 96;
+pub const MAX: usize = 96;
 
 #[derive(Default)]
 pub struct Labels {
+    /// Largest set that is still told apart. A smaller one needs less memory in a long run.
+    pub most: usize,
     pub sets: Vec<Box<[u64]>>,
     /// Sets by a hash of their members; a later set with the same hash goes on the list in `more`.
     intern: FastMap<u64, u32>,
@@ -24,6 +26,7 @@ pub struct Labels {
 }
 
 impl Labels {
+    pub fn new() -> Self { Self { most: MAX, ..Self::default() } }
     pub fn of(&self, l: L) -> &[u64] {
         if l == MANY || l & SET == 0 { &[] } else { &self.sets[(l & !SET) as usize] }
     }
@@ -34,7 +37,7 @@ impl Labels {
         match v.len() {
             0 => 0,
             1 => v[0],
-            n if n > MAX => MANY,
+            n if n > self.most => MANY,
             _ => self.numbered(&v),
         }
     }
@@ -70,7 +73,7 @@ impl Labels {
         let (mut i, mut j) = (0, 0);
         while i < x.len() && j < y.len() { let (p, q) = (x[i], y[j]); v.push(p.min(q)); i += usize::from(p <= q); j += usize::from(q <= p); }
         v.extend_from_slice(&x[i..]); v.extend_from_slice(&y[j..]);
-        let l = if v.len() > MAX { MANY } else { self.numbered(&v) };
+        let l = if v.len() > self.most { MANY } else { self.numbered(&v) };
         self.spare = v;
         self.unions.entry(a).or_default().insert(b, l);
         l

@@ -56,7 +56,7 @@ fn slot(r: Register) -> (usize, usize) {
 
 impl<'w> Taint<'w> {
     pub fn new(w: &'w World<'w>) -> Self {
-        Self { w, labels: Labels::default(), g: [[0; 8]; 16], x: [[0; 16]; 16], y: [[0; 16]; 16], flags: 0, st: [0; 8], mem: vec![], index: FastMap::default(), near: vec![std::cell::Cell::new((u64::MAX, u32::MAX)); NEAR].into_boxed_slice(), access: FastMap::default(), branches: vec![], decisions: true, stores: vec![], step: 0, avx: 0 }
+        Self { w, labels: Labels::new(), g: [[0; 8]; 16], x: [[0; 16]; 16], y: [[0; 16]; 16], flags: 0, st: [0; 8], mem: vec![], index: FastMap::default(), near: vec![std::cell::Cell::new((u64::MAX, u32::MAX)); NEAR].into_boxed_slice(), access: FastMap::default(), branches: vec![], decisions: true, stores: vec![], step: 0, avx: 0 }
     }
     fn page(&self, p: u64, s: &Space<'_>) -> Box<[L; PAGE]> {
         let a = p * PAGE as u64;

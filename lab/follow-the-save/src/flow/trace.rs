@@ -15,29 +15,47 @@ const DECODED: usize = 1 << 16;
 
 /// Bytes that one place in the code stored one after another at rising addresses.
 #[derive(Default, Clone)]
-pub struct Run { pub start: u64, pub bytes: Vec<u8>, pub labels: Vec<L>, pub steps: Vec<u64> }
-/// Bytes that stand side by side in memory and were stored during the run, whichever instructions stored them. `open`: by the address after the last byte.
+pub struct Run { pub start: u64, pub bytes: Vec<u8>, pub labels: Vec<L>, pub steps: Vec<u64>, /** When it was last written. */ last: u64 }
+impl Run { fn end(&self) -> u64 { self.start + self.bytes.len() as u64 } }
+/// A copy of a few bytes stores its first and its last part over each other. That much may overlap, within that many instructions.
+const OVERLAP: u64 = 256;
+const TOGETHER: u64 = 200;
+/// Bytes that stand side by side in memory and were stored during the run, whichever instructions stored them. `open`: by the address of the first byte.
 #[derive(Default)]
-pub struct Buffers { /** Keep when each byte was written. */ pub steps: bool, open: FastMap<u64, Run>, ends: FastMap<u64, u64>, pub done: Vec<Run> }
+pub struct Buffers { /** Keep when each byte was written. */ pub steps: bool, open: std::collections::BTreeMap<u64, Run>, pub done: Vec<Run> }
 impl Buffers {
     /// Write times of the `n` bytes at `from`, when a buffer starts there: a copy keeps them.
-    fn times(&self, from: u64, n: usize) -> Option<Vec<u64>> { let r = self.open.get(self.ends.get(&from)?)?; (r.steps.len() >= n).then(|| r.steps[..n].to_vec()) }
-    fn set_times(&mut self, at: u64, v: &[u64]) { if let Some(r) = self.ends.get(&at).and_then(|e| self.open.get_mut(e)) { if r.steps.len() >= v.len() { r.steps[..v.len()].copy_from_slice(v) } } }
+    fn times(&self, from: u64, n: usize) -> Option<Vec<u64>> { let r = self.open.get(&from)?; (r.steps.len() >= n).then(|| r.steps[..n].to_vec()) }
+    fn set_times(&mut self, at: u64, v: &[u64]) { if let Some(r) = self.open.get_mut(&at) { if r.steps.len() >= v.len() { r.steps[..v.len()].copy_from_slice(v) } } }
     fn stored(&mut self, at: u64, bytes: &[u8], labels: impl Iterator<Item = L>, step: u64) {
-        // written over from its start: what stood there is finished
-        if let Some(e) = self.ends.remove(&at) { if let Some(r) = self.open.remove(&e) { self.keep(r) } }
-        let mut r = self.open.remove(&at).unwrap_or_else(|| Run { start: at, ..Run::default() });
-        r.bytes.extend_from_slice(bytes); r.labels.extend(labels); r.steps.resize(r.bytes.len(), step);
-        let mut end = at + bytes.len() as u64;
-        if let Some(e) = self.ends.remove(&end) { if let Some(n) = self.open.remove(&e) { r.bytes.extend(n.bytes); r.labels.extend(n.labels); r.steps.extend(n.steps); end = e } }
-        self.ends.insert(r.start, end); self.open.insert(end, r);
-        if self.open.len() > 400_000 { let old = step.saturating_sub(1_000_000); let ends = &mut self.ends; self.open.retain(|_, r| { let keep = r.bytes.len() >= 24 || r.steps.last().is_some_and(|s| *s > old); if !keep { ends.remove(&r.start); } keep }) }
+        let n = bytes.len(); let end = at + n as u64;
+        // the buffer that ends here, or whose end was written a moment ago and is written over by the next part of the same copy
+        let before = self.open.range(..=at).next_back().map(|(_, r)| (r.start, r.end(), r.last));
+        let key = match before {
+            Some((start, e, _)) if e == at && start != at => start,
+            Some((start, e, last)) if at > start && at < e && e - at <= OVERLAP && step - last <= TOGETHER => start,
+            // written over from its start: what stood there is finished
+            Some((start, ..)) if start == at => { let r = self.open.remove(&at).unwrap(); self.keep(r); self.open.insert(at, Run { start: at, ..Run::default() }); at }
+            // written over in its middle: what stands before and after stays as it was
+            _ => { self.open.insert(at, Run { start: at, ..Run::default() }); at }
+        };
+        let times = self.steps; let r = self.open.get_mut(&key).unwrap(); let o = (at - key) as usize; r.last = step;
+        if r.bytes.len() < o + n { r.bytes.resize(o + n, 0); r.labels.resize(o + n, 0); if times { r.steps.resize(o + n, step) } }
+        r.bytes[o..o + n].copy_from_slice(bytes); for (k, l) in labels.enumerate() { r.labels[o + k] = l } if times { r.steps[o..o + n].fill(step) }
+        // the buffer that starts where this one now ends, or a little earlier
+        let r_end = r.end();
+        if let Some((s, last)) = self.open.range(key + 1..=r_end).next_back().map(|(_, r)| (r.start, r.last)) {
+            if s == r_end || s >= at && r_end - s <= OVERLAP && step - last <= TOGETHER && self.open[&s].end() > end {
+                let b = self.open.remove(&s).unwrap(); let r = self.open.get_mut(&key).unwrap(); let k = (r_end - s) as usize;
+                r.bytes.extend_from_slice(&b.bytes[k..]); r.labels.extend_from_slice(&b.labels[k..]); if times { r.steps.extend_from_slice(&b.steps[k..]) }
+            }
+        }
+        if self.open.len() > 400_000 { let old = step.saturating_sub(1_000_000); self.open.retain(|_, r| r.bytes.len() >= 24 || r.last > old) }
     }
-    fn finish(&mut self) { self.ends.clear(); for (_, r) in std::mem::take(&mut self.open) { self.keep(r) } }
+    fn finish(&mut self) { for (_, r) in std::mem::take(&mut self.open) { self.keep(r) } }
     /// A finished buffer that carries at least a few bytes of the frozen moment.
     fn keep(&mut self, mut r: Run) {
         if r.bytes.len() < 24 || r.labels.iter().filter(|l| **l != 0 && **l != super::label::MANY).count() < 8 { return }
-        if !self.steps { r.steps = vec![] }
         r.bytes.shrink_to_fit(); r.labels.shrink_to_fit(); self.done.push(r);
     }
 }
@@ -168,7 +186,7 @@ impl<'w> Trace<'w> {
                     if let Some(t) = &mut self.taint {
                         match known {
                             Library::Copy => { t.copy(a, b, d, &self.space); if self.streams && d > 0 { let times = self.buffers.times(b, d as usize); self.stored(ret, a, d as usize); if let Some(v) = times { self.buffers.set_times(a, &v) } } }
-                            Library::Fill => { let l = t.g[RDX][0]; t.fill(a, d, l, &self.space) }
+                            Library::Fill => { let l = t.g[RDX][0]; t.fill(a, d, l, &self.space); if self.by_buffer && d > 0 { self.stored(ret, a, d as usize) } }
                             Library::Allocate | Library::AllocateMany | Library::HeapAllocate => {}
                             _ => if let Some((from, n)) = old { if from != 0 && c.gpr[RAX] != 0 { let ls: Vec<L> = (0..n.min(1 << 22)).map(|i| t.get(from + i, &self.space)).collect(); for (i, l) in ls.into_iter().enumerate() { t.set(c.gpr[RAX] + i as u64, l, &self.space) } } },
                         }
@@ -311,4 +329,24 @@ fn compare_text(ins: &Instruction, c: &mut Cpu, s: &mut Space<'_>) -> Option<()>
     let f = c.flag_bits() & !0x8D5;
     c.set_flag_bits(f | u64::from(r != 0) | u64::from(lb < n) << 6 | u64::from(la < n) << 7 | u64::from(r & 1) << 11);
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn put(b: &mut Buffers, at: u64, n: u64, step: u64) { b.stored(at, &(0..n).map(|i| (at + i) as u8).collect::<Vec<_>>(), (0..n).map(|i| at + i), step) }
+    fn runs(mut b: Buffers) -> Vec<(u64, u64)> { b.finish(); for r in &b.done { assert!(r.labels.iter().enumerate().all(|(i, l)| *l == r.start + i as u64) && r.labels.len() == r.bytes.len()) } let mut v: Vec<_> = b.done.iter().map(|r| (r.start, r.end())).collect(); v.sort_unstable(); v }
+    #[test]
+    fn parts_of_a_copy_that_overlap_are_one_buffer() {
+        // three times 12 bytes, each as its first 8 and its last 8
+        let mut b = Buffers::default(); for k in 0..3 { put(&mut b, 100 + k * 12, 8, k * 10); put(&mut b, 104 + k * 12, 8, k * 10 + 1) } assert_eq!(runs(b), [(100, 136)]);
+        // 100 bytes: the first 32, the last 32, then what lies between
+        let mut b = Buffers::default(); for (i, at) in [0, 68, 32, 36].into_iter().enumerate() { put(&mut b, 1000 + at, 32, i as u64) } assert_eq!(runs(b), [(1000, 1100)]);
+    }
+    #[test]
+    fn a_buffer_that_is_filled_again_is_kept_first() {
+        let mut b = Buffers::default(); for round in 0..2 { for k in 0..8 { put(&mut b, 100 + k * 8, 8, round * 1000 + k) } } assert_eq!(runs(b), [(100, 164), (100, 164)]);
+        // much later, in the middle: another buffer
+        let mut b = Buffers::default(); for k in 0..8 { put(&mut b, 100 + k * 8, 8, k) } for k in 0..3 { put(&mut b, 116 + k * 8, 8, 5000 + k) } assert_eq!(runs(b), [(100, 164), (116, 140)]);
+    }
 }
