@@ -68,6 +68,10 @@ pub struct Owner {
     pub name: Option<String>,
     /// How sure the class is.
     pub grade: Grade,
+    /// The class may also be a parent of this one, one derived from it, or an object that has
+    /// this one as its first member.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub or_relative: bool,
     /// Size of its objects in bytes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<i64>,
@@ -81,6 +85,9 @@ pub struct Owner {
 pub struct MemberUsers {
     /// [`MEMBER_USERS_SCHEMA`].
     pub schema: &'static str,
+    /// What to know about the program before using the answer.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// The function in question.
     pub function: String,
     /// The instruction in question.
@@ -209,6 +216,7 @@ impl Classes {
         users.sort_by_key(|u| (u.grade, !u.writes));
         Ok(MemberUsers {
             schema: MEMBER_USERS_SCHEMA,
+            notes: self.notes.clone(),
             function: hex(f.start),
             at: hex(access.at),
             owner: place.map(|p| self.owner(n, &access, p)),
@@ -223,12 +231,13 @@ impl Classes {
 
     fn owner(&self, n: usize, access: &Access, (class, _): Typed) -> Owner {
         let above = self.spread.chain(class);
-        let certain = self.anchored(self.kin.id(n, access.value), class);
+        let (grade, or_relative) = self.class_grade(n, access.value, class);
         Owner {
             class: self.label(class),
             name: self.name(class),
-            grade: if certain { Grade::Sure } else { Grade::Likely },
-            size: self.spread.sizes.get(&class).copied(),
+            grade,
+            or_relative,
+            size: self.size(class),
             parents: above
                 .into_iter()
                 .skip(1)

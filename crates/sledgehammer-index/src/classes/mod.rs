@@ -29,15 +29,23 @@ use serde::Serialize;
 use sledgehammer_scan::pe::{CodeState, PeImage};
 use sledgehammer_scan::rtti;
 
-pub use report::{ClassReport, ClassesReport, MemberReport, MemberUser, CLASSES_SCHEMA};
+pub use report::{
+    ArgumentReport, ClassReport, ClassesReport, Linked, MemberReport, MemberUser, CLASSES_SCHEMA,
+};
 pub use users::{MemberUsers, Owner, Question, User, MEMBER_USERS_SCHEMA};
 
+use crate::engine_pack::build_epoch::rich_entries;
 use facts::{Kind, Value};
 use kin::{Id, Kin, Spot};
 use spread::{Class, Ground, Spread, Typed};
 
 /// Rounds of forming classes for what has none.
 const GROUPINGS: usize = 3;
+
+/// In every program that the GNU tools for Windows link.
+const GNU_MARK: &[u8] = b"Mingw-w64 runtime";
+/// Programs with fewer functions get a note.
+const SMALL: usize = 1000;
 
 /// How sure an answer is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -95,8 +103,12 @@ pub struct Classes {
     uses: BTreeMap<Typed, Vec<(u32, u32)>>,
     /// The function that destroys the object at each place, by the exception tables.
     destroyed: BTreeMap<Typed, u32>,
+    /// How far the objects of each class go for sure.
+    reach: HashMap<Class, i64>,
     /// Classes that have a name in the program.
     names: HashMap<u32, String>,
+    /// What to know about the program before using the answers.
+    notes: Vec<String>,
 }
 
 impl fmt::Debug for Classes {
@@ -121,9 +133,32 @@ impl Classes {
                  start like code"
             ));
         }
+        let mut notes = Vec::new();
+        if let Some(file) = image.file_bytes() {
+            if file.windows(GNU_MARK.len()).any(|w| w == GNU_MARK) {
+                return Err(
+                    "this program was built with GCC or MinGW. The method reads what \
+                            Microsoft's compiler leaves behind and was only measured there"
+                        .into(),
+                );
+            }
+            if rich_entries(file).is_none() {
+                notes.push(
+                    "the file has no mark of Microsoft's linker. If another compiler made it, \
+                     the grades do not hold"
+                        .to_owned(),
+                );
+            }
+        }
         let program = program::Program::new(image);
-        if program.functions.is_empty() {
+        let count = program.functions.len();
+        if count == 0 {
             return Err("no functions found: this does not look like a 64-bit program".into());
+        }
+        if count < SMALL {
+            notes.push(format!(
+                "the program has only {count} functions, so little speaks for each class"
+            ));
         }
         let cleanups = cleanup::read(&program);
         let code = tables::Code::new(&program);
@@ -141,10 +176,17 @@ impl Classes {
                 primary.map(move |v| (v.rva.0, c.name.clone()))
             })
             .collect();
-        Ok(Self::finish(spread, names))
+        if spread.tables.entries.is_empty() && cleanups.destructors.is_empty() {
+            notes.push(
+                "no class tables and no exception tables of C++ found. All classes here are \
+                 only groups of functions that share an object"
+                    .to_owned(),
+            );
+        }
+        Ok(Self::finish(spread, names, notes))
     }
 
-    fn finish(spread: Spread, names: HashMap<u32, String>) -> Self {
+    fn finish(spread: Spread, names: HashMap<u32, String>, notes: Vec<String>) -> Self {
         let facts = &spread.code.facts;
         let layout = &spread.layout;
         let mut kin = Kin::new(
@@ -168,9 +210,12 @@ impl Classes {
             anchors,
             uses,
             destroyed: BTreeMap::new(),
+            reach: HashMap::new(),
             names,
+            notes,
         };
         classes.find_destroyed();
+        classes.find_reach();
         classes
     }
 

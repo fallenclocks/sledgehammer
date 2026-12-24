@@ -629,7 +629,9 @@ impl<'p, 'a> Walker<'p, 'a> {
         if i.is_ip_rel_memory_operand() {
             return terms.make(Expr::Constant(i.ip_rel_memory_address() as i64));
         }
-        if matches!(i.memory_segment(), Register::GS | Register::FS) {
+        // Gather and scatter instructions take a whole vector of indexes.
+        let many = i.memory_index().is_vector_register();
+        if many || matches!(i.memory_segment(), Register::GS | Register::FS) {
             return terms.unknown();
         }
         let displacement = i.memory_displacement64() as i64;
