@@ -93,8 +93,8 @@ impl std::fmt::Display for Refusal {
             ),
             Self::OtherLinker => f.write_str(
                 "this program was not linked by Microsoft's linker. Others, such as those of \
-                 gcc and clang, can mix the files, and pieces of such programs are no better \
-                 than cutting at random",
+                 gcc and clang, may mix the source files, and nothing in the program tells \
+                 whether they did",
             ),
             Self::ProfileGuided => f.write_str(
                 "this program was laid out by a profile, which takes the source files apart. \

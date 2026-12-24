@@ -6,7 +6,7 @@
 use serde_json::{json, Value};
 use sledgehammer_discover::callgraph::CallGraph;
 use sledgehammer_discover::catalog::harvest;
-use sledgehammer_discover::naming::{Description, NameBook};
+use sledgehammer_discover::naming::{Description, NameBook, Offer};
 use sledgehammer_discover::pieces::cards::Contents;
 use sledgehammer_discover::pieces::LinkKind;
 use sledgehammer_scan::PeImage;
@@ -140,22 +140,25 @@ impl Session {
 
     fn name_or_describe(&self, book: &mut NameBook, args: &Value) -> Result<Value, String> {
         let proposal = self.proposal(args)?;
-        let confidence = f64::from(proposal.confidence);
-        // The confidence is stored in 32 bits, where 0.8 is a little more than 0.8.
-        if confidence >= NAME_FROM {
-            return Ok(json!({ "outcome": book.offer(proposal) }));
+        let (rva, confidence) = (proposal.rva.0, proposal.confidence);
+        if f64::from(confidence) >= NAME_FROM {
+            let outcome = book.offer(proposal);
+            if outcome != Offer::Kept {
+                book.descriptions.remove(&rva);
+            }
+            return Ok(json!({ "outcome": outcome }));
         }
-        let old = book.descriptions.get(&proposal.rva.0);
-        if old.is_some_and(|d| d.confidence > proposal.confidence) {
-            return Ok(json!({ "outcome": "kept" }));
+        let named = book.names.get(&rva).is_some_and(|n| !n.needs_meaning());
+        let old = book.descriptions.get(&rva);
+        if named || old.is_some_and(|d| d.confidence > confidence) {
+            return Ok(json!({ "outcome": Offer::Kept }));
         }
         let text = match proposal.notes.first() {
             Some(why) => format!("{}: {why}", proposal.name),
             None => proposal.name,
         };
-        let confidence = proposal.confidence;
         book.descriptions
-            .insert(proposal.rva.0, Description { text, confidence });
+            .insert(rva, Description { text, confidence });
         Ok(json!({ "outcome": "described" }))
     }
 }

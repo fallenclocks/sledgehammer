@@ -81,6 +81,7 @@ use sledgehammer_discover::catalog::{harvest, Catalog};
 use sledgehammer_discover::live::Harvest;
 use sledgehammer_discover::naming::{
     file_sha256, rule_names, unnamed_by_richness, ContextIndex, Evidence, NameBook, NameRecord,
+    Offer,
 };
 use sledgehammer_discover::self_names;
 use sledgehammer_scan::{PeImage, Rva};
@@ -761,6 +762,9 @@ impl Session {
         let method = name.rsplit("::").next().unwrap_or(&name).to_owned();
         let mut book = self.book.clone();
         let outcome = book.offer(proposal);
+        if outcome != Offer::Kept {
+            book.descriptions.remove(&rva.0);
+        }
         // Overrides of the same virtual method: the same name with their own class, as
         // an AI proposal with less confidence. Better names stay.
         let mut overrides = Vec::new();

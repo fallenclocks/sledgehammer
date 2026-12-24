@@ -56,7 +56,7 @@ How sure each part is:
 | A new file begins here, strong evidence | `likely` | 77% (55 to 97%) |
 | A new file begins here | `guess` | 32 to 81% |
 | Two functions of one piece are from one file | none | 75 to 99% |
-| `name between A and B` | none | 99.9%, if A and B are right |
+| `name between A and B` | none | 1,337 of 1,338 in three programs, if A and B are right |
 
 **A piece is a good guess at one source file, not a certain one.** Take the runs that are surely together when it matters.
 
@@ -73,7 +73,7 @@ The weights are seven numbers in the source. There is no learned table.
 
 ## Which programs it refuses
 
-- Programs without the stamp of Microsoft's linker, such as those of gcc and clang with their own linkers. Pieces of link-time builds of gcc were no better than cutting at random.
+- Programs without the stamp of Microsoft's linker, such as those of gcc and clang with their own linkers. Pieces of link-time builds of gcc were worse than cutting at random. A clang build of V8 would have been cut fairly well (0.59 against 0.23 for equal windows), but nothing in a program tells the one from the other.
 - Programs laid out by a profile (`/USEPROFILE`). The linker's record says so.
 - Programs under 1,000 functions, or under 5,000 when compiled at link time.
 - Programs whose functions do not follow the order of their files, such as old link-time builds, and code that is scrambled in the file.
@@ -95,6 +95,8 @@ The score says how well pieces and true files agree (B-cubed F, 1 is perfect), w
 | V8 (clang), Warzone 2100 4.7 (clang), Wesnoth (gcc) | | | refused | |
 
 On the eleven programs that the rules were made on the score is 0.66 to 0.92, and one of them is refused.
+
+**Naming from pages:** a model that knows WinMerge a little read three random pages (85 functions) and wrote down names with its confidence before it saw the answers. Of the names from 0.8 on, 26 of 28 were exactly right. Of those below, 5 of 22 were. This is why `propose_names` keeps them apart. It is one small trial. In an earlier one, with the code itself on the page, a model named 68 to 99% of all functions right from whole pieces, against 53 to 84% from single functions, in three open-source programs that it knew.
 
 **Time:** about 1 second for 18,000 functions and 3 seconds for 42,000 on one core, with less than 150 MB of memory.
 

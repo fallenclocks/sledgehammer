@@ -69,6 +69,7 @@ fn names_that_a_model_is_not_sure_of_are_only_descriptions() {
         one(61, "Door::Open", 0.8),
         one(62, "Door::Close", 0.79),
         one(62, "Door::Shut", 0.5),
+        one(61, "Door::Peek", 0.7),
         one(63, "Door::Knock", 1.5),
         forged,
         json!({ "rva": "0x5", "name": "X", "confidence": 0.9 }),
@@ -87,8 +88,8 @@ fn names_that_a_model_is_not_sure_of_are_only_descriptions() {
             None
         ]
     );
-    assert_eq!(answer["results"][5]["rva"], "0x5");
-    assert!(answer["results"][5]["error"].is_string());
+    assert_eq!(answer["results"][6]["rva"], "0x5");
+    assert!(answer["results"][6]["error"].is_string());
 
     // Saved, and still no name after a restart.
     let mut session = Session::open(&game.file, Some(path)).unwrap();
@@ -102,6 +103,12 @@ fn names_that_a_model_is_not_sure_of_are_only_descriptions() {
     let page = page["page"].as_str().unwrap();
     assert!(page.contains(" Door::Open (ai_proposed)"), "{page}");
     assert!(page.contains(" perhaps: Door::Close: why"), "{page}");
+
+    // A name takes the place of the description.
+    let names = json!({ "names": [one(62, "Door::Shut", 0.9)] });
+    ok(&mut session, "propose_names", &names);
+    assert_eq!(session.names().names[&game.f[62]].name, "Door::Shut");
+    assert!(session.names().descriptions.is_empty());
 }
 
 #[test]

@@ -1,7 +1,7 @@
 use sledgehammer_scan::pe::PeImage;
 use sledgehammer_scan::rva::Rva;
 use sledgehammer_scan::testing::{
-    source_files_game, SourceFiles, SourceFilesGame, FUNCTIONS_PER_FILE,
+    section_rva, source_files_game, SourceFiles, SourceFilesGame, FUNCTIONS_PER_FILE,
 };
 
 use super::cards::{sort_key, Contents};
@@ -67,6 +67,9 @@ fn only_the_linkers_own_groups_make_a_border_sure() {
     let sure = |p: &super::Piece| p.border == Trust::Sure;
     assert!(sure(&pieces[0]) && sure(&pieces[99]));
     assert!(!pieces[1..99].iter().any(sure));
+    // Two of three kinds of evidence are strong in this game.
+    let likely = pieces.iter().filter(|p| p.border == Trust::Likely);
+    assert_eq!(likely.count(), 98);
     assert!(pieces[99].handlers);
     assert!(!pieces[..99].iter().any(|p| p.handlers));
 }
@@ -105,6 +108,11 @@ fn programs_that_the_method_does_not_suit_are_refused() {
     );
     let in_order = false;
     assert_eq!(with(SourceFiles { in_order, ..usual }), Refusal::NoOrder);
+    // Scrambled code.
+    let mut file = game(usual).file;
+    let code = 0x400..0x400 + 1200 * 0x24;
+    file[code].iter_mut().for_each(|b| *b ^= 0x5A);
+    assert_eq!(cut(&file), Err(Refusal::Unreadable));
     // A copy from memory.
     let file = game(usual).file;
     let image = PeImage::from_file_bytes(&file).unwrap();
@@ -169,6 +177,33 @@ fn a_page_shows_all_functions_with_their_ties() {
     assert_eq!(rest.functions[0].number, 11);
     assert!(rest.to_string().ends_with("and 1 more functions\n"));
     assert!(contents.page(&image, 100, (0, 1), &book).is_none());
+}
+
+#[test]
+fn what_a_part_far_from_its_function_uses_counts_for_the_function() {
+    let game = game(SourceFiles::default());
+    let mut file = game.file.clone();
+    let place = |rva: u32| {
+        let image = PeImage::from_file_bytes(&game.file).unwrap();
+        let section = image.section_for(u64::from(rva)).unwrap();
+        (section.raw_offset + rva - section.virtual_address) as usize
+    };
+    // Function 500 becomes a part of function 62, by a chained unwind record in free space.
+    let record = section_rva(1) + 1200 * 0x18 + 0x70;
+    let (whole, part) = (62 * 12, 500 * 12);
+    let rows = place(section_rva(3));
+    let row = file[rows + whole..rows + whole + 12].to_vec();
+    file[place(record)] = 0x21;
+    file[place(record + 4)..place(record + 16)].copy_from_slice(&row);
+    file[rows + part + 8..rows + part + 12].copy_from_slice(&record.to_le_bytes());
+
+    let image = PeImage::from_file_bytes(&file).unwrap();
+    let (contents, book) = contents(&file);
+    let page = contents.page(&image, 5, (2, 1), &book).unwrap();
+    assert_eq!(page.functions[0].texts, ["text 62", "text 500"]);
+    let page = contents.page(&image, 41, (8, 1), &book).unwrap();
+    assert_eq!(page.functions[0].part_of, Some(Rva(game.f[62])));
+    assert!(page.functions[0].texts.is_empty());
 }
 
 #[test]
