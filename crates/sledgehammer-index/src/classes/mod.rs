@@ -15,6 +15,7 @@
 mod cleanup;
 mod groups;
 mod kin;
+mod named;
 mod report;
 mod spread;
 mod tables;
@@ -29,6 +30,7 @@ use serde::Serialize;
 use sledgehammer_scan::pe::{CodeState, PeImage};
 use sledgehammer_scan::rtti;
 
+pub use named::Naming;
 pub use report::{
     ArgumentReport, ClassReport, ClassesReport, Linked, MemberReport, MemberUser, CLASSES_SCHEMA,
 };
@@ -119,6 +121,8 @@ pub struct Classes {
     reach: HashMap<Class, i64>,
     /// Classes that have a name in the program.
     names: HashMap<u32, String>,
+    /// Names from the program's own list of types.
+    list: named::Names,
     /// What to know about the program before using the answers.
     notes: Vec<String>,
 }
@@ -201,9 +205,29 @@ impl Classes {
     /// Leaves out the names that the program gives its classes.
     pub fn forget_names(&mut self) {
         self.names.clear();
+        self.list = named::Names::default();
     }
 
     fn finish(spread: Spread, names: HashMap<u32, String>, notes: Vec<String>) -> Self {
+        let mut classes = Classes {
+            spread,
+            kin: Kin::default(),
+            types: Vec::new(),
+            anchors: Vec::new(),
+            uses: BTreeMap::new(),
+            destroyed: BTreeMap::new(),
+            reach: HashMap::new(),
+            names,
+            list: named::Names::default(),
+            notes,
+        };
+        classes.settle();
+        classes
+    }
+
+    /// Works out everything that follows from the class of each value.
+    fn settle(&mut self) {
+        let spread = &self.spread;
         let facts = &spread.code.facts;
         let layout = &spread.layout;
         let mut kin = Kin::new(
@@ -211,29 +235,20 @@ impl Classes {
             |f| spread.code.position(f),
             |c| layout.is_variable(c),
         );
-        let types: Vec<Option<Typed>> = (0..facts.len()).flat_map(|n| spread.types(n)).collect();
-        let own = own_arguments(&spread, &kin, &types);
-        let anchors = kin::anchors(&kin, &own, |c, above| spread.derives(c, above));
-        find_fields(&spread, &mut kin, &anchors);
+        self.types = (0..facts.len()).flat_map(|n| spread.types(n)).collect();
+        let own = own_arguments(spread, &kin, &self.types);
+        self.anchors = kin::anchors(&kin, &own, |c, above| spread.derives(c, above));
+        find_fields(spread, &mut kin, &self.anchors);
+        self.kin = kin;
         let mut uses: BTreeMap<Typed, Vec<(u32, u32)>> = BTreeMap::new();
         spread.accesses(|function, access, place| {
             let list = uses.entry(place).or_default();
             list.push((function as u32, access as u32));
         });
-        let mut classes = Classes {
-            spread,
-            kin,
-            types,
-            anchors,
-            uses,
-            destroyed: BTreeMap::new(),
-            reach: HashMap::new(),
-            names,
-            notes,
-        };
-        classes.find_destroyed();
-        classes.find_reach();
-        classes
+        self.uses = uses;
+        self.reach.clear();
+        self.find_destroyed();
+        self.find_reach();
     }
 
     /// What a class is called in reports.
@@ -247,7 +262,11 @@ impl Classes {
 
     fn name(&self, class: Class) -> Option<String> {
         match class {
-            Class::Table(t) => self.names.get(&t).cloned(),
+            Class::Table(t) => self
+                .names
+                .get(&t)
+                .or_else(|| self.list.classes.get(&t))
+                .cloned(),
             _ => None,
         }
     }

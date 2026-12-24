@@ -543,6 +543,13 @@ impl Spread {
         }
     }
 
+    /// Takes over parents and sizes of classes from elsewhere, as [`Tables::learn`] does.
+    pub fn take_over(&mut self, above: &[(Table, Table)], sizes: &[(Table, i64)]) -> usize {
+        let sizes_here = sizes.iter().map(|&(t, size)| (Class::Table(t), size));
+        self.sizes.extend(sizes_here);
+        self.tables.learn(above, sizes)
+    }
+
     /// The class that a member belongs to: the highest parent that is large enough for it.
     pub fn owner(&self, (class, offset): Typed) -> Typed {
         let chain = self.chain(class);

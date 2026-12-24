@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use sledgehammer_index::classes::{
     ClassReport, Classes, ClassesReport, Grade, MemberReport, MemberUsers, Question,
 };
+use sledgehammer_index::type_list;
 
 use super::{image, parse_rva_token, read};
 
@@ -12,7 +13,9 @@ const CLASSES_USAGE: &str = "\
 Usage: sledgehammer-discover classes <game.exe> [options]
 
 Lists the classes of a program that comes without type names: what they derive from, sizes, members
-and functions, with a grade for every statement. Reads the file only and runs nothing.
+and functions, with a grade for every statement. Classes and members get names when the
+program has its own list of types, as `types <game.exe>` reads it. Reads the file only and
+runs nothing.
 
 Options:
   --find <text>         Show one class, by its name or label, such as \"vtable 0x48DA80\"
@@ -23,6 +26,7 @@ Options:
 const USERS_USAGE: &str = "\
 Usage: sledgehammer-discover who-uses <game.exe> --at <rva> [options]
        sledgehammer-discover who-uses <game.exe> --function <rva> --offset <offset> [options]
+       sledgehammer-discover who-uses <game.exe> --member <Type.member> [options]
 
 Tells which functions read or write the same member of the same class as one instruction:
 who else changes the health that this code changes? Also shows the class and the members
@@ -33,6 +37,8 @@ Options:
                         after it, as a watchpoint reports it (repeatable)
   --function <rva>      The start of a function that uses the member
   --offset <offset>     With --function: the offset in its instruction, such as 0x1A8
+  --member <name>       A member by its name in the program's own list of types, such as
+                        Character.health (repeatable)
   --out <report.json>   Write the answers (sledgehammer.member-users/1); keep it private
   --json                Print the answers instead of a summary";
 
@@ -69,6 +75,7 @@ fn parse(args: &[String], users: bool) -> Result<Request, String> {
             "--at" if users => request
                 .questions
                 .push(Question::At(parse_rva_token(value)?)),
+            "--member" if users => request.questions.push(Question::Named(value.clone())),
             "--function" if users => function = Some(parse_rva_token(value)?),
             "--offset" if users => offset = Some(parse_offset(value)?),
             other => return Err(format!("unknown option '{other}'")),
@@ -87,7 +94,7 @@ fn parse(args: &[String], users: bool) -> Result<Request, String> {
         _ => return Err("--function and --offset go together".into()),
     }
     if users && request.questions.is_empty() {
-        return Err("which member? Give --at, or --function with --offset".into());
+        return Err("which member? Give --at, --member, or --function with --offset".into());
     }
     Ok(request)
 }
@@ -115,7 +122,22 @@ fn request(args: &[String], users: bool, usage: &str) -> Result<Option<Request>,
 fn find(request: &Request) -> Result<Classes, String> {
     let bytes = read(&request.game)?;
     let img = image(&request.game, &bytes)?;
-    Classes::find(&img)
+    let mut classes = Classes::find(&img)?;
+    let naming = classes.name_by(&img, &type_list::read(&img, &|_| {}));
+    if naming.classes > 0 {
+        eprintln!(
+            "{} classes and {} of their members have a name in the program's own list of types. \
+             Sizes agree for {} classes and differ for {}, which got no name. The list says for \
+             {} classes what they derive from, and that was new for {}",
+            naming.classes,
+            naming.members,
+            naming.same_size,
+            naming.other_size,
+            naming.same_parent + naming.new_parent,
+            naming.new_parent
+        );
+    }
+    Ok(classes)
 }
 
 /// Writes and prints a result. Printed first: a bad path must not cost the result.
@@ -153,13 +175,27 @@ pub(crate) fn run_who_uses(args: &[String]) -> Result<ExitCode, String> {
             return Ok(ExitCode::SUCCESS);
         };
         let classes = find(&request)?;
-        let answers = request
-            .questions
-            .iter()
-            .map(|&question| classes.member(question))
-            .collect::<Result<Vec<_>, _>>()?;
-        show(&request, &answers, || {
+        let (mut answers, mut errors) = (Vec::new(), Vec::new());
+        for question in &request.questions {
+            match classes.member(question) {
+                Ok(answer) => answers.push(answer),
+                Err(error) => errors.push(error),
+            }
+        }
+        if answers.is_empty() {
+            return Err(errors.join("\n"));
+        }
+        let done = show(&request, &answers, || {
             answers.iter().map(answer).collect::<Vec<_>>().join("\n")
+        })?;
+        // One question without an answer must not cost the others.
+        for error in &errors {
+            eprintln!("who-uses: {error}");
+        }
+        Ok(if errors.is_empty() {
+            done
+        } else {
+            ExitCode::FAILURE
         })
     };
     run().map_err(|e: String| format!("who-uses: {e}"))
@@ -241,9 +277,14 @@ fn members(list: &[MemberReport], here: Option<&str>) -> String {
             (Some(width), Some(holds)) => format!("{width} bytes, {}", holds.words()),
             _ => "not read or written by itself".into(),
         };
+        let name = m.name.as_deref().map(|n| format!("{n}, "));
         text += &format!(
-            " {mark}{:>7}  {holds}, {} read it, {} write it ({})",
-            m.offset, m.readers, m.writers, m.grade
+            " {mark}{:>7}  {}{holds}, {} read it, {} write it ({})",
+            m.offset,
+            name.unwrap_or_default(),
+            m.readers,
+            m.writers,
+            m.grade
         );
         if let Some(inner) = &m.contains {
             text += &format!(
@@ -283,6 +324,9 @@ fn answer(answer: &MemberUsers) -> String {
             text += &format!(" ({})\n", owner.grade);
         }
         None => text += " of a class that is not known\n",
+    }
+    if let Some(name) = &answer.name {
+        text += &format!("The program's own list of types calls it {name}\n");
     }
     text += "Members around it:\n";
     text += &members(&answer.around, Some(&answer.offset));

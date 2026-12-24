@@ -383,6 +383,9 @@ fn offline_mode_surface_and_full_hypothesis_workflow() {
         json!({}),
         json!({ "function_rva": "0x1000" }),
         json!({ "insn_rva": "here" }),
+        json!({ "insn_rva": "0x1000", "member": "Player.health" }),
+        // This program has no list of its types.
+        json!({ "member": "Player.health" }),
     ] {
         let refused = call_raw(&mut server, "member_users", bad);
         assert_eq!(refused["isError"], true, "{refused}");

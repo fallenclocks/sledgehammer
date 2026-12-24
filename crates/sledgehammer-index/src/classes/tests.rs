@@ -10,7 +10,10 @@ use sledgehammer_scan::testing::{
 use sledgehammer_scan::PeImage;
 
 use super::tables::Tables;
-use super::{ClassReport, Classes, Grade, Holds, MemberReport, MemberUsers, Question, GNU_MARK};
+use super::{
+    ClassReport, Classes, Grade, Holds, MemberReport, MemberUsers, Naming, Question, GNU_MARK,
+};
+use crate::type_list::{self, Member, ProgramType, ProgramTypes, Source};
 
 const TEXT: u32 = section_rva(0);
 const RDATA: u32 = section_rva(1);
@@ -119,7 +122,7 @@ fn user(answer: &MemberUsers, n: u32) -> Option<(Grade, &'static str)> {
 fn ask(classes: &Classes, n: u32, offset: i64) -> MemberUsers {
     let function = f(n);
     classes
-        .member(Question::Member { function, offset })
+        .member(&Question::Member { function, offset })
         .unwrap()
 }
 
@@ -189,26 +192,26 @@ fn two_functions_of_the_class_may_read_it_in_different_ways() {
 #[test]
 fn a_watchpoint_names_the_instruction_or_the_next_one() {
     let classes = one_class().classes();
-    let first = classes.member(Question::At(f(1))).unwrap();
+    let first = classes.member(&Question::At(f(1))).unwrap();
     // `mov eax, [rcx+48h]` has three bytes, and the next instruction uses another member.
     assert_eq!(first.offset, "0x48");
     assert_eq!(
-        classes.member(Question::At(f(1) + 3)).unwrap().offset,
+        classes.member(&Question::At(f(1) + 3)).unwrap().offset,
         "0x50"
     );
     // The instruction after the last use uses nothing itself.
     assert_eq!(
-        classes.member(Question::At(f(1) + 6)).unwrap().offset,
+        classes.member(&Question::At(f(1) + 6)).unwrap().offset,
         "0x50"
     );
-    let error = classes.member(Question::At(f(1) + 1)).unwrap_err();
+    let error = classes.member(&Question::At(f(1) + 1)).unwrap_err();
     assert!(error.starts_with("no instruction at 0x1101"), "{error}");
 }
 
 #[test]
 fn a_question_that_fits_nothing_says_what_there_is() {
     let classes = one_class().classes();
-    let ask = |function, offset| classes.member(Question::Member { function, offset });
+    let ask = |function, offset| classes.member(&Question::Member { function, offset });
     let error = ask(f(1), 0x4C).unwrap_err();
     assert!(error.ends_with("It uses 0x48, 0x50"), "{error}");
     let error = ask(f(1) + 4, 0x48).unwrap_err();
@@ -590,4 +593,212 @@ fn a_class_is_not_smaller_than_the_one_above_it() {
     tables.drop_smaller_parents();
     // Nothing is known about the size of the last one.
     assert_eq!(tables.parent, BTreeMap::from([(1, 9), (3, 9)]));
+}
+
+/// A type of the program's own list, whose record stands at the start of the data.
+fn hero(size: u32, source: Source) -> ProgramTypes {
+    let member = |name: &str, offset, grade| Member {
+        name: name.into(),
+        other_names: Vec::new(),
+        offset: Some(offset),
+        bit: None,
+        kind: None,
+        grade,
+        doubt: None,
+        part: false,
+        at: RDATA + 0x800,
+    };
+    ProgramTypes {
+        types: vec![ProgramType {
+            name: Some("Hero".into()),
+            parent: None,
+            parent_record: None,
+            size: Some(size),
+            members: vec![
+                member("health", 0x48, type_list::Grade::Sure),
+                member("shield", 0x50, type_list::Grade::Lead),
+                member("unused", 0x60, type_list::Grade::Sure),
+            ],
+            record: Some(DATA + 0x40),
+            source,
+        }],
+        ..ProgramTypes::default()
+    }
+}
+
+fn named(game: &Game, list: &ProgramTypes) -> (Classes, Naming) {
+    let file = game.file();
+    let image = PeImage::from_file_bytes(&file).unwrap();
+    let mut classes = Classes::find(&image).unwrap();
+    let naming = classes.name_by(&image, list);
+    (classes, naming)
+}
+
+/// Function 6 enters the type: it takes up its name and function 5, which makes an object.
+fn entered_with_a_maker() -> Game {
+    let mut game = one_class();
+    game.function(5, |a| {
+        a.mov(rcx, rdx).unwrap();
+        call(a, 0);
+        a.nop().unwrap();
+        a.ret().unwrap();
+    });
+    game.put(RDATA + 0x900, b"Hero\0");
+    game.function(6, |a| {
+        address(a, Register::RCX, RDATA + 0x900);
+        address(a, Register::RDX, f(5));
+        call(a, 7);
+        a.nop().unwrap();
+        a.ret().unwrap();
+    });
+    game.function(7, |a| {
+        a.ret().unwrap();
+    });
+    game
+}
+
+#[test]
+fn a_member_can_be_asked_for_by_its_name() {
+    let list = hero(0x70, Source::Data(RDATA + 0x800));
+    let (classes, naming) = named(&entered_with_a_maker(), &list);
+    assert_eq!((naming.classes, naming.members, naming.made), (1, 2, 1));
+    let answer = classes
+        .member(&Question::Named("Hero.health".into()))
+        .unwrap();
+    assert_eq!(answer.name.as_deref(), Some("health"));
+    assert_eq!(answer.owner.unwrap().name.as_deref(), Some("Hero"));
+    let users: Vec<_> = answer.users.iter().map(|u| u.function.clone()).collect();
+    assert_eq!(users.len(), 3, "{users:?}");
+    assert!(answer.users.iter().all(|u| u.grade == Grade::Sure));
+    // A place that is only a lead gives no name.
+    let ask = |name: &str| classes.member(&Question::Named(name.into()));
+    let error = ask("Hero.shield").unwrap_err();
+    assert!(error.ends_with("It has health, unused"), "{error}");
+    let error = ask("Hero.unused").unwrap_err();
+    assert!(error.contains("offset 0x60 of vtable"), "{error}");
+    assert!(ask("Villain.health").unwrap_err().contains("'Villain'"));
+    assert!(ask("health").unwrap_err().contains("Type.member"));
+    let class = class(&classes, 0);
+    assert_eq!(class.name.as_deref(), Some("Hero"));
+    assert_eq!(
+        member(&class, "0x48").unwrap().name.as_deref(),
+        Some("health")
+    );
+    assert_eq!(member(&class, "0x60").unwrap().readers, 0);
+}
+
+#[test]
+fn an_object_that_stands_for_a_type_makes_objects_of_it() {
+    // Function 6 fills the record: table 1 holds the function that makes objects.
+    let mut game = entered_with_a_maker();
+    game.table(1, &[5, 8]);
+    game.function(6, |a| {
+        address(a, Register::RAX, table(1));
+        address(a, Register::RCX, DATA + 0x40);
+        a.mov(qword_ptr(rcx), rax).unwrap();
+        a.ret().unwrap();
+    });
+    game.function(8, |a| {
+        a.mov(eax, 1).unwrap();
+        a.ret().unwrap();
+    });
+    let list = hero(0x70, Source::Code(f(6)));
+    let (classes, naming) = named(&game, &list);
+    assert_eq!((naming.classes, naming.made), (1, 1), "{naming:?}");
+    assert_eq!(class(&classes, 0).name.as_deref(), Some("Hero"));
+}
+
+#[test]
+fn a_virtual_function_tells_the_type_of_its_objects() {
+    let mut game = one_class();
+    game.function(9, |a| {
+        address(a, Register::RAX, DATA + 0x40);
+        a.ret().unwrap();
+    });
+    game.table(0, &[1, 2, 9]);
+    let list = hero(0x70, Source::Data(RDATA + 0x800));
+    let (classes, naming) = named(&game, &list);
+    assert_eq!((naming.classes, naming.told), (1, 1), "{naming:?}");
+    assert_eq!(class(&classes, 0).name.as_deref(), Some("Hero"));
+}
+
+#[test]
+fn a_type_of_another_size_gives_no_name() {
+    // The virtual function 9 frees the object and says that it has 0x70 bytes.
+    let sized = |size| {
+        let mut game = entered_with_a_maker();
+        let free = |a: &mut CodeAssembler, n: u32| {
+            a.push(rbx).unwrap();
+            a.sub(rsp, 0x20).unwrap();
+            a.mov(rbx, rcx).unwrap();
+            set_table(a, n);
+            a.mov(edx, 0x70).unwrap();
+            a.mov(rcx, rbx).unwrap();
+            call(a, 10);
+            a.add(rsp, 0x20).unwrap();
+            a.pop(rbx).unwrap();
+            a.ret().unwrap();
+        };
+        game.function(10, |a| {
+            a.ret().unwrap();
+        });
+        game.table(0, &[1, 2, 9]);
+        game.function(9, |a| free(a, 0));
+        for n in 0..5 {
+            game.function(11 + n, |a| free(a, 2 + n));
+            game.table(2 + n, &[11 + n]);
+        }
+        named(&game, &hero(size, Source::Data(RDATA + 0x800))).1
+    };
+    let (right, wrong) = (sized(0x70), sized(0x80));
+    assert_eq!((right.classes, right.same_size), (1, 1), "{right:?}");
+    assert_eq!((wrong.classes, wrong.other_size), (0, 1), "{wrong:?}");
+}
+
+#[test]
+fn a_type_has_the_members_of_the_ones_above_it() {
+    let mut game = one_class();
+    for (n, record) in [(9, 0x40), (10, 0x60)] {
+        game.function(n, |a| {
+            address(a, Register::RAX, DATA + record);
+            a.ret().unwrap();
+        });
+    }
+    game.table(0, &[1, 2, 9]);
+    // Nothing in the code says that the second class derives from the first.
+    game.function(3, |a| {
+        set_table(a, 1);
+        a.mov(dword_ptr(rcx + 0x78), 5).unwrap();
+        a.ret().unwrap();
+    });
+    game.function(4, |a| {
+        a.mov(eax, dword_ptr(rcx + 0x48)).unwrap();
+        a.add(eax, dword_ptr(rcx + 0x78)).unwrap();
+        a.ret().unwrap();
+    });
+    game.table(1, &[4, 10]);
+    assert_eq!(class(&game.classes(), 1).derives_from, None);
+
+    let mut list = hero(0x70, Source::Data(RDATA + 0x800));
+    let mut boss = list.types[0].clone();
+    boss.name = Some("Boss".into());
+    (boss.parent, boss.size) = (Some("Hero".into()), Some(0x80));
+    boss.record = Some(DATA + 0x60);
+    boss.members.truncate(1);
+    (boss.members[0].name, boss.members[0].offset) = ("rage".into(), Some(0x78));
+    list.types.push(boss);
+    let (classes, naming) = named(&game, &list);
+    assert_eq!((naming.classes, naming.new_parent), (2, 1), "{naming:?}");
+    let above = class(&classes, 1).derives_from.unwrap();
+    assert!(above.ends_with("(Hero)"), "{above}");
+    // The function of the child uses the parent's member, whoever is asked for.
+    for name in ["Hero.health", "Boss.health"] {
+        let answer = classes.member(&Question::Named(name.into())).unwrap();
+        let users: Vec<_> = answer.users.iter().map(|u| u.function.clone()).collect();
+        assert_eq!(answer.name.as_deref(), Some("health"));
+        assert!(users.contains(&format!("0x{:X}", f(1))), "{users:?}");
+        assert!(users.contains(&format!("0x{:X}", f(4))), "{users:?}");
+    }
+    let answer = classes.member(&Question::Named("Boss.rage".into()));
+    assert_eq!(answer.unwrap().offset, "0x78");
 }

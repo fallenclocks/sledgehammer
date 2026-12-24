@@ -17,6 +17,7 @@ sledgehammer-discover classes Game.exe --out .sledgehammer-local\classes.json
 | --- | --- |
 | `--at <rva>` | An instruction that reads or writes the member, or the one right after it, as a watchpoint reports it. Repeatable |
 | `--function <rva> --offset <offset>` | Instead: the start of a function and the offset in its instruction. Write hexadecimal numbers with `0x` |
+| `--member <Type.member>` | Instead: a member by its name, when the program has [its own list of types](#names-from-the-programs-own-list-of-types). Repeatable |
 | `--out <report.json>` | Write the answers (`sledgehammer.member-users/1`) |
 | `--json` | Print the answers instead of a summary |
 
@@ -40,10 +41,9 @@ Members around it:
  >   0x30  4 bytes, a whole number or pointer, 2 read it, 2 write it (sure)
      0x34  4 bytes, a whole number or pointer, 2 read it, 1 write it (sure)
      0x38  8 bytes, a decimal number, 1 read it, 3 write it (sure)
-Other functions that use it (3):
+Other functions that use it (2):
   sure      0xBE880 reads it at 0xBE8A0 (both functions belong to the class)
   sure      0xBEEC0 reads it at 0xBEEF5 (both functions belong to the class)
-  likely    0xBE6B0 writes it at 0xBE6E2 (same class, which is certain for one of the two)
 ```
 
 A class is known in one of three ways, and its label says which:
@@ -69,6 +69,35 @@ In the list of `classes`, a function that got its object through several hands i
 **The list is never complete.** An answer without a function does not mean that the function leaves the member alone.
 
 A report holds addresses of one build. Keep it private, like every other report.
+
+## Names from the program's own list of types
+
+Some games keep a list of their types for scripts, saves or an editor, and [`types <game.exe>`](GAME-TYPES.md#from-the-program-file) reads it from the file. It says that `Character` has 0x2C0 bytes and `health` at 0x1A8. It does not say which code works on characters. Both commands here join the two when there is such a list:
+
+```powershell
+sledgehammer-discover who-uses Game.exe --member Character.health
+```
+
+The answer names the functions that read or write `health`, without a debugger and without starting the game. Classes and members get their names in all other answers too.
+
+A type and a class belong together when one of these shows it:
+
+* **Making an object.** The function that enters the type in the list hands over a function that makes an object of it, and that one stores the table of a class.
+* **Telling the type.** A virtual function of the class gives back the record of the type.
+
+The pair counts only when the type has one class and the class one type, and when no known sizes differ. Only members with a `sure` place get a name. Types without virtual functions have no class table, so they get no names here.
+
+The list also says which type derives from which. The program's code often shows only a class far above, so this makes the answers better: a function of a child that uses a member of its parent is found, too. `Child.member` works for a member of the parent.
+
+The names were compared on a player's PC with the symbols of Satisfactory and with the running copy of Cyberpunk 2077:
+
+| | Satisfactory, game module | Satisfactory, engine module | Cyberpunk 2077 |
+| --- | --- | --- | --- |
+| Class names right and wrong | 175 and 2 | 117 and 1 | 6,480 and 3 |
+| Members with a name | 987 | 624 | 10,570 |
+| Of these with a known user, `sure` or `likely` | 84% | 84% | 60% |
+
+Satisfactory has few names here because most of its types in the list have no size or no class table of their own. The numbers are from before the parents were taken from the list.
 
 ## How it works
 
@@ -117,7 +146,7 @@ The seven are a game, two parts of a level editor, a media player, a debugger, a
 
 **The class list** of the seven: 95 of 100 `sure` members stand at the right place, and 90 have the right width and kind too. Sizes are right for 2,356 of 2,359 classes with a table. Of 3,117 classes in 16 programs, 99.1% really derive from the class that `derives_from` names, and it is the next one with a table for 86%. On Cyberpunk 2077 it is the common root of nearly all types for most of them. The class of an argument is right in 96% of the `sure` statements, and in nearly all others it is a relative. For a class known by its destructor, a `likely` argument is right in 76%, and in another 19% it is a parent, a child or the first member.
 
-**How much is found.** Asked about one use of a member, `sure` finds 15% of the other functions that use it, and `sure` and `likely` together 28% (11 of these programs, 12,146 questions). Half of the questions get an answer. Going through the virtual functions of the class only, as [`struct_slice`](AI-ASSISTANTS.md) does, finds 3%.
+**How much is found.** Asked about one use of a member, `sure` finds 15% of the other functions that use it, and `sure` and `likely` together 27% (8 of these programs, 9,571 questions). Half of the questions get an answer. Going through the virtual functions of the class only, as [`struct_slice`](AI-ASSISTANTS.md) does, finds 3%.
 
 **Time and memory.** 0 A.D. with 12,353 functions takes 3 seconds and 100 MB, V8 with 44,509 functions 10 seconds and 317 MB, the shader compiler with 39,031 functions 18 seconds and 340 MB, OpenCV with 91,257 functions 18 seconds and 535 MB. 
 
