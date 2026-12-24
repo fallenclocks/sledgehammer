@@ -729,7 +729,10 @@ impl<'p, 'a> Walker<'p, 'a> {
                 None => self.terms.unknown(),
             },
             OpKind::NearBranch64 => self.terms.make(Expr::Constant(i.near_branch64() as i64)),
-            _ => self.terms.make(Expr::Constant(i.immediate(n) as i64)),
+            _ => match i.try_immediate(n) {
+                Ok(number) => self.terms.make(Expr::Constant(number as i64)),
+                Err(_) => self.terms.unknown(),
+            },
         }
     }
 
@@ -940,7 +943,8 @@ impl<'p, 'a> Walker<'p, 'a> {
         notes: Option<&mut Notes>,
     ) {
         let m = i.mnemonic();
-        let two = i.op_count() == 2;
+        // `movsd` is also the name of an instruction that copies memory and moves its pointers.
+        let two = i.op_count() == 2 && !i.is_string_instruction();
         let same = two && i.op_kind(1) == OpKind::Register && i.op0_register() == i.op1_register();
         match m {
             Mnemonic::Mov

@@ -383,6 +383,23 @@ fn an_instruction_with_many_indexes_reads_no_single_member() {
     assert_eq!(members, ["0x48", "0x50"]);
 }
 
+/// `movsd` names two instructions: a move of a decimal number, and this one, which copies
+/// memory and moves its pointers on.
+#[test]
+fn a_pointer_that_a_copy_moved_no_longer_points_to_the_object() {
+    let mut game = one_class();
+    game.function(2, |a| {
+        a.mov(rdi, rcx).unwrap();
+        a.mov(ecx, 4).unwrap();
+        a.rep().movsd().unwrap();
+        a.mov(eax, dword_ptr(rdi + 0x70)).unwrap();
+        a.ret().unwrap();
+    });
+    let found = class(&game.classes(), 0);
+    let members: Vec<_> = found.members.iter().map(|m| m.offset.as_str()).collect();
+    assert_eq!(members, ["0x48", "0x50"]);
+}
+
 /// A constructor whose clean-up table says that function 8 destroys what stands at 0x58. The
 /// table is in the format of compilers before 2019, or in the packed one.
 fn with_cleanup(reuses_slot: bool, packed: bool) -> Game {
