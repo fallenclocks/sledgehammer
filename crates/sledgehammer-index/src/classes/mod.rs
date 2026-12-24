@@ -198,6 +198,11 @@ impl Classes {
         Ok(Self::finish(spread, names, notes))
     }
 
+    /// Leaves out the names that the program gives its classes.
+    pub fn forget_names(&mut self) {
+        self.names.clear();
+    }
+
     fn finish(spread: Spread, names: HashMap<u32, String>, notes: Vec<String>) -> Self {
         let facts = &spread.code.facts;
         let layout = &spread.layout;

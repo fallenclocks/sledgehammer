@@ -61,7 +61,7 @@ fn tools(local_context: bool) -> Value {
         if local_context {
             match name {
                 "goals_list" | "goal_brief" | "anchor_search" | "function_inspect"
-                | "struct_slice" | "propagate_leads" | "propose_candidate"
+                | "struct_slice" | "member_users" | "propagate_leads" | "propose_candidate"
                 | "verify_candidates" | "judge_goal" | "request_approval" | "check_approvals"
                 | "plan_live_check" | "export_preview" => {}
                 "decompile_target" => {
@@ -79,7 +79,7 @@ fn tools(local_context: bool) -> Value {
         } else {
             match name {
                 "goals_list" | "anchor_search" | "function_inspect" | "struct_slice"
-                | "propagate_leads" => {}
+                | "member_users" | "propagate_leads" => {}
                 "goal_brief" => tool["description"] = json!("Inspect prerequisites, candidate addresses, evidence IDs and attestations, verification status, and starting anchors. Private notes and signatures are omitted."),
                 "propose_candidate" => tool["description"] = json!("Attach a candidate, cited evidence and counterevidence to a goal as your claim. Omit signatures for automatic synthesis. Adds evidence without replacing it and never approves the goal."),
                 "verify_candidates" => tool["description"] = json!("Verify one goal_id against the selected executable, or omit goal_id to verify all candidates. Returns counts, resolved values, and pass or hold status."),
