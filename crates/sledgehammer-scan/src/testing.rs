@@ -762,3 +762,151 @@ pub fn call_graph_game() -> CallGraphGame {
         global,
     }
 }
+
+/// Functions of one source file of [`source_files_game`].
+pub const FUNCTIONS_PER_FILE: usize = 12;
+
+/// The image of [`source_files_game`] and where everything in it is.
+#[derive(Debug, Clone)]
+pub struct SourceFilesGame {
+    /// On-disk image bytes.
+    pub file: Vec<u8>,
+    /// RVA of every function. Each [`FUNCTIONS_PER_FILE`] of them are one source file.
+    pub f: Vec<u32>,
+}
+
+/// How [`source_files_game`] is laid out.
+#[derive(Debug, Clone, Copy)]
+pub struct SourceFiles {
+    /// Source files, 100 at most. The functions of the last one are exception handlers.
+    pub files: usize,
+    /// First four bytes of the linker's record: zeros, or the letters of a kind of linking
+    /// in the order in which they stand in the file.
+    pub linked: [u8; 4],
+    /// Whether the linker left its stamp in front of the headers.
+    pub stamp: bool,
+    /// Whether the functions stand file by file, or were moved to other places.
+    pub in_order: bool,
+    /// A file with a class: its functions 1 to 4 fill the class table, and its first function
+    /// installs the table. So does the first function of the next file, as the constructor of
+    /// a child class would.
+    pub class_in: Option<usize>,
+    /// Whether each file was made of two before it was compiled. The second begins in the
+    /// middle and leaves its path there, `src\other n.cpp`.
+    pub joined: bool,
+}
+
+impl Default for SourceFiles {
+    fn default() -> Self {
+        Self {
+            files: 100,
+            linked: [0; 4],
+            stamp: true,
+            in_order: true,
+            class_in: None,
+            joined: false,
+        }
+    }
+}
+
+/// A game laid out as Microsoft's linker does it: code, texts, variables and unwind records
+/// in the same order of source files, and in no order inside a file.
+///
+/// Function `i` uses the text `text i`, one of three variables of its file, and reads
+/// `[rcx + 0x10]`. All but the first of a file call the one before them. The first text of
+/// each file is the path of the file, `src\file n.cpp`.
+#[must_use]
+pub fn source_files_game(layout: SourceFiles) -> SourceFilesGame {
+    let count = layout.files * FUNCTIONS_PER_FILE;
+    // Where the linker put a function, and where it put what the function uses.
+    let function_place = |i: usize| if layout.in_order { i } else { i * 779 % count };
+    let place = |i: usize| i - i % FUNCTIONS_PER_FILE + (i * 5 + 7) % FUNCTIONS_PER_FILE;
+    let mut text = Blob::code(section_rva(0), count * 0x24);
+    let mut rdata = Blob::data(section_rva(1), count * 0x18 + 0x100);
+    let class_table = count * 0x18 + 0xC0;
+    let data = Blob::data(section_rva(2), layout.files * 24);
+    let mut pdata = Blob::data(section_rva(3), count * 12);
+    let f: Vec<u32> = (0..count)
+        .map(|i| text.rva + 0x24 * function_place(i) as u32)
+        .collect();
+    let unwind = count * 0x14;
+    for i in 0..count {
+        let (file, at) = (i / FUNCTIONS_PER_FILE, 0x24 * function_place(i));
+        let words = if i % FUNCTIONS_PER_FILE == 0 {
+            format!("src\\file {file}.cpp")
+        } else if layout.joined && i % FUNCTIONS_PER_FILE == FUNCTIONS_PER_FILE / 2 {
+            format!("src\\other {file}.cpp")
+        } else {
+            format!("text {i}")
+        };
+        let words = rdata.put_cstr(0x14 * place(i), &words);
+        let variable = data.rva + (file * 24 + i * 2 % 3 * 8) as u32;
+        // mov eax, [rcx + 0x10]
+        text.put(at, &[0x8B, 0x41, 0x10]);
+        let mut next = at + 3;
+        let class = layout.class_in.filter(|c| (*c..c + 2).contains(&file));
+        if let Some(class) = class.filter(|_| i % FUNCTIONS_PER_FILE == 0) {
+            // lea rax, [rip + class table]; mov [rcx], rax
+            let table = rdata.rva + class_table as u32;
+            text.put(next, &[0x48, 0x8D, 0x05]);
+            text.put_u32(next + 3, table - (text.rva + next as u32 + 7));
+            text.put(next + 7, &[0x48, 0x89, 0x01]);
+            for slot in 0..4 {
+                let method = f[class * FUNCTIONS_PER_FILE + slot + 1];
+                rdata.put_u64(
+                    class_table + slot * 8,
+                    DEFAULT_IMAGE_BASE + u64::from(method),
+                );
+            }
+            next += 10;
+        }
+        text.put_lea_rcx(next, words);
+        text.put_mov_rax_rip(next + 7, variable);
+        if i % FUNCTIONS_PER_FILE > 0 {
+            text.put_call(next + 14, f[i - 1]);
+        }
+        text.put(next + 19, &[0xC3]);
+        let record = rdata.put(unwind + 4 * place(i), &[0x01, 0, 0, 0]);
+        let row = 12 * function_place(i);
+        pdata.put_u32(row, f[i]);
+        pdata.put_u32(row + 4, f[i] + (next + 20 - at) as u32);
+        pdata.put_u32(row + 8, record);
+    }
+    // The linker's record: how it linked, and its groups of sections.
+    let handlers = (text.bytes.len() - 0x24 * FUNCTIONS_PER_FILE) as u32;
+    let mut record = layout.linked.to_vec();
+    for (start, size, name) in [
+        (text.rva, handlers, &b".text$mn\0\0\0\0"[..]),
+        (
+            text.rva + handlers,
+            text.bytes.len() as u32 - handlers,
+            &b".text$x\0"[..],
+        ),
+        (rdata.rva, unwind as u32, &b".rdata\0\0"[..]),
+        (data.rva, data.bytes.len() as u32, &b".data\0\0\0"[..]),
+    ] {
+        record.extend(start.to_le_bytes());
+        record.extend(size.to_le_bytes());
+        record.extend(name);
+    }
+    let directory = count * 0x18;
+    let at = rdata.put(directory + 28, &record);
+    rdata.put_u32(directory + 12, 13);
+    rdata.put_u32(directory + 16, record.len() as u32);
+    rdata.put_u32(directory + 20, at);
+    // Headers, the code and then this section, each aligned in the file.
+    let raw = HEADERS_SIZE + align(text.bytes.len(), FILE_ALIGN) + directory + 28;
+    rdata.put_u32(directory + 24, raw as u32);
+    let mut file = PeBuilder::new()
+        .data_directory(3, pdata.rva, pdata.bytes.len() as u32)
+        .data_directory(6, rdata.rva + directory as u32, 28)
+        .section(".text", SCN_CODE, text.bytes)
+        .section(".rdata", SCN_RDATA, rdata.bytes)
+        .section(".data", SCN_DATA, data.bytes)
+        .section(".pdata", SCN_RDATA, pdata.bytes)
+        .build_file();
+    if layout.stamp {
+        file[0x70..0x74].copy_from_slice(b"Rich");
+    }
+    SourceFilesGame { file, f }
+}

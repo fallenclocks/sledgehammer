@@ -50,6 +50,7 @@ mod observations_cli;
 mod offline;
 mod package_reader;
 mod patch_resilience;
+mod pieces_cli;
 mod project;
 mod recordings;
 mod reflection;

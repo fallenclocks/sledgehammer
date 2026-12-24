@@ -13,6 +13,7 @@ mod frozen_cli;
 mod guide_stream;
 mod marked_cli;
 mod pack_cli;
+mod pieces_cli;
 mod self_names_cli;
 mod trace_cli;
 mod trials_cli;
@@ -297,6 +298,11 @@ Game strings and names (keep on your PC):
   migrate-names <legacy.json> --original-exe <game.exe> --out <new.json>
                                         create a new untyped copy for the original
                                         build from a format-1 or format-2 book
+  pieces <game.exe> [--find <words>] [--piece N | --at <rva>] [--names <names.json>]
+        [--all] [--out <report.json>] [--json]
+                                        cut the program back into its source files and say
+                                        in one line what each is about; Microsoft-linked
+                                        programs only (sledgehammer.pieces/1)
   bind <game.exe> --names <names.json> --out <dir> [--min-evidence G]
                                         turn named functions (from sledgehammer-mcp)
                                         into anchors.json (checked signatures plus this
@@ -563,6 +569,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "who-uses" {
         return classes_cli::run_who_uses(rest);
+    }
+    if command == "pieces" {
+        return pieces_cli::run_pieces(rest);
     }
     if command == "game" {
         return Ok(run_autopilot(args));
@@ -5023,6 +5032,7 @@ fn offer_to_book(
             format: NAME_BOOK_FORMAT,
             exe_sha256: exe_sha256.to_owned(),
             names: std::collections::BTreeMap::new(),
+            descriptions: std::collections::BTreeMap::new(),
         };
         (book, None)
     };

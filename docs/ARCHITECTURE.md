@@ -292,7 +292,7 @@ An out-of-process Model Context Protocol server on stdio that exposes offline pr
 
 | Mode / flag | Runs | Tools |
 | --- | --- | --- |
-| Default (`<game.exe>`) | Offline | `overview`, `next_unnamed`, `function_context`, `search_strings`, `search_names`, `propose_name`, `check_play_script` |
+| Default (`<game.exe>`) | Offline | `overview`, `next_unnamed`, `function_context`, `search_strings`, `search_names`, `propose_name`, [`list_pieces`, `piece_context`, `propose_names`](PIECES.md), `check_play_script` |
 | With `--project <dir>` | Offline | `investigate`, `evidence`, `structure`, `inspect_struct`, `function_evidence`, `slice_dataflow`, `audit_consistency` |
 | With `--trace` / `--recordings` | Offline | `trace_leads`, `trace_episodes`, `trace_contrast`, `trace_around`, `trace_events`, `trace_occurrences`, `trace_timeline` |
 | Live recorder link (`--live-pipe`) | Live, dev-only | `live_status`, `live_scan`, `live_candidates`, `live_write`, `live_watch`, `live_registries`, `live_pack_run`, `live_hits`, `live_promote_watchpoint` (with `--project`), `live_screenshot`, `live_trace`, `live_end`, plus `live_play` and `live_play_status` (with `--free-play`) |

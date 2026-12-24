@@ -568,6 +568,7 @@ fn timeouts_unavailable_servers_budgets_and_stronger_names() {
         format: 1,
         exe_sha256: f.sha.clone(),
         names: BTreeMap::new(),
+        descriptions: BTreeMap::new(),
     };
     names.names.insert(
         f.f[1],
@@ -643,6 +644,7 @@ fn redirects_tool_calls_wrong_subjects_and_other_books_are_refused() {
         format: 1,
         exe_sha256: "0".repeat(64),
         names: BTreeMap::new(),
+        descriptions: BTreeMap::new(),
     };
     let stop = AtomicBool::new(false);
     let err = worker::run(&f.project(), &f.exe, Some(&book), &c, &stop).unwrap_err();

@@ -1115,7 +1115,11 @@ pub fn harvest_image_for_db(
 
 /// Starts that a direct call, an RTTI vtable slot or a registry entry points at: the
 /// evidence [`leaf::find`] accepts for a function with no unwind data.
-fn leaf_candidates(image: &PeImage<'_>, catalog: &Catalog, call_graph: &CallGraph) -> Vec<u32> {
+pub(crate) fn leaf_candidates(
+    image: &PeImage<'_>,
+    catalog: &Catalog,
+    call_graph: &CallGraph,
+) -> Vec<u32> {
     let mut out: Vec<u32> = call_graph
         .to_edges()
         .calls

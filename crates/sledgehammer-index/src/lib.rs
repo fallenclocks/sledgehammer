@@ -41,6 +41,7 @@ pub mod module_index;
 pub mod naming;
 pub mod object_graph;
 pub mod observations;
+pub mod pieces;
 pub mod project;
 pub mod recordings;
 pub mod reflection;
