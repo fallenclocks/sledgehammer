@@ -39,6 +39,9 @@ enum Kind {
     File,
     /// The name of the calling function.
     Caller,
+    /// The same, but too few callers make two calls to be certain: it may be the name of a
+    /// variable that was checked.
+    PerhapsCaller,
     /// Formats.
     Format,
     /// Conditions of assertions.
@@ -141,7 +144,7 @@ impl Counts {
                 && uses.filed * 5 >= uses.calls * 4
                 && uses.names_callers(0.8)
             {
-                *kind = Kind::Caller;
+                *kind = Kind::PerhapsCaller;
             }
         }
         // The line is the number that differs most from call to call.
@@ -213,20 +216,18 @@ impl Receivers {
     /// The name of the caller in this call, if it is a log or an assertion.
     pub(super) fn spoken(&self, call: &Call) -> Option<Spoken> {
         let kind = |k: u8| self.kinds.get(&(call.callee, k)).copied();
-        let (at, text) = call
-            .texts
-            .iter()
-            .find(|(k, _)| kind(*k) == Some(Kind::Caller))?;
+        let caller = |k| matches!(k, Some(Kind::Caller | Kind::PerhapsCaller));
+        let (at, text) = call.texts.iter().find(|(k, _)| caller(kind(*k)))?;
         let name = text::function_name(text)?;
         let mut others = call.texts.iter().filter(|(k, _)| k != at);
         let message = others
             .clone()
             .any(|(k, _)| matches!(kind(*k), Some(Kind::Format | Kind::Condition)));
         let file = others.find(|(_, t)| text::is_source_file(t));
-        // Without a message or a file it is a list that functions enter other names in. A
-        // bare word beside nothing but a file may be a variable that was checked. With a
-        // class in front it can only be a function.
-        if !message && !(file.is_some() && text.contains("::")) {
+        // Without a message or a file it is a list that functions enter other names in. With a
+        // class in front, a name cannot be that of a variable.
+        let certain = kind(*at) == Some(Kind::Caller) || text.contains("::");
+        if !message && !(file.is_some() && certain) {
             return None;
         }
         let (file, line) = match file {

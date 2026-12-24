@@ -496,6 +496,30 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_word_beside_a_file_is_a_name_only_when_all_calls_of_a_function_agree() {
+        // `Check("file", line, "word")`: the word may be a variable that was checked.
+        let names = |calls: u32| {
+            let mut game = Game::new();
+            for (k, word) in ["DropUnit", "FindUnit", "HealUnit", "MoveUnit"]
+                .iter()
+                .enumerate()
+            {
+                game.function(|g| {
+                    for call in 0..calls {
+                        g.text(RDX, &format!(r"src\unit{k}.cpp"));
+                        g.put(&[0x41, 0xB8, 10 + call as u8, 0, 0, 0]);
+                        g.text(R9, word);
+                        g.call(REPORT);
+                    }
+                });
+            }
+            game.learn().records().map(|r| r.name).collect::<Vec<_>>()
+        };
+        assert!(names(1).is_empty());
+        assert_eq!(names(2), ["DropUnit", "FindUnit", "HealUnit", "MoveUnit"]);
+    }
+
+    #[test]
     fn a_text_in_a_string_object_is_followed() {
         let mut game = Game::new().filled();
         let heal = game.function(|g| {

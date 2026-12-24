@@ -50,24 +50,37 @@ File and line are useful beyond the name. They tell which functions come from th
 ## How it works
 
 1. **What does each called function take?** The texts and numbers that a function hands to its calls are followed through its code, also through string objects that are made from a text. An argument that gets source files, one that gets formats such as `%d`, one that gets conditions such as `count > 0`: these are told apart by the texts of the whole program. An argument that gets another name from nearly every caller, and the same one from all calls of a caller, takes the caller's own name. No function is known by name, and no engine is known.
-2. **Only messages count.** A name counts only in a call that also takes a format, a condition or a source file. Otherwise it may be a list that functions enter other names in.
+2. **Only messages count.** A name counts only in a call that also takes a format, a condition or a source file. Otherwise it may be a list that functions enter other names in. Beside nothing but a source file, a bare word may be a variable that was checked, so there the calls of each caller have to agree.
 3. **Grading.** The compiler builds small functions into others, where they still say their own names. So a name is only sure when no other function says it from the same line, and when none of the doubts above applies.
 
 Where two paths through the code bring different texts to a call, nothing is claimed.
 
 ## Measured
 
-Each name was compared with the program's own symbols (PDB), which the command does not read. Other arguments and template arguments count as the same name. Functions without a symbol are not counted.
+Each name was compared with the program's own symbols (PDB), which the command does not read. Functions of the same name with other arguments or template arguments count as the same. Functions without a symbol are not counted.
 
-@@TABLE@@
+| Program | Compiler | Sure names that are right | Leads: also the function's own name |
+| --- | --- | --- | --- |
+| 0 A.D. | MSVC | 633 of 658 (96.2%) | 276 of 594 |
+| 0 A.D. editor, with wxWidgets | MSVC | 522 of 532 (98.1%) | 235 of 369 |
+| Warzone 2100 4.0 | MSVC | 1155 of 1180 (97.9%) | 218 of 343 |
+| Warzone 2100 4.7 | Clang | 1584 of 1640 (96.6%) | 866 of 1213 |
+| ONNX Runtime 1.8 | MSVC | 306 of 306 | 593 of 748 |
+| React Native for Windows | MSVC | 16 of 16 | 882 of 1016 |
+| msquic, with OpenSSL | MSVC | 1185 of 1222 (97.0%) | 182 of 341 |
+| **OpenCV 4.9** | MSVC | **1675 of 1690 (99.1%)** | 1762 of 2234 |
+| **OpenCV 4.9, debug build** | MSVC | **2247 of 2250 (99.9%)** | 3194 of 3199 |
+| **Azure Kinect recorder** | MSVC | **82 of 82** | 22 of 24 |
 
-A lead was the named function or had its code in it in @@LEADS@@ of the cases where the symbols record what was built in. Nearly all sure names that are wrong are of a function that was built into its only caller.
+The rules were made on the first three programs, and one of them was changed after a look at msquic. The programs in bold were only scored. The public symbols of OpenCV leave out static functions: 337 more sure names could not be checked.
 
-A program without such texts gives nothing and says so: Arx Libertatis, ChakraCore, V8 8.4, WinMerge, PhysX, the DirectX shader compiler, msquic and XAudio2 all gave no name at all.
+A lead was the named function or had its code in it in 97 to 100 of 100 cases, wherever the symbols record what was built in. Nearly all sure names that are wrong are of a function that was built into its only caller.
 
-Before this, the name book held no name from these texts. For the programs in the table the other rules named @@RULES@@.
+A program without such texts gives nothing and says so: Arx Libertatis, ChakraCore, V8 8.4, WinMerge, PhysX, the DirectX shader compiler and XAudio2 all gave no name at all.
 
-Time and memory: @@TIME@@.
+Before this, the name book held no name from these texts, and of the 9,900 functions with a sure name above, fewer than 30 had a name from another rule. Taking simply the only name-like text of a function that no other function uses would be right in 6 to 93 of 100 cases, depending on the program, and it names functions in programs that have no such logs at all, nearly always wrongly.
+
+Time and memory, on one core: 0.8 seconds and 25 MB for a game of 10,000 functions, 6 seconds and 110 MB for OpenCV with 80,000, 6 seconds and 200 MB for its debug build with 305,000. It uses all cores.
 
 ## Limits
 
