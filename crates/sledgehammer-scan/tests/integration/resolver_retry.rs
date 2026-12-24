@@ -257,6 +257,39 @@ fn code_state_tells_encrypted_code_from_real_code() {
         CodeState::Unreadable { sampled: 64, .. }
     ));
 
+    // A part of the functions scrambled: the rest is still told apart.
+    let mut key = 1u32;
+    let mut noise = || {
+        key = key.wrapping_mul(0x0019_660D).wrapping_add(0x3C6E_F35F);
+        (key >> 24) as u8
+    };
+    let mut text = Vec::new();
+    let mut pdata = Blob::data(section_rva(1), 0x1000);
+    let unwind = pdata.rva + 0x800;
+    for i in 0..40u32 {
+        let begin = section_rva(0) + i * 128;
+        let at = i as usize * 12;
+        pdata.put_u32(at, begin);
+        pdata.put_u32(at + 4, begin + 128);
+        pdata.put_u32(at + 8, unwind);
+        if i % 4 == 0 {
+            text.extend((0..128).map(|_| noise()));
+        } else {
+            text.extend([0x48, 0x8B, 0x05, 0x11, 0x22, 0x33, 0x44, 0xC3].repeat(16));
+        }
+    }
+    let mixed = PeBuilder::new()
+        .section(".text", SCN_CODE, text)
+        .section(".pdata", SCN_RDATA, pdata.bytes)
+        .data_directory(3, section_rva(1), 40 * 12)
+        .build_file();
+    let mixed = PeImage::from_file_bytes(&mixed).unwrap();
+    assert_eq!(mixed.code_state(), CodeState::Readable);
+    let all = mixed.scrambled_code(0..u32::MAX);
+    assert_eq!((all.functions, all.scrambled), (40, 10));
+    assert!((all.share() - 0.25).abs() < 1e-9);
+    assert_eq!(mixed.scrambled_code(0..section_rva(0)).functions, 0);
+
     // No unwind entries: no verdict.
     let bare = PeBuilder::new()
         .section(".text", SCN_CODE, vec![0; 0x100])

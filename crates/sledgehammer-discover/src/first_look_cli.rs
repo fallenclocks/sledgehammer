@@ -201,9 +201,14 @@ fn summary(found: &FirstLook, bare: bool) -> String {
 
 fn code(m: &Module) -> String {
     let state = match m.code {
-        Code::Readable => "readable",
-        Code::Scrambled => "packed or encrypted on disk, so it cannot be read from the file",
-        Code::TooSmall => "too small to tell",
+        Code::Readable => "readable".into(),
+        Code::Partly { scrambled_percent } => {
+            format!("readable only in part, {scrambled_percent}% of it is scrambled on disk")
+        }
+        Code::Scrambled => {
+            "packed or encrypted on disk, so it cannot be read from the file".to_owned()
+        }
+        Code::TooSmall => "too small to tell".into(),
     };
     format!("{state}, {} functions", m.functions)
 }

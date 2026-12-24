@@ -82,10 +82,41 @@ const LIBRARIES: [&str; 37] = [
 pub enum Code {
     /// It looks like code.
     Readable,
+    /// A part of the functions looks like code, and the rest is as random as encrypted data.
+    Partly {
+        /// Percent of the code that is scrambled.
+        scrambled_percent: u8,
+    },
     /// It is packed or encrypted. Nothing here unpacks it.
     Scrambled,
     /// The file has too few functions to tell.
     TooSmall,
+}
+
+/// Less than this share of scrambled code can be chance.
+const PARTLY_SCRAMBLED: f64 = 0.01;
+/// With more than this nothing worth reading is left.
+const ALL_SCRAMBLED: f64 = 0.95;
+
+impl Code {
+    fn of(image: &PeImage<'_>) -> Self {
+        let share = image.scrambled_code(0..u32::MAX).share();
+        match image.code_state() {
+            CodeState::Unknown => Self::TooSmall,
+            _ if share > ALL_SCRAMBLED => Self::Scrambled,
+            _ if share >= PARTLY_SCRAMBLED => Self::Partly {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                scrambled_percent: (share * 100.0).round() as u8,
+            },
+            CodeState::Unreadable { .. } => Self::Scrambled,
+            CodeState::Readable => Self::Readable,
+        }
+    }
+
+    /// Whether at least a part can be read from the file.
+    pub(super) const fn opens(self) -> bool {
+        matches!(self, Self::Readable | Self::Partly { .. })
+    }
 }
 
 /// One program file, and what was found in it.
@@ -138,11 +169,7 @@ pub(super) fn look(root: &Path, path: &Path, closely: bool) -> Result<Module, St
     let say = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     let bytes = std::fs::read(&full).map_err(|e| say(&e))?;
     let image = PeImage::from_file_bytes(&bytes).map_err(|e| say(&e))?;
-    let code = match image.code_state() {
-        CodeState::Unreadable { .. } => Code::Scrambled,
-        CodeState::Readable => Code::Readable,
-        CodeState::Unknown => Code::TooSmall,
-    };
+    let code = Code::of(&image);
     // The lists in data can be open in a program whose code is not.
     let types = if code == Code::Scrambled {
         type_list::read_tables(&image)
@@ -160,7 +187,7 @@ pub(super) fn look(root: &Path, path: &Path, closely: bool) -> Result<Module, St
         .map(SqliteLibrary::version_text)
         .collect();
     let (exports, exports_with_types) = exports(&image).unwrap_or_default();
-    let self_names = if closely && code == Code::Readable {
+    let self_names = if closely && code.opens() {
         self_names::learn(&image, &file_sha256(&bytes))
             .names
             .iter()
