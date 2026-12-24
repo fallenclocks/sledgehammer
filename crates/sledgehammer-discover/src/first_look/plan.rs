@@ -248,17 +248,21 @@ fn running(found: &FirstLook, plan: &mut Plan) {
             "packs/README.md. Pass your copy of the pack with --pack".into(),
         );
     }
-    let home = found.home_module();
-    if home.is_some_and(|m| m.code == Code::Scrambled) {
+    let closed = found
+        .home_module()
+        .is_some_and(|m| m.code == Code::Scrambled);
+    if closed {
         plan.game(
-            "Take the code from the running game",
-            "the program is packed or encrypted on disk, so its file says nothing about its code"
+            "Decide whether a person reads the code from the running game",
+            "the program is packed or encrypted on disk, so its file says nothing about its \
+             code. Autopilot never does this, and nothing here unpacks the file"
                 .into(),
-            "scripts/live-session.ps1 with a recorder harvest, then `index --harvest`".into(),
+            "skills/sledgehammer/reference.md, the opt-in harvest".into(),
         );
     }
     let listed = found.own().any(|m| m.sure_fields >= REAL_TYPE_LIST);
-    if !listed {
+    // Protected code stays closed, so no step here calls it.
+    if !listed && !closed {
         plan.game(
             "Look for a list of types in memory",
             "the files show none, and many engines build theirs at the start".into(),
@@ -285,11 +289,13 @@ fn running(found: &FirstLook, plan: &mut Plan) {
             );
         }
     }
-    plan.game(
-        "Call the game's functions in a frozen copy",
-        "it needs nothing but two or three numbers from the screen".into(),
-        format!("sledgehammer-discover frozen --process {process} --number health=<n>"),
-    );
+    if !closed {
+        plan.game(
+            "Call the game's functions in a frozen copy",
+            "it needs nothing but two or three numbers from the screen".into(),
+            format!("sledgehammer-discover frozen --process {process} --number health=<n>"),
+        );
+    }
 }
 
 fn some(count: usize, what: &str) -> String {
