@@ -20,6 +20,8 @@ mod program;
 mod report;
 mod spread;
 mod tables;
+#[cfg(test)]
+mod tests;
 mod users;
 
 use std::collections::{BTreeMap, HashMap};

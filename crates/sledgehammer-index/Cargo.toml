@@ -23,6 +23,7 @@ tempfile = "3"
 fs4 = "1.1.1"
 
 [dev-dependencies]
+iced-x86 = { version = "=1.22.0", default-features = false, features = ["std", "decoder", "encoder", "code_asm", "instr_info"] }
 sledgehammer-scan = { path = "../sledgehammer-scan", features = ["test-support"] }
 
 [lints]
