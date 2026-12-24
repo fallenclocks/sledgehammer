@@ -1305,3 +1305,40 @@ fn a_table_with_unreadable_names_keeps_its_order() {
         assert_eq!(f.code, code_of[&f.name], "{}", f.name);
     }
 }
+
+/// Tables stand one behind the other without a gap, and a list of functions before the first.
+/// Something points to the start of each.
+#[test]
+fn tables_without_a_gap_keep_their_rows() {
+    let mut p = Program::new();
+    let mut code_of = HashMap::new();
+    let mut tables = Vec::new();
+    let mut functions = Vec::new();
+    for n in 0..3 {
+        functions.extend(pointer(p.function(&[0xB8, n, 9, 0, 0, 0xC3])));
+    }
+    tables.push(functions);
+    for table in 0..12_u8 {
+        let mut rows = Vec::new();
+        for n in 0..9_u8 {
+            let name = format!("doThing{table}Of{n}");
+            let code = p.function(&[0xB8, n, table, 1, 0, 0xC3]);
+            rows.extend([pointer(p.tables.text(&name)), pointer(code)].concat());
+            code_of.insert(name, code);
+        }
+        tables.push(rows);
+    }
+    // Behind the last one stands a name without a function.
+    tables.push([pointer(p.tables.text("alone")), [0; 8]].concat());
+    p.data.put(16, &[0; 8]);
+    for rows in tables {
+        let at = p.data.put(8, &rows);
+        p.tables.put(8, &pointer(at));
+    }
+    let file = p.file();
+    let read = read_tables(&PeImage::from_file_bytes(&file).unwrap());
+    assert_eq!(read.functions.len(), code_of.len());
+    for f in &read.functions {
+        assert_eq!(f.code, code_of[&f.name], "{}", f.name);
+    }
+}

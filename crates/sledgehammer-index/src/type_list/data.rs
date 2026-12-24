@@ -887,17 +887,18 @@ impl Sort {
 /// Where a row of the table around `list` can start, counted from an entry. A table goes on as
 /// long as its words are of the sorts that stand in their column, also in rows whose name cannot
 /// be read. It has to end where a row ends, seen from both sides. Empty words at an end can
-/// belong to the table or lie behind it.
+/// belong to the table or lie behind it, and at a place that something points to another table
+/// can begin.
 fn edges(image: &Image, list: &List, name: i32, row: i32) -> Vec<i32> {
     let words = row / 8;
     let column = |k: i32| k.rem_euclid(words);
     let (Some(&first), Some(&last)) = (list.entries.first(), list.entries.last()) else {
         return Vec::new();
     };
-    let sort = |k: i32| {
-        let at = first.checked_add_signed(name + 8 * k)?;
-        Some(Sort::of(image, at))
+    let Some(first_name) = first.checked_add_signed(name) else {
+        return Vec::new();
     };
+    let sort = |k: i32| Some(Sort::of(image, first_name.checked_add_signed(8 * k)?));
     let last = (last - first) as i32 / 8;
     let seen: HashSet<(i32, Option<Sort>)> = (0..=last)
         .filter_map(|k| Some((column(k), sort(k)?)))
@@ -914,8 +915,14 @@ fn edges(image: &Image, list: &List, name: i32, row: i32) -> Vec<i32> {
         let behind = (last + 1..last + LONGEST_TABLE).find(|&k| !goes_on(k))?;
         let first = (before + 1..0).find(|k| !is_empty(k)).unwrap_or(0);
         let end = (last..behind).rev().find(|k| !is_empty(k))? + 1;
-        let ends: HashSet<i32> = (end..=behind).map(column).collect();
-        let starts: BTreeSet<i32> = (before + 1..=first).map(column).collect();
+        let pointed = |k: &i32| {
+            let at = first_name.checked_add_signed(8 * k);
+            at.is_some_and(|at| image.pointed.holds(at))
+        };
+        let ends = (end..=behind).chain((last + 1..behind).filter(pointed));
+        let ends: HashSet<i32> = ends.map(column).collect();
+        let starts = (before + 1..=first).chain((before + 1..=0).filter(pointed));
+        let starts: BTreeSet<i32> = starts.map(column).collect();
         let both = starts.into_iter().filter(|c| ends.contains(c));
         Some(both.map(|c| name + 8 * c).collect())
     };
@@ -1015,32 +1022,39 @@ fn without_places(image: &Image, group: &Group<'_>, found: &mut ProgramTypes) {
         // which one is right.
         let first = full.iter().find(|c| pointed(c.0)).or(full.first());
         let twin = first.and_then(|f| full.iter().find(|c| (c.0 - f.0).abs() == row));
+        // `Greater` when a row is more likely to hold its function at `a` than at `b`.
+        let choice = |a: i32, b: i32, neighbours: bool| {
+            let mut edge = edges(image, list, name, row).into_iter().map(|start| {
+                let start = start - if start > name { row } else { 0 };
+                let holds = |at: i32| at >= start && at < start + row;
+                holds(a).cmp(&holds(b))
+            });
+            let one = edge.next().unwrap_or(Ordering::Equal);
+            let agree = edge.all(|e| e == one);
+            let beside = strange(b).cmp(&strange(a));
+            let beside = if neighbours { beside } else { Ordering::Equal };
+            let other = match pointed(a).cmp(&pointed(b)) {
+                by_pointer if by_pointer == beside.reverse() => Ordering::Equal,
+                by_pointer => by_pointer.then(beside),
+            };
+            if agree { one } else { Ordering::Equal }.then(other)
+        };
         let best = match (first, twin) {
-            (Some(first), Some(twin)) => {
-                let (a, b) = (first.0, twin.0);
-                let mut edge = edges(image, list, name, row).into_iter().map(|start| {
-                    let start = start - if start > name { row } else { 0 };
-                    let holds = |at: i32| at >= start && at < start + row;
-                    holds(a).cmp(&holds(b))
-                });
-                let one = edge.next().unwrap_or(Ordering::Equal);
-                let edge = if edge.all(|e| e == one) {
-                    one
-                } else {
-                    Ordering::Equal
-                };
-                let beside = strange(b).cmp(&strange(a));
-                let other = match pointed(a).cmp(&pointed(b)) {
-                    by_pointer if by_pointer == beside.reverse() => Ordering::Equal,
-                    by_pointer => by_pointer.then(beside),
-                };
-                match edge.then(other) {
-                    Ordering::Greater => Some(first),
-                    Ordering::Less => Some(twin),
-                    Ordering::Equal => continue,
+            (Some(first), Some(twin)) => match choice(first.0, twin.0, true) {
+                Ordering::Greater => Some(first),
+                Ordering::Less => Some(twin),
+                Ordering::Equal => continue,
+            },
+            // One row further, a name has no function. That can be so in the right order, too.
+            (Some(first), None) => {
+                let at = first.0;
+                let other = if at < name { at + row } else { at - row };
+                if choice(at, other, false) == Ordering::Less {
+                    continue;
                 }
+                Some(first)
             }
-            _ => first,
+            _ => None,
         };
         if let Some(&(target, ref targets)) = best {
             let different: HashSet<u32> = targets.iter().copied().collect();
