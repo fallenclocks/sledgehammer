@@ -9,6 +9,7 @@ use sledgehammer_scan::testing::{
 };
 use sledgehammer_scan::PeImage;
 
+use super::tables::Tables;
 use super::{ClassReport, Classes, Grade, Holds, MemberReport, MemberUsers, Question, GNU_MARK};
 
 const TEXT: u32 = section_rva(0);
@@ -172,6 +173,20 @@ fn functions_of_one_class_use_the_same_member() {
 }
 
 #[test]
+fn two_functions_of_the_class_may_read_it_in_different_ways() {
+    let mut game = one_class();
+    // Half of what function 1 reads at 0x50.
+    game.function(2, |a| {
+        a.mov(edx, dword_ptr(rcx + 0x48)).unwrap();
+        a.mov(ax, word_ptr(rcx + 0x50)).unwrap();
+        a.ret().unwrap();
+    });
+    let answer = ask(&game.classes(), 1, 0x48);
+    let why = "both functions belong to the class, but use it in different ways";
+    assert_eq!(user(&answer, 2), Some((Grade::Likely, why)));
+}
+
+#[test]
 fn a_watchpoint_names_the_instruction_or_the_next_one() {
     let classes = one_class().classes();
     let first = classes.member(Question::At(f(1))).unwrap();
@@ -239,6 +254,13 @@ fn a_function_that_only_two_children_share_is_not_surely_the_parents() {
     assert_eq!(
         claim.map(|c| (c.grade, c.or_relative)),
         Some((Grade::Likely, true))
+    );
+    // Function 1 reads the member too. The list counts it, and shows this one as a lead.
+    let used = member(&parent, "0x50").unwrap();
+    let user = used.users.iter().find(|u| u.function == function).unwrap();
+    assert_eq!(
+        (used.users.len(), used.readers, user.grade),
+        (2, 1, Grade::Lead)
     );
 }
 
@@ -341,7 +363,7 @@ fn a_class_that_may_be_a_relative_says_so() {
     game.table(1, &[4, 2, 5]);
     let classes = game.classes();
     let (parent, child) = (class(&classes, 0), class(&classes, 1));
-    assert_eq!(child.parent.as_deref(), Some(parent.class.as_str()));
+    assert_eq!(child.derives_from.as_deref(), Some(parent.class.as_str()));
     let relative = |class: &ClassReport, n: u32| {
         let function = format!("0x{:X}", f(n));
         let claim = class.arguments.iter().find(|a| a.function == function);
@@ -522,4 +544,50 @@ fn a_global_leads_from_function_to_function() {
     let answer = ask(&game.classes(), 0, 0x48);
     let sure = Some((Grade::Sure, "it takes its object from the same global"));
     assert_eq!(user(&answer, 1), sure);
+}
+
+/// A second class with table 1, and function 3, which stores the tables of both. It has no
+/// result, so it can be a destructor that nothing names.
+fn two_classes(second: &[u32]) -> Classes {
+    let mut game = one_class();
+    game.function(3, |a| {
+        set_table(a, 1);
+        a.mov(dword_ptr(rcx + 0x60), 0).unwrap();
+        set_table(a, 0);
+        a.xor(eax, eax).unwrap();
+        a.ret().unwrap();
+    });
+    for (n, offset) in [(4, 0x60), (5, 0x68)] {
+        game.function(n, |a| {
+            a.mov(eax, dword_ptr(rcx + offset)).unwrap();
+            a.ret().unwrap();
+        });
+    }
+    game.table(1, second);
+    game.classes()
+}
+
+#[test]
+fn two_tables_without_a_direction_make_no_parent() {
+    let classes = two_classes(&[4, 2]);
+    assert_eq!(class(&classes, 0).derives_from, None);
+    assert_eq!(class(&classes, 1).derives_from, None);
+}
+
+#[test]
+fn the_class_with_more_virtual_functions_is_the_derived_one() {
+    let classes = two_classes(&[4, 2, 5]);
+    let (first, second) = (class(&classes, 0), class(&classes, 1));
+    assert_eq!(first.derives_from, None);
+    assert_eq!(second.derives_from, Some(first.class));
+}
+
+#[test]
+fn a_class_is_not_smaller_than_the_one_above_it() {
+    let mut tables = Tables::default();
+    tables.parent = BTreeMap::from([(1, 9), (2, 9), (3, 9)]);
+    tables.sizes = BTreeMap::from([(1, 0x40), (2, 0x20), (9, 0x30)]);
+    tables.drop_smaller_parents();
+    // Nothing is known about the size of the last one.
+    assert_eq!(tables.parent, BTreeMap::from([(1, 9), (3, 9)]));
 }

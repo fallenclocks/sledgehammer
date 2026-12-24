@@ -75,9 +75,9 @@ pub struct Owner {
     /// Size of its objects in bytes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<i64>,
-    /// The classes it is derived from, the closest first.
+    /// Classes above it, the closest first. Others can stand in between.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub parents: Vec<String>,
+    pub derives_from: Vec<String>,
 }
 
 /// The answer to a [`Question`].
@@ -153,8 +153,12 @@ impl Evidence {
             let sure = self.same_place != Some(false) && self.ends.0 >= START && !self.clash;
             return Some((if sure { Grade::Sure } else { Grade::Likely }, why));
         }
-        if self.same_place != Some(true) || self.clash {
+        if self.same_place != Some(true) {
             return None;
+        }
+        if self.clash {
+            let why = "both functions belong to the class, but use it in different ways";
+            return (self.certain == (true, true)).then_some((Grade::Likely, why));
         }
         match self.certain {
             (true, true) => Some((Grade::Sure, "both functions belong to the class")),
@@ -243,7 +247,7 @@ impl Classes {
             grade,
             or_relative,
             size: self.size(class),
-            parents: above
+            derives_from: above
                 .into_iter()
                 .skip(1)
                 .map(|c| self.full_name(c))

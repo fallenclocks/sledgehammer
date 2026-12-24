@@ -58,6 +58,12 @@ A class is known in one of three ways, and its label says which:
 | `likely` | Right 8 to 9 times in 10. Look at the code before you rely on it. |
 | `lead` | A place to look. More often wrong than right. `who-uses` only counts these. |
 
+In the list of `classes`, a function that got its object through several hands is a `lead` as a user of a member, and the counts of readers and writers leave it out.
+
+**A member is a place, not a declaration.** `0x30, 4 bytes` means that the code uses this place, 4 bytes at a time. One write can cover two small members, and a large member can be read in parts.
+
+**`derives_from`** names a class above this one. Others can stand in between, since the compiler often leaves their tables out of the constructor.
+
 **A class and its parent look alike** to a function that both share. Such a statement has `or_relative`, and the summary says "or of its parent or a class derived from it".
 
 **The list is never complete.** An answer without a function does not mean that the function leaves the member alone.
@@ -96,13 +102,24 @@ Every statement was compared with the debug files that the makers publish. The c
 | **Used while the rules were made** | | |
 | Eight programs, among them 0 A.D., V8 and PhysX | 94 to 99% | 79 to 92% |
 
+On three installed games, read on a player's PC without starting them:
+
+| | Satisfactory, game module | Satisfactory, engine module | Cyberpunk 2077 |
+| --- | --- | --- | --- |
+| `sure` users | 99.5% of 53,807 | 99.5% of 65,278 | cannot be judged |
+| `sure` arguments | 98.8% of 6,632 | 97.6% of 7,116 | cannot be judged |
+| Sizes | 1,786 right, 1 wrong | 2,889 right, 0 wrong | 3,964 right, 94 wrong |
+| Seconds and memory | 7 and 0.4 GB | 11 and 0.5 GB | 43 and 1.7 GB |
+
+The truth is the symbols that come with Satisfactory, and the type list of the running copy for Cyberpunk. For the users of a member, a parent or a derived class counts as right here, and a user counts when one of its arguments points to the class. Oblivion Remastered takes 73 seconds and 2.6 GB, and nothing can judge it.
+
 The seven are a game, two parts of a level editor, a media player, a debugger, a large desktop program and a renderer laid out by a profile. In the first run, `sure` was right in only 91% for the shader compiler. The last kind of code in the list above was the reason.
 
-**The class list** of the seven: 95 of 100 `sure` members stand at the right place, and 90 have the right width and kind too. Sizes are right for 2,356 of 2,359 classes with a table and parents for 861 of 878. The class of an argument is right in 96% of the `sure` statements, and in nearly all others it is a relative. For a class known by its destructor, a `likely` argument is right in 76%, and in another 19% it is a parent, a child or the first member.
+**The class list** of the seven: 95 of 100 `sure` members stand at the right place, and 90 have the right width and kind too. Sizes are right for 2,356 of 2,359 classes with a table. Of 3,117 classes in 16 programs, 99.1% really derive from the class that `derives_from` names, and it is the next one with a table for 86%. On Cyberpunk 2077 it is the common root of nearly all types for most of them. The class of an argument is right in 96% of the `sure` statements, and in nearly all others it is a relative. For a class known by its destructor, a `likely` argument is right in 76%, and in another 19% it is a parent, a child or the first member.
 
 **How much is found.** Asked about one use of a member, `sure` finds 15% of the other functions that use it, and `sure` and `likely` together 28% (11 of these programs, 12,146 questions). Half of the questions get an answer. Going through the virtual functions of the class only, as [`struct_slice`](AI-ASSISTANTS.md) does, finds 3%.
 
-**Time and memory.** 0 A.D. with 12,353 functions takes 3 seconds and 100 MB, V8 with 44,509 functions 10 seconds and 317 MB, the shader compiler with 39,031 functions 18 seconds and 340 MB, OpenCV with 91,257 functions 18 seconds and 535 MB. By that a large game with 240,000 functions takes one to two minutes. That is an estimate.
+**Time and memory.** 0 A.D. with 12,353 functions takes 3 seconds and 100 MB, V8 with 44,509 functions 10 seconds and 317 MB, the shader compiler with 39,031 functions 18 seconds and 340 MB, OpenCV with 91,257 functions 18 seconds and 535 MB. 
 
 ## Limits
 

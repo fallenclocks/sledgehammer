@@ -1,6 +1,7 @@
 //! Class tables, and what the functions that store them tell: constructors, destructors,
 //! parents and sizes.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::cleanup::Cleanups;
@@ -113,6 +114,7 @@ impl Tables {
         t.find_parents(code);
         t.find_memory_functions(code);
         t.find_sizes(code);
+        t.drop_smaller_parents();
         for &table in t.entries.keys() {
             for above in t.chain(table) {
                 t.below.entry(above).or_default().push(table);
@@ -217,6 +219,9 @@ impl Tables {
                 continue;
             };
             let destructor = self.destructors.contains(&function);
+            // Without this the direction is open: it can be a destructor that nothing names.
+            let constructor =
+                !f.returns.is_empty() && f.returns.iter().all(|&r| f.is_argument(r, 0));
             let mut last: Vec<(Place, Table)> = Vec::new();
             for (to, tables) in stored {
                 let value = f.values[to.0 as usize];
@@ -235,10 +240,21 @@ impl Tables {
                     // A constructor comes down from the parents.
                     last.push((*to, tables[tables.len() - 1]));
                     let distinct = tables.iter().collect::<HashSet<_>>().len() == tables.len();
-                    if distinct && matches!(value, Value::Result(_) | Value::Argument(_)) {
-                        for (&parent, &child) in pairs {
-                            *votes.entry(child).or_default().entry(parent).or_default() += 1;
-                        }
+                    let made = match value {
+                        Value::Result(_) => true,
+                        Value::Argument(_) => constructor,
+                        _ => continue,
+                    };
+                    for (&first, &second) in pairs.filter(|_| distinct) {
+                        // Where the direction is open, the class with more virtual functions
+                        // is the derived one.
+                        let more = self.entries[&second].len().cmp(&self.entries[&first].len());
+                        let (child, parent) = match (made, more) {
+                            (true, _) | (_, Ordering::Greater) => (second, first),
+                            (_, Ordering::Less) => (first, second),
+                            (_, Ordering::Equal) => continue,
+                        };
+                        *votes.entry(child).or_default().entry(parent).or_default() += 1;
                     }
                 }
             }
@@ -319,6 +335,15 @@ impl Tables {
                 .or_default()
                 .push((table, owner));
         }
+    }
+
+    /// A class is at least as large as what it is derived from.
+    pub fn drop_smaller_parents(&mut self) {
+        let sizes = &self.sizes;
+        self.parent.retain(|table, parent| {
+            let known = sizes.get(table).zip(sizes.get(parent));
+            known.is_none_or(|(size, above)| size >= above)
+        });
     }
 
     fn find_memory_functions(&mut self, code: &Code) {

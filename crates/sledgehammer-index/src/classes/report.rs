@@ -41,9 +41,10 @@ pub struct ClassReport {
     /// Size of its objects in bytes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<i64>,
-    /// The class it is derived from.
+    /// A class above it. It can have others in between, whose tables the compiler left out of
+    /// the constructors.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent: Option<String>,
+    pub derives_from: Option<String>,
     /// Constructors and destructors.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub builders: Vec<String>,
@@ -92,13 +93,14 @@ pub struct MemberReport {
     pub at: i64,
     /// Offset in the object.
     pub offset: String,
-    /// Width in bytes, when something reads or writes it.
+    /// Width in bytes of the usual access, when something reads or writes it. The member itself
+    /// can be wider, and one access can cover several members.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<u8>,
     /// What it holds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub holds: Option<Holds>,
-    /// How sure it is that the class, or one derived from it, has a member here.
+    /// How sure it is that the class, or one derived from it, has something here.
     pub grade: Grade,
     /// The class of what it points to.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,9 +112,9 @@ pub struct MemberReport {
     /// is a statement of the compiler.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destroyed_by: Option<String>,
-    /// Functions that read it.
+    /// Functions that read it, without the leads among them.
     pub readers: usize,
-    /// Functions that write it.
+    /// Functions that write it, counted the same way.
     pub writers: usize,
     /// The functions themselves.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -245,14 +247,15 @@ impl Classes {
         arguments: &mut BTreeMap<Class, Vec<ArgumentReport>>,
     ) -> ClassReport {
         let tables = &self.spread.tables;
-        let (mut builders, mut virtual_functions, mut parent) = (Vec::new(), Vec::new(), None);
+        let (mut builders, mut virtual_functions, mut derives_from) =
+            (Vec::new(), Vec::new(), None);
         match class {
             Class::Table(t) => {
                 let own = tables.builders.iter().filter(|b| *b.1 == t);
                 builders.extend(own.map(|b| hex(*b.0)));
                 let entries = tables.entries.get(&t).into_iter().flatten();
                 virtual_functions.extend(entries.map(|&f| hex(f)));
-                parent = tables
+                derives_from = tables
                     .parent
                     .get(&t)
                     .map(|&p| self.full_name(Class::Table(p)));
@@ -269,7 +272,7 @@ impl Classes {
                 Class::Group(_) => Grade::Lead,
             },
             size: self.size(class),
-            parent,
+            derives_from,
             builders,
             virtual_functions,
             members: self.members_of(class, true),
@@ -324,6 +327,7 @@ impl Classes {
         let destroyed_by = self.destroyed.get(&place);
         let best = member.users.values().filter_map(|u| u.2).min();
         let statement = destroyed_by.map(|_| Grade::Sure);
+        let counted = || member.users.values().filter(|u| u.2 < Some(Grade::Lead));
         let users = member
             .users
             .iter()
@@ -347,8 +351,8 @@ impl Classes {
             points_to: self.points_to(place),
             contains: self.contains(place),
             destroyed_by: destroyed_by.map(|&d| hex(d)),
-            readers: member.users.values().filter(|u| u.0).count(),
-            writers: member.users.values().filter(|u| u.1).count(),
+            readers: counted().filter(|u| u.0).count(),
+            writers: counted().filter(|u| u.1).count(),
             users: if with_users {
                 users.collect()
             } else {
@@ -373,12 +377,15 @@ impl Classes {
     }
 
     /// How sure it is that a function uses this member of this class.
-    pub(super) fn user_grade(&self, n: usize, value: Node, (class, at): Typed) -> Grade {
+    fn user_grade(&self, n: usize, value: Node, (class, at): Typed) -> Grade {
         let certain = self.anchored(self.kin.id(n, value), class);
         if certain && self.reach.get(&class).is_some_and(|&end| at < end) {
             Grade::Sure
-        } else {
+        } else if certain || !matches!(class, Class::Table(_)) {
             Grade::Likely
+        } else {
+            // A guess that one function hands a class of its own to another: right in 7 of 10.
+            Grade::Lead
         }
     }
 

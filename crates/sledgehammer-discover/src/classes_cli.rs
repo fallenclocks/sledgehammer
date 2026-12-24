@@ -11,7 +11,7 @@ use super::{image, parse_rva_token, read};
 const CLASSES_USAGE: &str = "\
 Usage: sledgehammer-discover classes <game.exe> [options]
 
-Lists the classes of a program that comes without type names: their parents, sizes, members
+Lists the classes of a program that comes without type names: what they derive from, sizes, members
 and functions, with a grade for every statement. Reads the file only and runs nothing.
 
 Options:
@@ -218,8 +218,8 @@ fn heading(class: &ClassReport) -> String {
     if let Some(size) = class.size {
         text += &format!(", {size} bytes");
     }
-    if let Some(parent) = &class.parent {
-        text += &format!(", from {parent}");
+    if let Some(above) = &class.derives_from {
+        text += &format!(", derives from {above}");
     }
     let (members, arguments) = (class.members.len(), class.arguments.len());
     text + &format!(", members: {members}, arguments that point to it: {arguments}")
