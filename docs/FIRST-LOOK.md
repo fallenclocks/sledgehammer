@@ -28,7 +28,7 @@ The report holds paths of one PC and names of the game's files. Keep it private,
 | Line | Question | How it is decided |
 | --- | --- | --- |
 | Program | Which file holds the game's code? | A small main program only starts the game. The code is then in the largest library outside the folders of the engine and its plugins. |
-| Code | Can it be read? | The starts of many functions are looked at. Packed or encrypted code is only reported, never unpacked. |
+| Code | Can it be read? | Every longer function is checked for bytes that look random, so a program with only a part of its code scrambled is noticed too. Packed or encrypted code is only reported, never unpacked. |
 | Engine | Is there an engine pack? | As with `identify` |
 | Database | Is there SQLite, and are there open databases? | [The list of functions](SQLITE.md) that SQLite carries, and the first bytes of every file |
 | Type list | Does the program name its own types and fields? | [`types`](GAME-TYPES.md#from-the-program-file) on every program file |
@@ -48,7 +48,7 @@ Lists of types and names in widespread libraries, such as OpenSSL, are not count
 
 Each step says what was found that speaks for it, and gives the command. An anti-cheat in the folder comes before everything else.
 
-When the code is packed or encrypted on disk, the first step says to leave it alone, and no step reads it from the running game.
+When the code is packed or encrypted on disk, the first step says to leave it alone, and no step reads it from the running game. When only a part of it is, the first step says how much, the steps that read files stay, and the same steps in the running game are left out.
 
 ## Limits
 

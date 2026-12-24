@@ -4,7 +4,9 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use serde_json::Value;
-use sledgehammer_scan::testing::{source_files_game, PeBuilder, SourceFiles, SCN_CODE, SCN_RDATA};
+use sledgehammer_scan::testing::{
+    section_rva, source_files_game, Blob, PeBuilder, SourceFiles, SCN_CODE, SCN_RDATA,
+};
 
 fn first_look(folder: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_sledgehammer-discover"))
@@ -147,4 +149,55 @@ fn a_map_of_types_that_the_game_ships_comes_early_and_no_command_breaks_a_shell(
         let outside: String = how(step).split('"').step_by(2).collect();
         assert!(!outside.contains('<'), "{step}");
     }
+}
+
+/// A program where every fourth function is scrambled.
+fn partly_scrambled() -> Vec<u8> {
+    const FUNCTIONS: u32 = 400;
+    let mut key = 1u32;
+    let mut noise = || {
+        key = key.wrapping_mul(0x0019_660D).wrapping_add(0x3C6E_F35F);
+        (key >> 24) as u8
+    };
+    let mut text = Vec::new();
+    let mut pdata = Blob::data(section_rva(1), 0x2000);
+    let unwind = pdata.rva + 0x1800;
+    for i in 0..FUNCTIONS {
+        let begin = section_rva(0) + i * 128;
+        let row = i as usize * 12;
+        pdata.put_u32(row, begin);
+        pdata.put_u32(row + 4, begin + 128);
+        pdata.put_u32(row + 8, unwind);
+        if i % 4 == 0 {
+            text.extend((0..128).map(|_| noise()));
+        } else {
+            text.extend([0x48, 0x8B, 0x05, 0x11, 0x22, 0x33, 0x44, 0xC3].repeat(16));
+        }
+    }
+    PeBuilder::new()
+        .section(".text", SCN_CODE, text)
+        .section(".pdata", SCN_RDATA, pdata.bytes)
+        .data_directory(3, section_rva(1), FUNCTIONS * 12)
+        .build_file()
+}
+
+#[test]
+fn a_partly_scrambled_program_is_reported_and_left_alone_while_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "game.exe", &partly_scrambled());
+    let done = first_look(dir.path(), &["--no-save", "--json"]);
+    let report: Value = serde_json::from_slice(&done.stdout).unwrap();
+    let plan = report["plan"].as_array().unwrap();
+    let what = plan[0]["what"].as_str().unwrap();
+    assert!(what.contains("Expect gaps"), "{plan:?}");
+    assert!(plan[0]["why"].as_str().unwrap().contains("25%"), "{plan:?}");
+    let how = |s: &Value| s["how"].as_str().unwrap().to_owned();
+    for step in plan.iter().filter(|s| s["needs_game"] == true) {
+        assert!(!how(step).contains("frozen"), "{step}");
+    }
+    let done = first_look(dir.path(), &["--no-save"]);
+    let text = String::from_utf8(done.stdout).unwrap();
+    assert!(text.contains("25% of it is scrambled on disk"), "{text}");
+    let any = plan.iter().any(|s| s["needs_game"] == true);
+    assert_eq!(text.contains("with the game running:"), any, "{text}");
 }

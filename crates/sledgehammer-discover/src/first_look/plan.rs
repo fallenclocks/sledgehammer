@@ -79,6 +79,16 @@ pub(super) fn plan(found: &FirstLook) -> Vec<Step> {
             "No command. The steps below need no code".into(),
         );
     }
+    if let Some(percent) = partly(found) {
+        plan.files(
+            "Expect gaps in everything that comes from the code",
+            format!(
+                "{percent}% of it is scrambled on disk, and Sledgehammer does not get around that. \
+                 Names, texts and tables in data are complete"
+            ),
+            "No command. A function that no step below shows can still be there".into(),
+        );
+    }
     data(found, &mut plan, &command);
     names(found, &mut plan, &command);
     code(found, &mut plan, &command);
@@ -90,6 +100,14 @@ fn closed(found: &FirstLook) -> bool {
     found
         .home_module()
         .is_some_and(|m| m.code == Code::Scrambled)
+}
+
+/// Percent of the game's code that is scrambled, when only a part is.
+fn partly(found: &FirstLook) -> Option<u8> {
+    match found.home_module()?.code {
+        Code::Partly { scrambled_percent } => Some(scrambled_percent),
+        _ => None,
+    }
 }
 
 /// The file with SQLite in it, best one whose functions are known.
@@ -162,7 +180,7 @@ fn names(found: &FirstLook, plan: &mut Plan, command: &dyn Fn(&str, &Path, &str)
             ),
             command("types", &m.path, " --find health --out types.json"),
         );
-        if m.microsoft && m.code == Code::Readable {
+        if m.microsoft && m.code.opens() {
             plan.files(
                 "Ask which code uses a field",
                 "the list of types and readable code can be joined".into(),
@@ -235,7 +253,7 @@ fn code(found: &FirstLook, plan: &mut Plan, command: &dyn Fn(&str, &Path, &str) 
     let Some(home) = found.home_module() else {
         return;
     };
-    if home.code != Code::Readable {
+    if !home.code.opens() {
         return;
     }
     if home.rtti_classes >= REAL_CLASSES {
@@ -254,7 +272,13 @@ fn code(found: &FirstLook, plan: &mut Plan, command: &dyn Fn(&str, &Path, &str) 
         );
         plan.files(
             "Work out classes and members without names",
-            format!("{} are readable", some(home.functions, "function")),
+            match partly(found) {
+                Some(percent) => format!(
+                    "{}, {percent}% of their code scrambled",
+                    some(home.functions, "function")
+                ),
+                None => format!("{} are readable", some(home.functions, "function")),
+            },
             command("classes", &home.path, " --out classes.json"),
         );
     }
@@ -274,7 +298,7 @@ fn running(found: &FirstLook, plan: &mut Plan) {
             "packs/README.md. Pass your copy of the pack with --pack".into(),
         );
     }
-    let closed = closed(found);
+    let closed = closed(found) || partly(found).is_some();
     let listed = found.own().any(|m| m.sure_fields >= REAL_TYPE_LIST);
     // Protected code stays closed, so no step here calls it.
     if !listed && !closed {

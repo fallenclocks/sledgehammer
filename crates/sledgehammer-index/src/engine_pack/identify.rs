@@ -15,6 +15,7 @@ use sledgehammer_scan::PeImage;
 use super::build_epoch::Tools;
 use super::pack::{Effect, Facts, Pack, Role};
 use crate::catalog::Catalog;
+use crate::discover::{data_strings, wide_data_strings};
 use crate::inventory::{self, Kind};
 
 /// Schema identifier of an identify report.
@@ -23,6 +24,9 @@ pub const IDENTIFY_SCHEMA: &str = "sledgehammer.identify/1";
 /// Byte entropy, in bits per byte, at and above which an executable section counts
 /// as opaque on disk. Ordinary x64 code sits near 6; packed or encrypted code near 8.
 pub const OPAQUE_ENTROPY: f64 = 7.2;
+
+/// With fewer functions to judge, a section's entropy decides whether it is opaque.
+const MIN_FUNCTIONS_FOR_SHARE: usize = 32;
 
 /// Facts about one installation, gathered from the executable's catalog, its import
 /// table and an optional inventory of the installation folder.
@@ -45,7 +49,15 @@ impl InstallFacts {
                 .iter()
                 .map(|c| c.decorated.clone())
                 .collect(),
-            strings: catalog.strings.iter().map(|s| s.text.clone()).collect(),
+            // Not only the texts that the catalog lists: it knows those that readable code
+            // uses, and a protection can hide the code.
+            strings: catalog
+                .strings
+                .iter()
+                .map(|s| s.text.clone())
+                .chain(data_strings(image).into_iter().map(|(_, text)| text))
+                .chain(wide_data_strings(image).into_iter().map(|(_, text)| text))
+                .collect(),
             imports: imports(image).into_iter().collect(),
             ..Self::default()
         }
@@ -152,7 +164,8 @@ pub struct CodeSection {
 pub struct CodeOnDisk {
     /// Every executable section.
     pub sections: Vec<CodeSection>,
-    /// Share of executable bytes (by mapped size) in opaque sections, 0 to 1.
+    /// Share of executable bytes that cannot be read from the file, 0 to 1. With unwind data
+    /// it is measured function by function, except in sections that are mostly missing on disk.
     pub opaque_share: f64,
     /// Functions with unwind data.
     pub runtime_functions: usize,
@@ -186,17 +199,26 @@ fn entropy(bytes: &[u8]) -> f64 {
 #[must_use]
 pub fn code_on_disk(image: &PeImage<'_>) -> CodeOnDisk {
     let mut sections = Vec::new();
-    let (mut all, mut opaque) = (0u64, 0u64);
+    let (mut all, mut opaque) = (0.0f64, 0.0f64);
     for section in image.sections().iter().filter(|s| s.is_executable()) {
         let bytes = image.section_bytes(section).unwrap_or_default();
         let raw = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
         let size = section.virtual_size.max(raw);
         let e = entropy(bytes);
-        let is_opaque = u64::from(raw) * 2 < u64::from(size) || e >= OPAQUE_ENTROPY;
-        all += u64::from(size);
-        if is_opaque {
-            opaque += u64::from(size);
-        }
+        let missing = u64::from(raw) * 2 < u64::from(size);
+        let random = e >= OPAQUE_ENTROPY;
+        let end = section.virtual_address.saturating_add(size);
+        let functions = image.scrambled_code(section.virtual_address..end);
+        let share = if missing {
+            1.0
+        } else if functions.functions >= MIN_FUNCTIONS_FOR_SHARE {
+            functions.share()
+        } else {
+            f64::from(u8::from(random))
+        };
+        let is_opaque = missing || (random && share >= 0.5);
+        all += f64::from(size);
+        opaque += share * f64::from(size);
         sections.push(CodeSection {
             name: section.name.clone(),
             virtual_size: section.virtual_size,
@@ -205,12 +227,7 @@ pub fn code_on_disk(image: &PeImage<'_>) -> CodeOnDisk {
             opaque: is_opaque,
         });
     }
-    #[allow(clippy::cast_precision_loss)]
-    let opaque_share = if all == 0 {
-        1.0
-    } else {
-        opaque as f64 / all as f64
-    };
+    let opaque_share = if all == 0.0 { 1.0 } else { opaque / all };
     let runtime_functions = image.runtime_function_count();
     CodeOnDisk {
         sections,
@@ -590,6 +607,22 @@ mod tests {
         assert!(!code.sections[0].opaque);
         // No unwind data: the code cannot be indexed from the file.
         assert!(!code.readable_on_disk);
+    }
+
+    #[test]
+    fn texts_that_no_readable_code_uses_are_facts_too() {
+        use sledgehammer_scan::testing::{section_rva, Blob, PeBuilder, SCN_CODE, SCN_RDATA};
+        let mut rdata = Blob::data(section_rva(1), 0x200);
+        rdata.put_cstr(0x40, "made/up/file.kind");
+        let file = PeBuilder::new()
+            .section(".text", SCN_CODE, vec![0xC3; 64])
+            .section(".rdata", SCN_RDATA, rdata.bytes)
+            .build_file();
+        let image = PeImage::from_file_bytes(&file).unwrap();
+        let catalog = crate::catalog::harvest(&image);
+        assert!(catalog.strings.is_empty());
+        let facts = InstallFacts::from_image(&image, &catalog);
+        assert!(facts.strings.iter().any(|s| s == "made/up/file.kind"));
     }
 
     #[test]

@@ -69,7 +69,7 @@ pub use batch::{batch_scan_unique, BatchScanStats, DEFAULT_MAX_THREADS};
 pub use detour::{decode_jump, JumpKind, PrologueJump};
 pub use error::{Error, SigError};
 pub use pattern::{BytePattern, PatternError, ScanError};
-pub use pe::{CodeState, PeImage, PeLayout, PeSection, RuntimeFunction};
+pub use pe::{CodeState, PeImage, PeLayout, PeSection, RuntimeFunction, ScrambledCode};
 pub use pe_imports::{
     parse_pe64_imports_from_file_bytes, parse_pe64_imports_from_mapped_image, PeImportEntry,
     PeImportSlot, PeImportTable,
