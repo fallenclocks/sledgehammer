@@ -22,34 +22,39 @@ const OVERLAP: u64 = 256;
 const TOGETHER: u64 = 200;
 /// Bytes that stand side by side in memory and were stored during the run, whichever instructions stored them. `open`: by the address of the first byte.
 #[derive(Default)]
-pub struct Buffers { /** Keep when each byte was written. */ pub steps: bool, open: std::collections::BTreeMap<u64, Run>, pub done: Vec<Run> }
+pub struct Buffers { /** Keep when each byte was written. */ pub steps: bool, open: std::collections::BTreeMap<u64, Run>, /** Where the buffer starts that ends here. */ ends: FastMap<u64, u64>, pub done: Vec<Run> }
 impl Buffers {
     /// Write times of the `n` bytes at `from`, when a buffer starts there: a copy keeps them.
     fn times(&self, from: u64, n: usize) -> Option<Vec<u64>> { let r = self.open.get(&from)?; (r.steps.len() >= n).then(|| r.steps[..n].to_vec()) }
     fn set_times(&mut self, at: u64, v: &[u64]) { if let Some(r) = self.open.get_mut(&at) { if r.steps.len() >= v.len() { r.steps[..v.len()].copy_from_slice(v) } } }
     fn stored(&mut self, at: u64, bytes: &[u8], labels: impl Iterator<Item = L>, step: u64) {
-        let n = bytes.len(); let end = at + n as u64;
-        // the buffer that ends here, or whose end was written a moment ago and is written over by the next part of the same copy
-        let before = self.open.range(..=at).next_back().map(|(_, r)| (r.start, r.end(), r.last));
-        let key = match before {
-            Some((start, e, _)) if e == at && start != at => start,
-            Some((start, e, last)) if at > start && at < e && e - at <= OVERLAP && step - last <= TOGETHER => start,
-            // written over from its start: what stood there is finished
-            Some((start, ..)) if start == at => { let r = self.open.remove(&at).unwrap(); self.keep(r); self.open.insert(at, Run { start: at, ..Run::default() }); at }
-            // written over in its middle: what stands before and after stays as it was
-            _ => { self.open.insert(at, Run { start: at, ..Run::default() }); at }
+        let n = bytes.len();
+        // the buffer that ends here, or whose end was written a moment ago and is written over by the next part of the same copy.
+        // A smaller one may lie inside it, such as a size that was filled in later.
+        let near = |r: &Run| at > r.start && at < r.end() && r.end() - at <= OVERLAP && step - r.last <= TOGETHER;
+        let before = self.ends.get(&at).copied().filter(|s| *s != at && self.open.get(s).is_some_and(|r| r.end() == at));
+        let before = before.or_else(|| self.open.range(..at).rev().take(4).find(|(_, r)| near(r)).map(|(s, _)| *s));
+        let key = if let Some(s) = before { s } else {
+            // written over from its start: what stood there is finished. In its middle: what stands before and after stays as it was
+            if let Some(r) = self.open.insert(at, Run { start: at, ..Run::default() }) { self.keep(r) }
+            at
         };
+        // whatever lay wholly under these bytes is finished too
+        let under: Vec<u64> = self.open.range(at..at + n as u64).filter(|(s, r)| **s != key && r.end() <= at + n as u64).map(|(s, _)| *s).collect();
+        for s in under { if let Some(r) = self.open.remove(&s) { self.keep(r) } }
         let times = self.steps; let r = self.open.get_mut(&key).unwrap(); let o = (at - key) as usize; r.last = step;
         if r.bytes.len() < o + n { r.bytes.resize(o + n, 0); r.labels.resize(o + n, 0); if times { r.steps.resize(o + n, step) } }
         r.bytes[o..o + n].copy_from_slice(bytes); for (k, l) in labels.enumerate() { r.labels[o + k] = l } if times { r.steps[o..o + n].fill(step) }
         // the buffer that starts where this one now ends, or a little earlier
         let r_end = r.end();
         if let Some((s, last)) = self.open.range(key + 1..=r_end).next_back().map(|(_, r)| (r.start, r.last)) {
-            if s == r_end || s >= at && r_end - s <= OVERLAP && step - last <= TOGETHER && self.open[&s].end() > end {
+            if s == r_end || s >= at && r_end - s <= OVERLAP && step - last <= TOGETHER && self.open[&s].end() > r_end {
                 let b = self.open.remove(&s).unwrap(); let r = self.open.get_mut(&key).unwrap(); let k = (r_end - s) as usize;
                 r.bytes.extend_from_slice(&b.bytes[k..]); r.labels.extend_from_slice(&b.labels[k..]); if times { r.steps.extend_from_slice(&b.steps[k..]) }
             }
         }
+        if let Some(r) = self.open.get(&key) { self.ends.insert(r.end(), key); }
+        if self.ends.len() > 2_000_000 { let open = &self.open; self.ends.retain(|e, s| open.get(s).is_some_and(|r| r.end() == *e)) }
         if self.open.len() > 400_000 { let old = step.saturating_sub(1_000_000); self.open.retain(|_, r| r.bytes.len() >= 24 || r.last > old) }
     }
     fn finish(&mut self) { for (_, r) in std::mem::take(&mut self.open) { self.keep(r) } }
@@ -342,6 +347,14 @@ mod tests {
         let mut b = Buffers::default(); for k in 0..3 { put(&mut b, 100 + k * 12, 8, k * 10); put(&mut b, 104 + k * 12, 8, k * 10 + 1) } assert_eq!(runs(b), [(100, 136)]);
         // 100 bytes: the first 32, the last 32, then what lies between
         let mut b = Buffers::default(); for (i, at) in [0, 68, 32, 36].into_iter().enumerate() { put(&mut b, 1000 + at, 32, i as u64) } assert_eq!(runs(b), [(1000, 1100)]);
+    }
+    #[test]
+    fn a_short_buffer_inside_a_longer_one_does_not_break_it() {
+        let mut b = Buffers::default(); put(&mut b, 100, 32, 0); put(&mut b, 140, 2, 1); put(&mut b, 132, 32, 2); put(&mut b, 164, 32, 3); assert_eq!(runs(b), [(100, 196)]);
+    }
+    #[test]
+    fn a_size_filled_in_later_does_not_end_the_buffer() {
+        let mut b = Buffers::default(); for k in 0..4 { put(&mut b, 100 + k * 8, 8, k) } put(&mut b, 108, 4, 500); for k in 4..8 { put(&mut b, 100 + k * 8, 8, 500 + k) } assert_eq!(runs(b), [(100, 164)]);
     }
     #[test]
     fn a_buffer_that_is_filled_again_is_kept_first() {
