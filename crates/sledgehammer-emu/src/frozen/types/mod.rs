@@ -295,7 +295,8 @@ impl TypeList {
             .filter_map(|f| Some((f, f.member.as_ref()?)))
             .filter(|(_, m)| m.through.is_empty())
             .filter(|(_, m)| (m.offset..m.offset + m.len).contains(&offset))
-            .max_by_key(|(_, m)| m.exact)
+            // Of several names, the shortest says the least that is not about the member.
+            .max_by_key(|(f, m)| (m.exact, std::cmp::Reverse(f.name.len())))
             .map(|(f, _)| format!("{}()", f.name))
     }
 }

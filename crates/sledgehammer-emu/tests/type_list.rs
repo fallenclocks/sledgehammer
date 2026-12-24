@@ -12,6 +12,8 @@ use sledgehammer_scan::testing::{
 
 const HEAP: u64 = 0x2_0000_0000;
 const HEAP_LEN: usize = 0x2_0000;
+/// Functions without an answer.
+const EVENTS: usize = 40;
 const THREAD: u64 = 0x3_0000_0000;
 /// Where the program keeps its table of native functions.
 const NATIVES: u64 = BASE + section_rva(2) as u64 + 0x100;
@@ -51,10 +53,12 @@ const FIELD_KIND: u64 = 0x18;
 const FIELD_FLAGS: u64 = 0x20;
 /// Among the flags: the value stands in a block of its own.
 const APART: u32 = 1 << 3;
-// A function: name, number, list of parameters, list of what it keeps, type, result.
+// A function: name, number, list of parameters, list of what it keeps, what some of them
+// wait for, type, result.
 const FUNCTION_NUMBER: u64 = 0x08;
 const FUNCTION_TAKES: u64 = 0x10;
 const FUNCTION_KEEPS: u64 = 0x20;
+const FUNCTION_AWAITS: u64 = 0x30;
 const FUNCTION_OWNER: u64 = 0x38;
 const FUNCTION_RESULT: u64 = 0x40;
 
@@ -375,6 +379,14 @@ fn game(style: Style) -> (Game, Key) {
         a.imul_2(eax, edx)?;
         answer(a)
     });
+    // The armor, for those who may show it.
+    let get_seen_armor = b.function(&|a| {
+        next(a)?;
+        a.xor(eax, eax)?;
+        a.cmp(byte_ptr(rcx + 0x36), 0)?;
+        a.cmovne(eax, dword_ptr(rcx + 0x30))?;
+        answer(a)
+    });
     // Holds the lungs while it looks at them, if there still are any.
     let has_lungs = b.function(&|a| {
         let mut none = a.create_label();
@@ -433,9 +445,14 @@ fn game(style: Style) -> (Game, Key) {
         count_lungs,
         get_full_armor,
         has_lungs,
+        get_seen_armor,
     ];
     for (i, native) in (1..).zip(natives) {
         b.data.put_u64(0x100 + i * 8, native);
+    }
+    let start_event = b.function(&|a| next(a));
+    for i in 0..EVENTS {
+        b.data.put_u64(0x100 + (100 + i * 4) * 8, start_event);
     }
     let function =
         |b: &mut Builder, owner, (text, number, result, takes): (&str, u32, u64, u64)| {
@@ -443,6 +460,9 @@ fn game(style: Style) -> (Game, Key) {
             let name = b.name(text);
             b.put_u64(at, name);
             b.put_u32(at + FUNCTION_NUMBER, number);
+            if number % 8 == 4 {
+                b.put_u64(at + FUNCTION_AWAITS, whole);
+            }
             if text == "OnUse" {
                 let kept = field(b, 0, 0, ("i", 0, whole, 0));
                 b.list(at + FUNCTION_KEEPS, &[kept]);
@@ -458,9 +478,11 @@ fn game(style: Style) -> (Game, Key) {
             b.put_u64(at + FUNCTION_OWNER, owner);
             at
         };
-    // More functions than fields, on a list that is made in the same way.
-    let events: Vec<String> = (0..40).map(|i| format!("Event{i}")).collect();
-    let events = events.iter().map(|name| (name.as_str(), 0, 0, 0));
+    // More functions than fields, on a list that is made in the same way. Their numbers
+    // differ like the places of fields do.
+    let events: Vec<String> = (0..EVENTS).map(|i| format!("Event{i}")).collect();
+    let events = (0..).zip(&events);
+    let events = events.map(|(i, name)| (name.as_str(), 100 + i * 4, 0, 0));
     let of_things = [("GetSeven", 1, whole, 0), ("OnUse", 0, 0, 0)];
     for (owner, functions) in [
         (thing, of_things.into_iter().chain(events).collect()),
@@ -479,6 +501,7 @@ fn game(style: Style) -> (Game, Key) {
                 ("CountLungs", 11, whole, 0),
                 ("GetFullArmor", 12, whole, 0),
                 ("HasLungs", 13, truth, 0),
+                ("GetSeenArmor", 14, whole, 0),
             ],
         ),
     ] {
@@ -498,7 +521,10 @@ fn game(style: Style) -> (Game, Key) {
     let fighters = class(&mut b, fighter);
     let doors = class(&mut b, door);
     let native = b.function(&|a| a.mov(rax, script));
-    let own = b.function(&|a| a.mov(rax, qword_ptr(rcx + 0x18)));
+    let own = b.function(&|a| {
+        a.mov(rax, qword_ptr(rcx + 0x18))?;
+        a.mov(rax, qword_ptr(rax))
+    });
     let scripts = b.table(&[nothing, native, own]);
     // No object of these two is in memory: only the code that makes them knows the table.
     let native = b.function(&|a| a.mov(rax, ghost));
@@ -513,6 +539,9 @@ fn game(style: Style) -> (Game, Key) {
         a.add_instruction(load_address(Register::R9, references))?;
         a.mov(qword_ptr(rcx), r9)
     });
+    // What the script system knows of a class stands on a page of its own.
+    let lamp_script = HEAP + HEAP_LEN as u64 - 0x1000;
+    b.put_u64(lamp_script, lamp);
     let mut first_fighter = 0;
     let mut first_lamp = 0;
     for i in 0..24u32 {
@@ -538,13 +567,16 @@ fn game(style: Style) -> (Game, Key) {
         if table == scripts {
             first_lamp = if i == 3 { at } else { first_lamp };
             let block = b.space(0x60);
-            b.put_u64(at + 0x18, lamp);
+            b.put_u64(at + 0x18, lamp_script);
             b.put_u64(at + 0x20, block);
         }
     }
     for i in 0..style.far {
-        b.put_u64(HEAP + (HEAP_LEN + i * 0x1000) as u64, things);
+        let at = HEAP + (HEAP_LEN + i * 0x1000) as u64;
+        b.put_u64(at, scripts);
+        b.put_u64(at + 0x18, lamp_script);
     }
+    assert!(HEAP + (b.used[2] as u64) < lamp_script);
 
     let image = PeBuilder::new()
         .section(".text", SCN_CODE, b.code.bytes)
@@ -710,7 +742,7 @@ fn kinds_tell_their_name_and_size_and_what_they_hold() {
 fn functions_have_their_names_and_their_native_code() {
     for style in STYLES {
         let (list, key) = read(style);
-        assert_eq!(list.functions.len(), 54);
+        assert_eq!(list.functions.len(), 55);
         assert_eq!(list.layout.functions, [TYPE_FUNCTIONS]);
         assert_eq!(list.layout.function_parameters, Some(FUNCTION_TAKES));
         assert_eq!(list.layout.function_result, Some(FUNCTION_RESULT));
@@ -756,6 +788,7 @@ fn members_that_only_functions_name_are_found() {
     assert_eq!(member("GetBreathLeft"), wanted(&[0x38], 0x1C, 4, false));
     assert_eq!(member("GetLevelLeft"), wanted(&[], 0x1C, 4, false));
     assert_eq!(member("GetFullArmor"), wanted(&[], 0x30, 4, false));
+    assert_eq!(member("GetSeenArmor"), wanted(&[], 0x30, 4, true));
     assert_eq!(member("HasLungs"), wanted(&[], 0x38, 8, false));
     assert_eq!(member("GetSeven"), None);
     assert_eq!(member("CountLungs"), None);
