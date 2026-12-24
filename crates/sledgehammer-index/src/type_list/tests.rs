@@ -1342,3 +1342,33 @@ fn tables_without_a_gap_keep_their_rows() {
         assert_eq!(f.code, code_of[&f.name], "{}", f.name);
     }
 }
+
+/// The texts of the names lie right behind the table, so the pointers to them lead close to its
+/// rows. They are no chain.
+#[test]
+fn names_right_behind_their_table_are_no_chain() {
+    for rows_of_table in [5, 9] {
+        let mut p = Program::new();
+        let mut code_of = HashMap::new();
+        for table in 0..12_u8 {
+            let names: Vec<String> = (0..rows_of_table)
+                .map(|n| format!("do{}{table}x{n}", SECOND[n % 8]))
+                .collect();
+            let mut at = p.tables.next(64) + 16 * names.len() as u32;
+            let (mut rows, mut texts) = (Vec::new(), Vec::new());
+            for (n, name) in names.iter().enumerate() {
+                let code = p.function(&[0xB8, n as u8, table, 0, 0, 0xC3]);
+                rows.extend([pointer(at), pointer(code)].concat());
+                texts.extend([name.as_bytes(), &[0]].concat());
+                at += name.len() as u32 + 1;
+                code_of.insert(name.clone(), code);
+            }
+            let at = p.tables.put(64, &[rows, texts].concat());
+            p.data.put(8, &pointer(at));
+        }
+        let file = p.file();
+        let read = read_tables(&PeImage::from_file_bytes(&file).unwrap());
+        assert_eq!(read.functions.len(), code_of.len(), "{rows_of_table}");
+        assert!(read.functions.iter().all(|f| f.code == code_of[&f.name]));
+    }
+}

@@ -162,10 +162,10 @@ In 18 other programs, such as `x265` and `libcurl`, the command finds no type. I
 | Leads right and wrong | 2,691 and 12 | 3,335 and 50 |
 | Parents right and wrong | 7,287 and 0 | none given |
 | Kinds right and wrong | 16,801 and 207 | not compared |
-| Named functions right and wrong | not compared | 20,598 and 11 |
+| Named functions right and wrong | not compared | 20,501 and 10 |
 | Time and memory | 3.8 s, 0.7 GB | 2.3 s and 3.2 s, 0.24 GB |
 
-The running game knows 11,100 types, so about one in four is missing from the file's list or has no size there. Oblivion Remastered, an Unreal game in one large program without symbols, gives 17,445 types, 56,464 sure places and 33,913 named functions in 16.5 seconds. Nobody can check those.
+The running game knows 11,100 types, so about one in four is missing from the file's list or has no size there. Oblivion Remastered, an Unreal game in one large program without symbols, gives 17,445 types, 56,464 sure places and about 33,700 named functions in 17 seconds. Nobody can check those.
 
 These games showed what free programs had not: sizes made with a 32-bit `lea`, names that all start behind the same two letters of a longer text, and functions with a large stack. The rules for them were made on Cyberpunk, so its column is no blind test. The places in the Unreal modules were right at the first run.
 

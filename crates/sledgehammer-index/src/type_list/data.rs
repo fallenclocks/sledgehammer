@@ -981,11 +981,19 @@ fn without_places(image: &Image, group: &Group<'_>, found: &mut ProgramTypes) {
         .copied()
         .collect();
     let is_chain = |entry: u32| {
-        let to = image.pointer(entry + group.name);
-        to.is_some_and(|to| {
-            let row = rows.range(..=to).next_back();
-            row.is_some_and(|row| to < row + 2 * group.length())
-        })
+        let Some(to) = image.pointer(entry + group.name) else {
+            return false;
+        };
+        let Some(row) = rows.range(..=to).next_back() else {
+            return false;
+        };
+        // Names often lie right behind their table, where a next row would be. A real one holds
+        // functions, too.
+        let behind = (to - row) / group.length();
+        let next = row + behind * group.length();
+        let code = |at: u32| image.pointer(at).is_some_and(|to| image.is_code(to));
+        let mut words = (0..group.length()).step_by(8);
+        behind < 2 && words.any(|at| code(entry + at) && code(next + at))
     };
     for list in &group.lists {
         if list.entries.iter().any(|&e| is_chain(e)) {
