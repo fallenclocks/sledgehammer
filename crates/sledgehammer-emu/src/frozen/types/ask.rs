@@ -33,6 +33,13 @@ impl<'w> Asker<'w> {
         }
     }
 
+    /// The same for looking at objects all over memory, whose pages are let go again.
+    pub(super) fn passing_through(world: &'w World<'w>) -> Self {
+        let mut asker = Self::new(world);
+        asker.runner.space.pass_through();
+        asker
+    }
+
     /// An object with nothing in it.
     pub(super) fn blank(&self) -> u64 {
         self.runner.space.blank(0)
@@ -44,7 +51,10 @@ impl<'w> Asker<'w> {
         let world = self.runner.space.world();
         let functions = match table {
             Some(table) => table,
-            None => world.u64(object)?,
+            None => {
+                self.runner.space.reset();
+                self.runner.space.u64(object)?
+            }
         };
         let function = world
             .u64(functions + slot as u64 * 8)

@@ -362,7 +362,7 @@ fn typed_objects(
     let own = in_parallel(
         slot.map_or(0, |_| found.len()),
         256,
-        || Asker::new(world),
+        || Asker::passing_through(world),
         |asker, i| more_exact(asker, found[i].0, found[i].1, slot?),
     );
     let mut own = own.into_iter();

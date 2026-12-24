@@ -24,12 +24,15 @@ struct Style {
     hashed: bool,
     /// The texts are in memory.
     texts: bool,
+    /// Objects behind all the others, each on a page of its own.
+    far: usize,
 }
 
 const STYLE: Style = Style {
     list: Shape::RoomCount,
     hashed: true,
     texts: true,
+    far: 0,
 };
 
 // A type: class table, size, list of fields, name, parent, list of functions, and the type
@@ -105,7 +108,7 @@ impl Builder {
             code: Blob::code(section_rva(0), 0x1000),
             tables: Blob::data(section_rva(1), 0x1000),
             data: Blob::data(section_rva(2), 0x1000),
-            heap: vec![0; HEAP_LEN],
+            heap: vec![0; HEAP_LEN + style.far * 0x1000],
             used: [0, 0x40, 0x100],
         }
     }
@@ -372,6 +375,21 @@ fn game(style: Style) -> (Game, Key) {
         a.imul_2(eax, edx)?;
         answer(a)
     });
+    // Holds the lungs while it looks at them, if there still are any.
+    let has_lungs = b.function(&|a| {
+        let mut none = a.create_label();
+        next(a)?;
+        a.xor(eax, eax)?;
+        a.mov(r9, qword_ptr(rcx + 0x38))?;
+        a.test(r9, r9)?;
+        a.je(none)?;
+        a.mov(edx, dword_ptr(r9))?;
+        a.test(edx, edx)?;
+        a.setne(al)?;
+        a.lock().inc(dword_ptr(r9))?;
+        a.set_label(&mut none)?;
+        a.mov(byte_ptr(r8), al)
+    });
     // Two lungs, unless there are none.
     let count_lungs = b.function(&|a| {
         next(a)?;
@@ -414,6 +432,7 @@ fn game(style: Style) -> (Game, Key) {
         get_breath_left,
         count_lungs,
         get_full_armor,
+        has_lungs,
     ];
     for (i, native) in (1..).zip(natives) {
         b.data.put_u64(0x100 + i * 8, native);
@@ -459,6 +478,7 @@ fn game(style: Style) -> (Game, Key) {
                 ("GetBreathLeft", 10, whole, 0),
                 ("CountLungs", 11, whole, 0),
                 ("GetFullArmor", 12, whole, 0),
+                ("HasLungs", 13, truth, 0),
             ],
         ),
     ] {
@@ -504,6 +524,7 @@ fn game(style: Style) -> (Game, Key) {
         if table == fighters {
             first_fighter = if i == 1 { at } else { first_fighter };
             let lungs = b.space(0x20);
+            b.put_u32(lungs, 1 + i);
             b.put(lungs + 0x18, &(20.5 + i as f32).to_le_bytes());
             b.put_u32(lungs + 0x1C, 30 + i);
             b.put(at + 0x18, &(87.0 - i as f32).to_le_bytes());
@@ -520,6 +541,9 @@ fn game(style: Style) -> (Game, Key) {
             b.put_u64(at + 0x18, lamp);
             b.put_u64(at + 0x20, block);
         }
+    }
+    for i in 0..style.far {
+        b.put_u64(HEAP + (HEAP_LEN + i * 0x1000) as u64, things);
     }
 
     let image = PeBuilder::new()
@@ -543,7 +567,7 @@ fn game(style: Style) -> (Game, Key) {
     region(section(1), section(2), false, false, false);
     let end = BASE + image.len() as u64;
     region(section(2), end, true, false, false);
-    region(HEAP, HEAP + HEAP_LEN as u64, true, false, true);
+    region(HEAP, HEAP + b.heap.len() as u64, true, false, true);
     region(THREAD, THREAD + 0x2000, true, false, true);
     let game = Game {
         image,
@@ -590,7 +614,7 @@ const STYLES: [Style; 3] = [
     Style {
         list: Shape::CountRoom,
         hashed: false,
-        texts: true,
+        ..STYLE
     },
     Style {
         list: Shape::Ends,
@@ -686,7 +710,7 @@ fn kinds_tell_their_name_and_size_and_what_they_hold() {
 fn functions_have_their_names_and_their_native_code() {
     for style in STYLES {
         let (list, key) = read(style);
-        assert_eq!(list.functions.len(), 53);
+        assert_eq!(list.functions.len(), 54);
         assert_eq!(list.layout.functions, [TYPE_FUNCTIONS]);
         assert_eq!(list.layout.function_parameters, Some(FUNCTION_TAKES));
         assert_eq!(list.layout.function_result, Some(FUNCTION_RESULT));
@@ -732,6 +756,7 @@ fn members_that_only_functions_name_are_found() {
     assert_eq!(member("GetBreathLeft"), wanted(&[0x38], 0x1C, 4, false));
     assert_eq!(member("GetLevelLeft"), wanted(&[], 0x1C, 4, false));
     assert_eq!(member("GetFullArmor"), wanted(&[], 0x30, 4, false));
+    assert_eq!(member("HasLungs"), wanted(&[], 0x38, 8, false));
     assert_eq!(member("GetSeven"), None);
     assert_eq!(member("CountLungs"), None);
     assert_eq!(member("SetArmor"), None, "it was not called");
@@ -767,6 +792,16 @@ fn an_address_is_named() {
     assert_eq!(name(key.lamp + 8), serial);
     assert_eq!(name(fighter + 0x50), None);
     assert_eq!(name(THREAD), None);
+}
+
+#[test]
+fn looking_at_every_object_does_not_hold_all_of_memory() {
+    let far = 2_000;
+    let (game, _) = game(Style { far, ..STYLE });
+    let world = World::new(&game).unwrap();
+    let list = find(&world, &|_| ()).unwrap();
+    assert_eq!(list.objects.len(), 24 + far);
+    assert!(world.bytes_held() < 0x4_0000, "{}", world.bytes_held());
 }
 
 #[test]
