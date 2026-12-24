@@ -206,6 +206,19 @@ pub struct NameBook {
     pub exe_sha256: String,
     /// Names by function RVA.
     pub names: BTreeMap<u32, NameRecord>,
+    /// What a model thinks that functions do, where it was not sure enough for a name. By
+    /// function RVA. Nothing takes these for names.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub descriptions: BTreeMap<u32, Description>,
+}
+
+/// What a function may do, in the words of a model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Description {
+    /// The words.
+    pub text: String,
+    /// Model-supplied confidence, 0.0 to 1.0.
+    pub confidence: f32,
 }
 
 impl NameBook {
@@ -455,6 +468,7 @@ pub fn rule_names(catalog: &Catalog, exe_sha256: &str) -> Result<NameBook, Strin
         format: NAME_BOOK_FORMAT,
         exe_sha256: exe_sha256.to_ascii_lowercase(),
         names: BTreeMap::new(),
+        descriptions: BTreeMap::new(),
     };
     book.check(exe_sha256)?;
     for (index, registry) in catalog.registries.iter().enumerate() {

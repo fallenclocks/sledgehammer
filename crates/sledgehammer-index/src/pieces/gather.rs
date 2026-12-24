@@ -30,12 +30,30 @@ const SHARED_BY_MANY: f32 = 0.5;
 /// Two functions of one class table, or a table and the function that installs it.
 const SAME_TABLE: f32 = 2.0;
 
+/// What the functions use, by their places in the list of functions.
+#[derive(Debug, Default)]
+pub(super) struct Use {
+    /// `(from, to)`, sorted: calls, jumps and loads of a function's address.
+    pub calls: Vec<(u32, u32)>,
+    pub tables: Vec<Table>,
+}
+
+/// A class table.
+#[derive(Debug, Default)]
+pub(super) struct Table {
+    pub rva: u32,
+    /// `None` where a slot holds a function that is not on the list.
+    pub slots: Vec<Option<u32>>,
+    pub installed_by: Vec<u32>,
+}
+
 /// Everything the split needs.
 pub(super) struct Gathered {
     pub functions: Vec<Function>,
     pub evidence: Evidence,
     /// Functions at which a new group of code sections starts: borders for certain.
     pub group_starts: Vec<usize>,
+    pub uses: Use,
 }
 
 /// The function that holds `rva`.
@@ -80,16 +98,20 @@ pub(super) fn gather(
     let mut links = Vec::new();
     calls(&references.calls, &mut links);
     shared(&references.data, &mut links);
+    let number = |rva: u32| starting_at(&functions, rva).map(index);
+    let tables: Vec<Table> = tables
+        .vtables
+        .iter()
+        .map(|table| Table {
+            rva: table.rva,
+            slots: table.slots.iter().map(|&rva| number(rva)).collect(),
+            installed_by: table.stores.iter().filter_map(|s| number(s.0)).collect(),
+        })
+        .collect();
     let mut pairs: Vec<(u32, u32)> = Vec::new();
-    for table in &tables.vtables {
-        let mut members: Vec<u32> = table
-            .slots
-            .iter()
-            .copied()
-            .chain(table.stores.iter().map(|s| s.0))
-            .filter_map(|rva| starting_at(&functions, rva))
-            .map(index)
-            .collect();
+    for table in &tables {
+        let slots = table.slots.iter().flatten();
+        let mut members: Vec<u32> = slots.chain(&table.installed_by).copied().collect();
         members.sort_unstable();
         members.dedup();
         if members.len() <= LARGEST_TABLE {
@@ -122,6 +144,10 @@ pub(super) fn gather(
         },
         functions,
         group_starts,
+        uses: Use {
+            calls: references.calls,
+            tables,
+        },
     }
 }
 

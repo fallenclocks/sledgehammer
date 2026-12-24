@@ -808,6 +808,7 @@ fn icf_shared_rvas_detected_and_tagged_no_inline_prologue() {
         format: NAME_BOOK_FORMAT,
         exe_sha256: sha.clone(),
         names: BTreeMap::new(),
+        descriptions: BTreeMap::new(),
     };
     book.offer(NameRecord {
         rva: Rva(stub_reg_only),

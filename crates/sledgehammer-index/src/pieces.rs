@@ -26,7 +26,10 @@ pub mod cards;
 mod gather;
 mod record;
 mod split;
+#[cfg(test)]
+mod tests;
 
+pub use cards::Contents;
 pub use record::LinkKind;
 
 /// Fewer functions than this give the orders too little to compare.
@@ -132,6 +135,10 @@ pub struct Piece {
     pub functions: Range<usize>,
     /// How sure it is that a new file begins with the first function.
     pub border: Trust,
+    /// Whether it holds only what runs after a C++ exception. The compiler puts these parts
+    /// of functions in a place of their own, in the same order of files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handlers: bool,
 }
 
 /// A program cut into pieces.
@@ -185,6 +192,14 @@ impl Pieces {
 /// # Errors
 /// The program does not suit the method. The [`Refusal`] says why.
 pub fn find(image: &PeImage<'_>, catalog: &Catalog, graph: &CallGraph) -> Result<Pieces, Refusal> {
+    cut(image, catalog, graph).map(|(pieces, _)| pieces)
+}
+
+fn cut(
+    image: &PeImage<'_>,
+    catalog: &Catalog,
+    graph: &CallGraph,
+) -> Result<(Pieces, gather::Use), Refusal> {
     if image.file_bytes().is_none() {
         return Err(Refusal::NotAFile);
     }
@@ -224,16 +239,25 @@ pub fn find(image: &PeImage<'_>, catalog: &Catalog, graph: &CallGraph) -> Result
         }
     };
     let borders = starts.iter().zip(strengths).map(border);
+    let is_handlers = |at: usize| {
+        let group = record.group_at(gathered.functions[at].start);
+        group.is_some_and(|name| name.starts_with(".text$x"))
+    };
     let pieces = ranges(&starts, functions)
         .zip(borders)
-        .map(|(functions, border)| Piece { functions, border })
+        .map(|(functions, border)| Piece {
+            handlers: is_handlers(functions.start),
+            functions,
+            border,
+        })
         .collect();
-    Ok(Pieces {
+    let pieces = Pieces {
         linked: record.kind,
         pieces,
         cores: ranges(&strict, functions).collect(),
         functions: gathered.functions,
-    })
+    };
+    Ok((pieces, gathered.uses))
 }
 
 fn merge(starts: &mut Vec<usize>, more: &[usize]) {

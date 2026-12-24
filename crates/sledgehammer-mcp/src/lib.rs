@@ -13,6 +13,10 @@
 //!    replaces a name with better evidence; the verify stage later upgrades names it
 //!    confirms in the running game.
 //!
+//! Better than one function at a time, where the program suits it: `list_pieces` shows the
+//! source files the program was made from in one line each, `piece_context` one of them
+//! whole, and `propose_names` names its functions together (see the `pieces` module).
+//!
 //! Trace activity is an observation only. A proposed name cannot assign an ABI,
 //! override a registry entry or promote itself to a stronger grade.
 //!
@@ -58,6 +62,7 @@ mod harvest_tool;
 mod known_screens;
 mod live;
 mod live_driver;
+mod pieces;
 mod read_screen;
 mod recipe;
 pub mod research;
@@ -103,8 +108,9 @@ pub struct Session {
     names_path: Option<PathBuf>,
     names_digest: Option<String>,
     exe_sha256: String,
-    #[cfg_attr(not(windows), allow(dead_code))]
     exe_bytes: Vec<u8>,
+    /// The source files of the program, for the piece tools.
+    pieces: pieces::Cut,
     traces: Vec<(String, Trace, Vec<Episode>)>,
     /// How the harvest in use was taken, when it came from the running game.
     harvest_source: Option<String>,
@@ -226,6 +232,7 @@ impl Session {
             names_digest,
             exe_sha256,
             exe_bytes: exe_bytes.to_vec(),
+            pieces: pieces::Cut::default(),
             traces: Vec::new(),
             harvest_source: None,
             notes: Vec::new(),
@@ -490,6 +497,9 @@ impl Session {
             "search_strings" => self.search_strings(&args),
             "search_names" => self.search_names(&args),
             "propose_name" => self.propose_name(&args),
+            "list_pieces" => self.list_pieces(&args),
+            "piece_context" => self.piece_context(&args),
+            "propose_names" => self.propose_names(&args),
             "set_signature" => Err(
                 "model-supplied signatures are disabled. Use audit_consistency for review only"
                     .into(),
@@ -595,7 +605,7 @@ impl Session {
                 })
             }).collect::<Vec<_>>(),
             "workflow": if self.traces.is_empty() {
-                "next_unnamed -> function_context -> propose_name; names with better evidence are never replaced"
+                "list_pieces -> piece_context -> propose_names to read whole source files, or next_unnamed -> function_context -> propose_name where list_pieces says that the program does not suit it; names with better evidence are never replaced"
             } else {
                 "trace_leads -> function_context -> trace_around or trace_contrast to investigate. A hit is not proof of meaning. Propose only ai_proposed labels and test competing explanations independently."
             },
@@ -630,6 +640,9 @@ impl Session {
         let rva = rva_arg(args)?;
         let ctx = self.index.context(rva, &self.graph, &self.book);
         let mut v = serde_json::to_value(ctx).map_err(|e| e.to_string())?;
+        if let Some(described) = self.book.descriptions.get(&rva.0) {
+            v["description"] = json!(described);
+        }
         if let Some(project) = &self.project {
             let key = format!("{}+0x{:X}", self.exe_sha256, rva.0);
             let packet = sledgehammer_discover::evidence::function_evidence(
@@ -697,7 +710,8 @@ impl Session {
         Ok(json!({ "items": items }))
     }
 
-    fn propose_name(&mut self, args: &Value) -> Result<Value, String> {
+    /// The checks that every proposed name goes through.
+    fn proposal(&self, args: &Value) -> Result<NameRecord, String> {
         let rva = rva_arg(args)?;
         let name = str_arg(args, "name")?.trim().to_owned();
         if name.is_empty() || name.len() > 200 || name.chars().any(char::is_control) {
@@ -724,23 +738,29 @@ impl Session {
         if args.get("evidence").is_some_and(|v| v != "ai_proposed") {
             return Err("only ai_proposed is permitted. Activity cannot certify a role".into());
         }
-        let evidence = Evidence::AiProposed;
         let mut notes = Vec::new();
         if let Some(r) = args.get("reasoning").and_then(Value::as_str) {
             notes.push(r.chars().take(500).collect());
         }
-        let method = name.rsplit("::").next().unwrap_or(&name).to_owned();
-        let mut book = self.book.clone();
-        let outcome = book.offer(NameRecord {
+        Ok(NameRecord {
             rva,
-            name: name.clone(),
-            evidence,
+            name,
+            evidence: Evidence::AiProposed,
             #[allow(clippy::cast_possible_truncation)]
             confidence: confidence as f32,
             notes,
             signature: None,
             alias: None,
-        });
+        })
+    }
+
+    fn propose_name(&mut self, args: &Value) -> Result<Value, String> {
+        let proposal = self.proposal(args)?;
+        let (rva, name) = (proposal.rva, proposal.name.clone());
+        let confidence = proposal.confidence;
+        let method = name.rsplit("::").next().unwrap_or(&name).to_owned();
+        let mut book = self.book.clone();
+        let outcome = book.offer(proposal);
         // Overrides of the same virtual method: the same name with their own class, as
         // an AI proposal with less confidence. Better names stay.
         let mut overrides = Vec::new();
@@ -752,8 +772,7 @@ impl Session {
                     rva: o,
                     name: proposed.clone(),
                     evidence: Evidence::AiProposed,
-                    #[allow(clippy::cast_possible_truncation)]
-                    confidence: (confidence * 0.8) as f32,
+                    confidence: confidence * 0.8,
                     notes: vec![format!("override family of {} ({name})", hex(rva))],
                     signature: None,
                     alias: None,
@@ -1157,7 +1176,7 @@ fn initialize(params: &Value, mode: &str, tools: &Value) -> Value {
         "serverInfo": { "name": "sledgehammer-mcp", "version": env!("CARGO_PKG_VERSION"),
         "mode": mode, "sourceRevision": env!("SH_SOURCE_REVISION"),
         "schemaDigest": file_sha256(tools.to_string().as_bytes()), "allowedTools": allowed },
-        "instructions": "Names functions in one game image. Start with overview, then loop: next_unnamed, function_context, propose_name. Propose only names the context supports; set confidence honestly. Registry and RTTI names are already filled in and outrank proposals. When gameplay traces are loaded, start from trace_leads instead: on a protected EXE the static context is thin and the traces are the main evidence. While the developer plays with the recorder running, the live_* tools find a value the player can change (ammo, health, money) with live_scan and catch the functions that write it with live_watch and live_hits: the quickest exact evidence for gameplay features. In an AI session (the developer started the recording with -AiSession) you see the game with live_screenshot, read the growing trace with live_trace and end with live_end; when live_play is listed you also play it yourself: look first, put a marker before each action, look again, then check the trace. The developer can hold your input at any time; when a play reports it is waiting, ask them.",
+        "instructions": "Names functions in one game image. Start with overview, then list_pieces, which cuts the program into its source files: open one with piece_context, read it whole and name its functions with propose_names. When it says that the program does not suit this, loop: next_unnamed, function_context, propose_name. Propose only names the context supports; set confidence honestly. Registry and RTTI names are already filled in and outrank proposals. When gameplay traces are loaded, start from trace_leads instead: on a protected EXE the static context is thin and the traces are the main evidence. While the developer plays with the recorder running, the live_* tools find a value the player can change (ammo, health, money) with live_scan and catch the functions that write it with live_watch and live_hits: the quickest exact evidence for gameplay features. In an AI session (the developer started the recording with -AiSession) you see the game with live_screenshot, read the growing trace with live_trace and end with live_end; when live_play is listed you also play it yourself: look first, put a marker before each action, look again, then check the trace. The developer can hold your input at any time; when a play reports it is waiting, ask them.",
     })
 }
 
@@ -1212,7 +1231,8 @@ fn tool_list(traces: bool, include_promote: bool, free_play: bool) -> Value {
         "description": "Validate a play script before the developer replays it into the game while recording. Steps (exactly one action each): wait_ms; press (key or A+B combo, optional ms, default 80); hold (key, ms required); mouse_move [dx,dy]; click left|right; marker (label written to the trace as a script event); repeat N with steps. Keys: W, SPACE, SHIFT, CTRL, E, F5, MOUSE_LEFT... Plan experiments as marker + action + quiet wait, repeated 5-10 times, so trace_around can average them.",
         "inputSchema": { "type": "object", "properties": { "script": { "type": "object", "description": "{\"name\":\"jump\",\"steps\":[{\"wait_ms\":3000},{\"repeat\":8,\"steps\":[{\"marker\":\"jump\"},{\"press\":\"SPACE\"},{\"wait_ms\":2000}]}]}" } }, "required": ["script"] }
     });
-    if let Some(a) = tools.as_array_mut() {
+    if let (Some(a), Value::Array(b)) = (tools.as_array_mut(), pieces::tools(&rva, &limit)) {
+        a.extend(b);
         a.push(check);
     }
     if let (Some(a), Value::Array(b)) = (tools.as_array_mut(), live::tools(include_promote)) {

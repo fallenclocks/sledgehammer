@@ -57,6 +57,16 @@ pub(super) struct Record {
     pub groups: Vec<Group>,
 }
 
+impl Record {
+    /// The name of the group of sections at `rva`.
+    pub fn group_at(&self, rva: u32) -> Option<&str> {
+        self.groups
+            .iter()
+            .find(|g| rva.checked_sub(g.start).is_some_and(|d| d < g.size))
+            .map(|g| g.name.as_str())
+    }
+}
+
 fn u32_at(data: &[u8], at: usize) -> Option<u32> {
     let bytes = data.get(at..at.checked_add(4)?)?;
     Some(u32::from_le_bytes(bytes.try_into().ok()?))
