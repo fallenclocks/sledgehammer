@@ -627,7 +627,9 @@ fn names(functions: &[Function], book: &NameBook) -> (Vec<String>, Vec<String>) 
     let (mut classes, mut names) = (BTreeMap::<&str, usize>::new(), Vec::new());
     for record in functions.iter().filter_map(|f| book.get(Rva(f.start))) {
         let name = record.display();
-        if let Some((class, _)) = record.name.rsplit_once("::vf") {
+        let class = record.name.rsplit_once("::vf").map(|(class, _)| class);
+        // `?$` is a template, nearly always one of the standard library.
+        if let Some(class) = class.filter(|c| !c.starts_with("?$")) {
             *classes.entry(class).or_default() += 1;
         }
         if !is_placeholder_name(name) && names.len() < ON_A_LINE {
