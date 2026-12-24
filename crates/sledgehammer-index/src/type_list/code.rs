@@ -51,6 +51,14 @@ pub(super) struct List {
     pub entries: Vec<Entry>,
 }
 
+/// What a call goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum GoesTo {
+    Function(u32),
+    /// The function behind this offset of a class table.
+    Slot(i64),
+}
+
 /// Calls with the number that each hands over.
 type Run = Vec<(u32, i64)>;
 /// The function that is called, and the argument that rises.
@@ -58,7 +66,7 @@ type Way = (u32, usize);
 /// Which of the first arguments are null, known or not known.
 type Pattern = [u8; 4];
 /// A call's target, the argument that is a record, and another argument.
-pub(super) type Role = (Target, usize, usize);
+pub(super) type Role = (GoesTo, usize, usize);
 /// The same for a size. The function is known by its address.
 type SizeRole = (u32, usize, usize);
 
@@ -241,11 +249,10 @@ impl<'a> Reader<'a> {
 
     /// What a call goes to, when that can be told. A call through a class table is known by its
     /// slot.
-    pub fn goes_to(&self, call: &Call) -> Option<Target> {
+    pub fn goes_to(&self, call: &Call) -> Option<GoesTo> {
         match call.target {
-            Target::Direct(_) => self.target(call).map(Target::Direct),
-            Target::Virtual { .. } => Some(call.target),
-            Target::Pointer | Target::Unknown => None,
+            Target::Direct(_) => self.target(call).map(GoesTo::Function),
+            _ => call.slot.map(GoesTo::Slot),
         }
     }
 
@@ -653,7 +660,7 @@ impl<'a> Reader<'a> {
                     for n in (0..FOLLOWED).filter(|&n| n != place) {
                         let argument = f.argument(call, n);
                         let size = f.constant(argument).filter(|&v| self.is_size(code, v));
-                        if let (Some(size), Target::Direct(to)) = (size, goes_to) {
+                        if let (Some(size), GoesTo::Function(to)) = (size, goes_to) {
                             let sizes = sizes.entry((to, place, n)).or_default();
                             sizes.push((size, farthest, record));
                         }

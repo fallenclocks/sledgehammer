@@ -120,6 +120,8 @@ const NOT_KNOWN: u16 = u16::MAX;
 pub(crate) struct Call {
     pub at: u32,
     pub target: Target,
+    /// Offset of the pointer that the call goes through, in a class table or any other place.
+    pub slot: Option<i64>,
     /// Positions in [`Facts::places`].
     arguments: [u16; FOLLOWED],
     /// The call takes the place of the return.
@@ -891,15 +893,19 @@ impl<'p, 'a> Walker<'p, 'a> {
     ) {
         let at = i.ip() as u32;
         if let Some(notes) = notes {
-            let target = if i.op0_kind() == OpKind::NearBranch64 {
-                Target::Direct(i.near_branch64() as u32)
+            let (target, slot) = if i.op0_kind() == OpKind::NearBranch64 {
+                (Target::Direct(i.near_branch64() as u32), None)
             } else {
                 let function = match (memory, general(i.op_register(0))) {
                     (Some(address), _) => self.load(state, address, 8),
                     (None, Some(g)) => state.general[g],
                     _ => self.terms.unknown(),
                 };
-                self.target(function, notes)
+                let slot = match self.terms.get(function) {
+                    Expr::Load(_, slot, 8) => Some(slot),
+                    _ => None,
+                };
+                (self.target(function, notes), slot)
             };
             let arguments = std::array::from_fn(|n| {
                 let value = match (ARGUMENTS.get(n), self.terms.get(state.general[RSP])) {
@@ -918,6 +924,7 @@ impl<'p, 'a> Walker<'p, 'a> {
                 Call {
                     at,
                     target,
+                    slot,
                     arguments,
                     last,
                 },
