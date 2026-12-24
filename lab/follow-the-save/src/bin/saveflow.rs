@@ -8,6 +8,8 @@ use std::io::Write;
 mod registry;
 #[path = "../names.rs"]
 mod names;
+#[path = "../members.rs"]
+mod members;
 
 pub struct Snap { map: memmap2::Mmap, regions: Vec<Region>, off: Vec<usize>, mods: Vec<u64>, gs: u64 }
 impl Source for Snap {
@@ -158,8 +160,9 @@ fn main() {
         "blind" => blind(&w, get("--out").as_deref().unwrap_or("/dev/stdout"), get("--budget").map_or(400_000, |b| b.parse().unwrap()), get("--skip").map_or(String::new(), |x| x)),
         "types" => types(&w, &get("--new").expect("--new out.json of classes-without-rtti"), &get("--base").expect("--base base.json")),
         "registry" => {
-            let r = registry::Registry::read(&w, &all("--tables")); r.save(&get("--out").expect("--out registry.json, a private file"));
-            if let Some(saved) = get("--saved") { names::names(&w, &r, &saved, &std::fs::read(get("--look").expect("--look <unpacked save>")).unwrap(), get("--nodes").as_deref(), get("--tags").as_deref(), &get("--named").expect("--named names.txt, a private file")) }
+            let save = get("--look").map_or(vec![], |p| std::fs::read(p).unwrap()); let r = registry::Registry::read(&w, &all("--tables"), &save); r.save(&get("--out").expect("--out registry.json, a private file"));
+            let members = members::members(&w, &r); if let Some(o) = get("--members") { std::fs::write(o, members.iter().map(|m| format!("{}\t{}\t{:x?}\t{:x}\t{}\t{}\t{}\n", r.kind_name(m.ty), m.name, m.way, m.at, m.len, u8::from(m.same), m.objects)).collect::<String>()).unwrap() }
+            if let Some(saved) = get("--saved") { names::names(&w, &r, &saved, &save, get("--nodes").as_deref(), get("--tags").as_deref(), &members, &get("--named").expect("--named names.txt, a private file")) }
         },
         c => panic!("{c}?"),
     }

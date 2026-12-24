@@ -7,6 +7,7 @@ use std::io::Write;
 use sledgehammer_emu::flow::label;
 use sledgehammer_emu::frozen::World;
 
+use crate::members::Member;
 use crate::registry::Registry;
 
 const DEEP: u32 = 8;
@@ -16,7 +17,7 @@ const TOP: u32 = u32::MAX;
 /// A stretch of memory with one meaning: `step` says how it belongs to `up`, another stretch or an object.
 struct Part { start: u64, len: u32, up: u32, step: Step, leaf: bool }
 #[derive(Clone, Copy)]
-enum Step { Object(u64), Field(u64, u16), Element(u32) }
+enum Step { Object(u64), Field(u64, u16), Element(u32), /** A member that a function of this name reads. */ Member(u32) }
 
 /// Where the elements of a list stand.
 enum Held { No, Inside(u64), Elsewhere }
@@ -26,16 +27,16 @@ fn held(name: &str) -> Held {
     n.and_then(|n| n.0.parse().ok()).map_or(Held::No, Held::Inside)
 }
 
-struct Map<'a, 'w> { w: &'a World<'w>, r: &'a Registry, parts: Vec<Part>, /** Addresses to name, sorted; parts without any of them are dropped. None keeps all. */ cells: Option<&'a [u64]>, /** Pointer to the values kept apart. */ holder: Option<u64>, lists: usize, seen: usize }
+struct Map<'a, 'w> { w: &'a World<'w>, r: &'a Registry, parts: Vec<Part>, /** Addresses to name, sorted; parts without any of them are dropped. None keeps all. */ cells: Option<&'a [u64]>, /** Pointer to the values kept apart. */ holder: Option<u64>, members: &'a [Member], lists: usize, seen: usize }
 
 impl<'a, 'w> Map<'a, 'w> {
-    fn new(w: &'a World<'w>, r: &'a Registry, cells: Option<&'a [u64]>, holder: Option<u64>) -> Self { Self { w, r, parts: vec![], cells, holder, lists: 0, seen: 0 } }
-    fn size(&self, kind: u64) -> Option<u32> { self.r.types.get(&kind).map(|t| t.size).filter(|s| *s > 0).or_else(|| self.r.kinds.get(&kind).and_then(|k| k.size)) }
+    fn new(w: &'a World<'w>, r: &'a Registry, cells: Option<&'a [u64]>, holder: Option<u64>, members: &'a [Member]) -> Self { Self { w, r, parts: vec![], cells, holder, members, lists: 0, seen: 0 } }
+    fn size(&self, kind: u64) -> Option<u32> { self.r.size(kind) }
     fn wanted(&self, start: u64, len: u32) -> bool { self.cells.is_none_or(|c| c.get(c.partition_point(|a| *a < start)).is_some_and(|a| *a < start + u64::from(len))) }
     /// Adds a part and what is inside it; without a wanted cell all of it is taken back.
     fn part(&mut self, start: u64, len: u32, up: u32, step: Step, inside: impl FnOnce(&mut Self, u32) -> bool) -> bool {
         let i = self.parts.len(); self.parts.push(Part { start, len, up, step, leaf: false }); self.seen += 1;
-        let below = inside(self, i as u32); let own = !below && self.wanted(start, len); if below || own { self.parts[i].leaf = own || self.parts.len() == i + 1; } else { self.parts.truncate(i) } below || own
+        let below = inside(self, i as u32); let own = (self.cells.is_some() || !below) && self.wanted(start, len); if below || own { self.parts[i].leaf = own; } else { self.parts.truncate(i) } below || own
     }
     /// Lays out one value of `kind` at `at`; `room` is the most it can take.
     fn value(&mut self, at: u64, kind: u64, room: u32, up: u32, step: Step, deep: u32) -> bool {
@@ -64,12 +65,13 @@ impl<'a, 'w> Map<'a, 'w> {
         }
         any
     }
-    fn object(&mut self, at: u64, ty: u64) { let r = self.r; let a = self.holder.filter(|_| has_apart(r, ty)).and_then(|h| self.w.u64(at + h)).unwrap_or(0); self.part(at, r.types.get(&ty).map_or(0, |t| t.size), TOP, Step::Object(ty), |m, i| m.fields(at, a, ty, i, 0)); }
+    fn object(&mut self, at: u64, ty: u64, of: &HashMap<u64, Vec<u32>>) { let r = self.r; let w = self.w; let a = self.holder.filter(|_| has_apart(r, ty)).and_then(|h| self.w.u64(at + h)).unwrap_or(0); self.part(at, r.types.get(&ty).map_or(0, |t| t.size), TOP, Step::Object(ty), |m, i| { let mut any = m.fields(at, a, ty, i, 0);
+        for k in of.get(&ty).into_iter().flatten() { let x = &m.members[*k as usize]; if let Some(p) = x.way.iter().try_fold(at, |p, s| w.u64(p + s).filter(|p| *p > 0x10000)) { any |= m.part(p + x.at, x.len, i, Step::Member(*k), |_, _| false) } } any }); }
     /// The path below the object, and the object's type.
     fn name(&self, mut i: u32) -> (u64, String) {
         let mut steps = vec![]; loop { let p = &self.parts[i as usize]; steps.push(p.step); if p.up == TOP { break } i = p.up }
         let mut s = String::new(); let mut ty = 0;
-        for x in steps.iter().rev() { match x { Step::Object(t) => ty = *t, Step::Field(t, k) => { if !s.is_empty() { s.push('.') } s += &self.r.types[t].fields[*k as usize].name } Step::Element(k) => s += &format!("[{k}]") } }
+        for x in steps.iter().rev() { match x { Step::Object(t) => ty = *t, Step::Field(t, k) => { if !s.is_empty() { s.push('.') } s += &self.r.types[t].fields[*k as usize].name } Step::Element(k) => s += &format!("[{k}]"), Step::Member(k) => { let m = &self.members[*k as usize]; if !m.same { s += "~" } s += &m.name; s += "()" } } }
         (ty, s)
     }
 }
@@ -100,11 +102,21 @@ fn live(w: &World<'_>, r: &Registry, tags: &[Tag], save: &[u8], holder: Option<u
     for (n, v) in &of { for at in v { let size = r.types.get(&ty_of[at]).map_or(0, |t| t.size).min(0x400); let mut b = vec![0; size as usize]; if !w.source().read(*at, &mut b) { continue }
         for (i, x) in b.chunks_exact(8).enumerate() { let x = u64::from_le_bytes(x.try_into().unwrap()); if ids.contains(&x) { let e = by_id.entry((n, x)).or_default(); if !e.contains(at) { e.push(*at) } *stands.entry(i as u64 * 8).or_default() += 1; } } } }
     println!("records of the save with named fields: {}, of {} classes; {} of the classes have live objects ({}); places where a record's number stands in one: {:x?}", records.len(), classes.len(), of.len(), of.values().map(Vec::len).sum::<usize>(), stands.iter().map(|(a, n)| (*n, *a)).rev().take(6).collect::<Vec<_>>());
-    let layout = |at: u64| -> HashMap<String, (u64, u32)> { let mut m = Map::new(w, r, None, holder); m.object(at, ty_of[&at]); (0..m.parts.len()).filter(|i| m.parts[*i].leaf).map(|i| (m.name(i as u32).1, (m.parts[i].start, m.parts[i].len))).collect() };
+    // a table in memory may lead from the number to the object: a pointer to it near the number, always at the same distance
+    let class_of: HashMap<u64, &str> = tags.iter().map(|t| (t.id, t.class.as_str())).collect(); let mut near: BTreeMap<i64, HashMap<u64, u64>> = BTreeMap::new(); let mut b = vec![0u8; (1 << 20) + 128];
+    for g in w.source().regions().iter().filter(|g| g.writable) { let mut at = g.start; while at < g.start + g.len {
+        let n = (g.start + g.len - at).min(b.len() as u64) as usize; if w.source().read(at, &mut b[..n]) { let q = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+            for i in 0..n / 8 { let x = q(i); if x > 0xFFFF && ids.contains(&x) { for d in -8..=8i64 { let j = i as i64 + d; if d == 0 || j < 0 || j as usize >= n / 8 { continue } let p = q(j as usize); if ty_of.get(&p).is_some_and(|t| class_of.get(&x) == Some(&r.kind_name(*t))) { near.entry(d * 8).or_default().insert(x, p); } } } } }
+        at += 1 << 20;
+    } }
+    let mut best: Vec<(usize, i64)> = near.iter().map(|(d, m)| (m.len(), *d)).collect(); best.sort_unstable(); best.reverse();
+    println!("numbers with a pointer to a live object of the record's class near them (how many numbers, distance): {:?}", best.iter().take(6).collect::<Vec<_>>());
+    if let Some((_, d)) = best.first() { for (x, p) in &near[d] { by_id.entry((class_of[x], *x)).or_insert_with(|| vec![*p]); } }
+    let layout = |at: u64| -> HashMap<String, (u64, u32)> { let mut m = Map::new(w, r, None, holder, &[]); m.object(at, ty_of[&at], &HashMap::new()); (0..m.parts.len()).filter(|i| m.parts[*i].leaf).map(|i| (m.name(i as u32).1, (m.parts[i].start, m.parts[i].len))).collect() };
     let mut c = [0usize; 4]; let mut n = [[0usize; 3]; 2]; // [its own object, another]: [same, different, no such field or another length]
     for t in records.values() {
         let class = t[0].class.as_str(); let Some(v) = of.get(class) else { c[0] += 1; continue }; let Some(own) = by_id.get(&(class, t[0].id)) else { c[1] += 1; continue }; if own.len() > 1 { c[3] += 1 } else { c[2] += 1 }
-        let other = v.iter().find(|a| !own.contains(a)); 
+        let other = v.iter().find(|a| !own.contains(a));
         for (k, at) in [Some(&own[0]), other].into_iter().enumerate() { let Some(at) = at else { continue }; let l = layout(*at);
             for x in t { let mut b = vec![0; x.len]; match l.get(&x.path) { Some((a, len)) if *len as usize == x.len && w.source().read(*a, &mut b) => { let same = b == save[x.offset..x.offset + x.len]; n[k][usize::from(!same)] += 1; if k == 0 { writeln!(out, "L\t{}\t{}\t{a:x}\t{}\t{class}.{}", x.offset, x.len, u8::from(same), x.path).unwrap() } } _ => n[k][2] += 1 } } }
     }
@@ -115,7 +127,7 @@ fn live(w: &World<'_>, r: &Registry, tags: &[Tag], save: &[u8], holder: Option<u
 #[derive(Clone, Copy, PartialEq)]
 enum Is { Nothing, Place, Object(u64), Name(u32), ListName }
 
-pub fn names(w: &World<'_>, r: &Registry, saved: &str, save: &[u8], nodes: Option<&str>, own: Option<&str>, out: &str) {
+pub fn names(w: &World<'_>, r: &Registry, saved: &str, save: &[u8], nodes: Option<&str>, own: Option<&str>, members: &[Member], out: &str) {
     let t0 = std::time::Instant::now(); let holder = holder(w, r); let mut f = std::io::BufWriter::new(std::fs::File::create(out).unwrap());
     // the traced save: a label per byte, and the places behind each label
     let text = std::fs::read_to_string(saved).unwrap(); let mut lines = text.lines(); let mut labels: Vec<u64> = vec![0; save.len()]; let mut sets: HashMap<u64, Vec<u64>> = HashMap::new(); let hx = |s: &str| u64::from_str_radix(s, 16).unwrap();
@@ -125,7 +137,8 @@ pub fn names(w: &World<'_>, r: &Registry, saved: &str, save: &[u8], nodes: Optio
     }
     let from = |l: u64| -> Vec<u64> { let v = if l == 0 || l == label::MANY { vec![] } else if l & label::SET != 0 { sets.get(&l).cloned().unwrap_or_default() } else { vec![l] }; v.into_iter().filter(|a| a & label::VIA == 0).collect() };
     let used: HashSet<u64> = labels.iter().copied().collect(); let mut cells: Vec<u64> = used.iter().flat_map(|l| from(*l)).collect(); cells.sort_unstable(); cells.dedup();
-    let mut m = Map::new(w, r, Some(&cells), holder); for (at, ty) in &r.objects { m.object(*at, *ty) }
+    let mut m = Map::new(w, r, Some(&cells), holder, members); let mut of: HashMap<u64, Vec<u32>> = HashMap::new(); for t in r.types.keys() { let line = r.line(*t); let v: Vec<u32> = members.iter().enumerate().filter(|m| line.contains(&m.1.ty)).map(|m| m.0 as u32).collect(); if !v.is_empty() { of.insert(*t, v); } }
+    for (at, ty) in &r.objects { m.object(*at, *ty, &of) }
     let mut leaves: Vec<u32> = (0..m.parts.len() as u32).filter(|i| m.parts[*i as usize].leaf && m.parts[*i as usize].up != TOP).collect(); leaves.sort_unstable_by_key(|i| (m.parts[*i as usize].start, m.parts[*i as usize].len)); let starts: Vec<u64> = leaves.iter().map(|i| m.parts[*i as usize].start).collect();
     let mut whole: Vec<(u64, u64, u64)> = r.objects.iter().filter_map(|(a, ty)| r.types.get(ty).filter(|t| t.size > 0).map(|t| (*a, a + u64::from(t.size), *ty))).collect(); whole.sort_unstable();
     println!("{} objects laid out, {} values, {} lists followed; {} places to name; {:?}", r.objects.len(), m.seen, m.lists, cells.len(), t0.elapsed());
@@ -159,7 +172,10 @@ pub fn names(w: &World<'_>, r: &Registry, saved: &str, save: &[u8], nodes: Optio
     let row = |name: &str, a: usize, n: usize| { let mut c = [0usize; 7]; for k in a..a + n { let x = match is[k].0 { Is::Name(_) => 0, _ if tag[k] != 0 => 1, Is::ListName => 2, Is::Object(_) => 3, Is::Place => 4, Is::Nothing => 5 }; c[x] += 1 } let p = |k: usize| 100.0 * c[k] as f64 / n.max(1) as f64;
         println!("  {name:32} {n:9} bytes: live field {:5.1}%, named by the save {:5.1}%, a name itself {:5.1}%, type and offset {:5.1}%, only the place {:5.1}%, nothing {:5.1}%; {} names in it", p(0), p(1), p(2), p(3), p(4), p(5), written.range(a..a + n).count()) };
     row("all", 0, save.len());
-    if let Some(p) = nodes { let v: serde_json::Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap(); let v = v.as_array().or_else(|| v["nodes"].as_array()).expect("a list of nodes"); let mut v: Vec<_> = v.iter().map(|n| (n["size"].as_u64().unwrap() as usize, n["offset"].as_u64().unwrap() as usize, n["name"].as_str().unwrap_or("").to_string())).collect(); v.sort_unstable(); v.reverse(); for (n, a, name) in v.iter().take(40) { row(name, *a, *n) } }
+    if let Some(p) = nodes { let v: serde_json::Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap(); let v = v.as_array().or_else(|| v["nodes"].as_array()).expect("a list of nodes"); let mut v: Vec<_> = v.iter().filter_map(|n| Some((n["size"].as_u64()? as usize, n["offset"].as_u64()? as usize, n["name"].as_str().unwrap_or("").to_string()))).collect(); if v.is_empty() { println!("  no nodes in that file: it needs a list of objects with name, offset, size") } v.sort_unstable(); v.reverse(); for (n, a, name) in v.iter().take(40) { row(name, *a, *n) } }
+    let mut of_type: HashMap<u64, (usize, HashSet<u64>)> = HashMap::new(); for (i, x) in is.iter().enumerate() { if let (Is::Object(o), 0) = (x.0, tag[i]) { let e = of_type.entry(o).or_default(); e.0 += 1; e.1.insert(object(x.1).unwrap().1); } }
+    let mut v: Vec<_> = of_type.iter().map(|(t, (n, at))| (*n, at.len(), *t)).collect(); v.sort_unstable(); v.reverse(); let known = v.iter().filter(|x| r.line(x.2).iter().any(|t| !r.types[t].fields.is_empty())).count();
+    println!("bytes with only type and offset come from {} types, {known} of them with fields of their own; the 12 largest (bytes, offsets, size of the type): {:x?}", v.len(), v.iter().take(12).map(|x| (x.0, x.1, r.types[&x.2].size)).collect::<Vec<_>>()); for (n, at, t) in &v { writeln!(f, "T\t{n}\t{at}\t{}", r.kind_name(*t)).unwrap() }
     println!("{} types give at least one named byte; {:?}", per_type.len(), t0.elapsed());
     if !tags.is_empty() { live(w, r, &tags, save, holder, &mut f); println!("{:?}", t0.elapsed()) }
 }

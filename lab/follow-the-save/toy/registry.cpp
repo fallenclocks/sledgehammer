@@ -14,18 +14,27 @@ static u64 intern(const char* s) { static std::vector<char*> pool; char* p = (ch
 struct Kind { virtual u64 name() { return n; } virtual u32 bytes() { return size; } u64 pad = 0, n = 0; u32 size = 0; };
 template <class T> struct List { T* a = nullptr; u32 room = 0, count = 0; void add(T x) { if (count == room) { room = room ? room * 2 : 4; a = (T*)realloc(a, room * sizeof(T)); } a[count++] = x; } };
 struct Type; struct Field { Kind* kind; u64 name, group; Type* owner; u32 place, more; u64 flags; };
-struct Type : Kind { Type* parent = nullptr; List<Field*> fields; u32 total = 0; };
+struct Function { virtual void run() {} u64 pad = 0, full, name; Field* result; List<Field*> given, inside; u32 number, flags; u64 more[8] = {}; Type* owner; };
+struct Type : Kind { Type* parent = nullptr; List<Field*> fields; List<Function*> functions; u32 total = 0; };
 struct Elements : Kind { Type* inner = nullptr; u32 fixed = 0; };
 struct Object { virtual Type* type() = 0; virtual Type* real() { return type(); } virtual ~Object() {} };
 static Kind U32, F32, B8; struct Part { u32 id; float worth; };
 struct Thing : Object { static Type T; u32 serial = 0; float x = 0, y = 0; Type* type() override { return &T; } };
-struct Fighter : Thing { static Type T; float health = 0; u32 level = 0; bool alive = true; List<Part> bag; Type* type() override { return &T; } };
+struct Lungs { u64 other[3]; float breath; u32 most; };
+// `armor`, `kills` and the lungs are saved, but they are not on the list of fields. Only functions that scripts can call tell what they are.
+struct Fighter : Thing { static Type T; float health = 0; u32 level = 0; bool alive = true; List<Part> bag; u32 armor = 0; uint8_t marks = 0; Lungs* lungs = nullptr; u32 kills = 0; Type* type() override { return &T; } };
 struct Door : Thing { static Type T; bool open = false; u32 lock = 0; Type* type() override { return &T; } };
 // A class made by a script: the object has the table of `Script`, its real type stands in it, and its values lie in a block of their own.
 struct Script : Thing { static Type T; Type* mine = &T; char* block = nullptr; Type* type() override { return &T; } Type* real() override { return mine; } };
 Type Thing::T, Fighter::T, Door::T, Script::T; static Type Lamp, Radio; static Type PartType; static Elements PartList, PartPair;
 static void field(Type& t, Kind& k, const char* n, u32 at, bool apart = false) { t.fields.add(new Field{&k, intern(n), intern("saved"), &t, at, 0, apart ? 33u : 1u}); }
 static void type(Type& t, const char* n, Type* up, u32 size) { t.n = intern(n); t.parent = up; t.total = size; }
+struct Frame { const uint8_t* code; void* vars; void* params; }; typedef void (*Native)(Object*, Frame*, void*, long long);
+#define GETTER(name, kind, value) static void name(Object* o, Frame* f, void* out, long long) { f->code++; auto* me = (Fighter*)o; (void)me; kind v = value; if (out) *(kind*)out = v; }
+GETTER(getArmor, u32, me->armor) GETTER(getKills, u32, me->kills) GETTER(getBreath, float, me->lungs->breath) GETTER(getMost, u32, me->lungs->most) GETTER(isMarked, bool, me->marks & 4) GETTER(getHealthShare, float, me->health / 100) GETTER(getSeven, u32, 7)
+static void setArmor(Object* o, Frame* f, void*, long long) { f->code++; ((Fighter*)o)->armor = 5; }
+static Native volatile natives[64];
+static void function(Type& t, const char* n, Kind* result, u32 number, bool given = false) { auto* f = new Function; f->full = intern((std::string(n) + ";").c_str()); f->name = intern(n); f->result = result ? new Field{result, 0, 0, nullptr, 0, 0, 0} : nullptr; if (given) f->given.add(new Field{&U32, intern("amount"), 0, nullptr, 0, 0, 0}); f->number = number; f->flags = 1; f->owner = &t; t.functions.add(f); }
 struct Out { char* a = (char*)malloc(1 << 20); size_t n = 0; void put(const void* p, size_t k) { memcpy(a + n, p, k); n += k; } };
 static void save(Out& o, Type* t, char* object, char* block, const std::string& path, bool say) {
     if (t->parent) save(o, t->parent, object, block, path, say);
@@ -45,13 +54,16 @@ int main(int argc, char** argv) {
     type(Door::T, "gameDoor", &Thing::T, sizeof(Door)); field(Door::T, B8, "open", off(&d0, &d0.open)); field(Door::T, U32, "lock", off(&d0, &d0.lock));
     type(Script::T, "gameScript", &Thing::T, sizeof(Script)); type(Lamp, "Lamp", &Script::T, sizeof(Script)); type(Radio, "Radio", &Lamp, sizeof(Script));
     field(Lamp, B8, "lit", 0, true); field(Lamp, F32, "bright", 4, true); field(Lamp, PartPair, "bulbs", 8, true); for (u32 i = 0; i < 30; i++) field(Radio, U32, strdup(("station" + std::to_string(i)).c_str()), 24 + i * 4, true);
-    std::vector<Object*> all; for (u32 i = 0; i < 60; i++) { Thing* t; if (i % 3) { auto* f = new Fighter; f->health = 40.5f + i; f->level = 3 + i; for (u32 k = 0; k < i % 5; k++) f->bag.add(Part{1000 + i * 10 + k, 1.25f * k + i}); t = f; } else { auto* d = new Door; d->lock = 7000 + i; d->open = i % 2; t = d; } if (i % 5 == 4) { delete t; auto* s = new Script; s->mine = i % 2 ? &Lamp : &Radio; s->block = (char*)calloc(1, 160); s->block[0] = i % 3 == 0; *(float*)(s->block + 4) = i * 0.75f; for (u32 k = 0; k < 2; k++) *(Part*)(s->block + 8 + k * 8) = Part{90000 + i * 2 + k, 3.5f + i}; for (u32 k = 0; k < 30; k++) *(u32*)(s->block + 24 + k * 4) = i * 1000 + k; t = s; }
+    { Native all[] = { getSeven, getArmor, setArmor, getKills, getBreath, getMost, isMarked, getHealthShare, getSeven, getSeven, setArmor }; u32 n = 1; for (auto f : all) natives[n++] = f; }
+    function(Fighter::T, "GetArmor", &U32, 2); function(Fighter::T, "SetArmor", nullptr, 3, true); function(Fighter::T, "GetKills", &U32, 4); function(Fighter::T, "GetBreath", &F32, 5); function(Fighter::T, "GetMostBreath", &U32, 6); function(Fighter::T, "IsMarked", &B8, 7); function(Fighter::T, "GetHealthShare", &F32, 8);
+    function(Thing::T, "GetSeven", &U32, 1); function(Door::T, "GetLuck", &U32, 9); function(Door::T, "GetRank", &U32, 10); function(Door::T, "Slam", nullptr, 11);
+    std::vector<Object*> all; for (u32 i = 0; i < 60; i++) { Thing* t; if (i % 3) { auto* f = new Fighter; f->health = 40.5f + i; f->level = 3 + i; f->armor = 40 + i; f->marks = i; f->kills = i * 7; f->lungs = new Lungs{{1, 2, 3}, 9.5f + i, 20 + i}; for (u32 k = 0; k < i % 5; k++) f->bag.add(Part{1000 + i * 10 + k, 1.25f * k + i}); t = f; } else { auto* d = new Door; d->lock = 7000 + i; d->open = i % 2; t = d; } if (i % 5 == 4) { delete t; auto* s = new Script; s->mine = i % 2 ? &Lamp : &Radio; s->block = (char*)calloc(1, 160); s->block[0] = i % 3 == 0; *(float*)(s->block + 4) = i * 0.75f; for (u32 k = 0; k < 2; k++) *(Part*)(s->block + 8 + k * 8) = Part{90000 + i * 2 + k, 3.5f + i}; for (u32 k = 0; k < 30; k++) *(u32*)(s->block + 24 + k * 4) = i * 1000 + k; t = s; }
         t->serial = 500000 + i; t->x = i * 2.5f; t->y = -1.0f * i; all.push_back(t); }
     std::string dir = argc > 1 ? argv[1] : "regsaves"; _mkdir(dir.c_str());
     for (int round = 0; round < 12; round++) {
         Sleep(3000); for (auto* o : all) ((Thing*)o)->x += 0.5f;
         std::string slot = dir + "\\slot" + std::to_string(round); _mkdir(slot.c_str()); Out o;
-        for (size_t i = 0; i < all.size(); i++) { Type* t = all[i]->real(); auto* script = dynamic_cast<Script*>(all[i]); o.put(&t->n, 8); save(o, t, (char*)all[i], script ? script->block : nullptr, std::to_string(i), round == 0); }
+        for (size_t i = 0; i < all.size(); i++) { Type* t = all[i]->real(); if (auto* f = dynamic_cast<Fighter*>(all[i])) { o.put(&f->armor, 4); o.put(&f->marks, 1); o.put(&f->lungs->breath, 4); o.put(&f->lungs->most, 4); o.put(&f->kills, 4); if (!round) printf("M %p 4 GetArmor\nM %p 1 IsMarked\nM %p 4 GetBreath\nM %p 4 GetMostBreath\nM %p 4 GetKills\n", (void*)&f->armor, (void*)&f->marks, (void*)&f->lungs->breath, (void*)&f->lungs->most, (void*)&f->kills); } auto* script = dynamic_cast<Script*>(all[i]); o.put(&t->n, 8); save(o, t, (char*)all[i], script ? script->block : nullptr, std::to_string(i), round == 0); }
         FILE* w = fopen((slot + "\\save.dat").c_str(), "wb"); fwrite(o.a, 1, o.n, w); fclose(w); free(o.a); printf("saved %d\n", round); fflush(stdout);
     }
 }

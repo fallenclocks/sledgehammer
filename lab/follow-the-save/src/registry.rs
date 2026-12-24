@@ -25,6 +25,7 @@ pub struct Registry {
     pub hashes: HashMap<u64, String>,
     /// Every object in memory that knows its type, as (address, type).
     pub objects: Vec<(u64, u64)>,
+    pub layout: Layout,
 }
 
 fn fnv(s: &str) -> u64 { s.bytes().fold(0xCBF2_9CE4_8422_2325, |h, x| (h ^ u64::from(x)).wrapping_mul(0x100_0000_01B3)) }
@@ -36,23 +37,23 @@ fn plain_size(name: &str) -> Option<u32> {
 /// Runs a virtual function of an object, without arguments, and returns what it answers.
 fn call(w: &World<'_>, t: &mut Trace<'_>, object: u64, slot: u64) -> Option<u64> {
     let table = { let mut b = [0; 8]; t.space.read(object, &mut b).then(|| u64::from_le_bytes(b))? };
-    let f = w.u64(table + slot * 8).filter(|f| w.is_function(*f))?; let mut c = t.start(f, [object, 0, 0, 0]);
+    let f = w.u64(table + slot * 8).filter(|f| w.in_code(*f))?; let mut c = t.start(f, [object, 0, 0, 0]);
     (t.go(&mut c, 20_000, None, |_, _| {}) == End::Returned).then_some(c.gpr[0])
 }
 /// The same, when the answer is a record in the game's own memory.
 fn ask(w: &World<'_>, t: &mut Trace<'_>, object: u64, slot: u64) -> Option<u64> {
     call(w, t, object, slot).filter(|r| *r != object && r % 8 == 0 && w.region(*r).is_some_and(|x| x.writable) && !w.is_library(*r))
 }
-fn u32_at(w: &World<'_>, a: u64) -> Option<u32> { w.u64(a & !7).map(|v| (v >> (a % 8 * 8)) as u32) }
+pub fn u32_at(w: &World<'_>, a: u64) -> Option<u32> { w.u64(a & !7).map(|v| (v >> (a % 8 * 8)) as u32) }
 /// A list of pointers with its room and its length: address, two 32-bit numbers.
-fn list(w: &World<'_>, at: u64) -> Vec<u64> {
+pub fn list(w: &World<'_>, at: u64) -> Vec<u64> {
     let (Some(a), Some(n)) = (w.u64(at), w.u64(at + 8)) else { return vec![] }; let (room, count) = (n as u32, (n >> 32) as u32);
     if a == 0 || a % 8 != 0 || count == 0 || count > room || room > 20_000 { return vec![] }
     (0..u64::from(count)).map(|i| w.u64(a + i * 8).unwrap_or(0)).collect()
 }
 /// The place with the most votes; the first of them when several have as many.
-fn vote(places: impl Iterator<Item = u64>, count: impl Fn(u64) -> usize) -> (usize, u64) { places.map(|p| (count(p), std::cmp::Reverse(p))).max().map_or((0, 0), |v| (v.0, v.1.0)) }
-fn step8(to: u64) -> impl Iterator<Item = u64> { (0..to / 8).map(|i| i * 8) }
+pub fn vote(places: impl Iterator<Item = u64>, count: impl Fn(u64) -> usize) -> (usize, u64) { places.map(|p| (count(p), std::cmp::Reverse(p))).max().map_or((0, 0), |v| (v.0, v.1.0)) }
+pub fn step8(to: u64) -> impl Iterator<Item = u64> { (0..to / 8).map(|i| i * 8) }
 
 /// Every place in writable memory that starts with one of these class tables, as (address, table).
 fn objects(w: &World<'_>, tables: &BTreeMap<u64, u64>) -> Vec<(u64, u64)> {
@@ -66,12 +67,12 @@ fn objects(w: &World<'_>, tables: &BTreeMap<u64, u64>) -> Vec<(u64, u64)> {
 }
 
 /// Places of the parts in a type's record and in a field's.
-#[derive(Default, Debug)]
-struct Layout { parent: u64, fields: u64, kind: u64, back: u64 }
+#[derive(Default, Debug, Clone)]
+pub struct Layout { pub parent: u64, pub fields: u64, pub kind: u64, pub back: u64 }
 
 impl Registry {
     #[allow(clippy::too_many_lines)]
-    pub fn read(w: &World<'_>, lists: &[String]) -> Self {
+    pub fn read(w: &World<'_>, lists: &[String], save: &[u8]) -> Self {
         let t0 = std::time::Instant::now(); let mut all: Vec<u64> = lists.iter().flat_map(|l| table_list(l)).collect(); all.sort_unstable(); all.dedup();
         let mut t = Trace::new(w, false); let mut tables = BTreeMap::new(); let blank = w.scratch_at();
         for &table in &all { t.clear(); t.space.write(blank, &(w.base + table).to_le_bytes()); if let Some(r) = ask(w, &mut t, blank, 0) { tables.insert(table, r); } }
@@ -84,7 +85,7 @@ impl Registry {
         let Some(&(_, _, std::cmp::Reverse((at, back)))) = top.first() else { println!("no fields found"); return Self { tables, ..Self::default() } };
         let mut y = Layout { fields: at, back, ..Layout::default() };
         let elements_of = |r: u64| -> Vec<u64> { list(w, r + at).into_iter().filter(|e| w.u64(e + back) == Some(r)).collect() };
-        let is_kind = |p: u64| p > 0x10000 && p % 8 == 0 && w.region(p).is_some_and(|r| r.writable) && w.u64(p).and_then(|q| w.u64(q)).is_some_and(|f| w.is_function(f));
+        let is_kind = |p: u64| p > 0x10000 && p % 8 == 0 && w.region(p).is_some_and(|r| r.writable) && w.u64(p).and_then(|q| w.u64(q)).is_some_and(|f| w.in_code(f));
         y.parent = vote(step8(0x100), |p| records.iter().filter(|r| w.u64(**r + p).is_some_and(|x| x != **r && (records.contains(&x) || !elements_of(x).is_empty()))).count()).1;
         let some: Vec<u64> = records.iter().flat_map(|r| elements_of(*r)).collect();
         y.kind = vote(step8(0x40).filter(|p| *p != back), |p| some.iter().filter(|e| w.u64(**e + p).is_some_and(is_kind)).count()).1;
@@ -110,6 +111,10 @@ impl Registry {
             let (texts, n) = names_of(w, &mut wanted); hashes.extend(wanted.into_iter().filter_map(|(h, n)| n.map(|n| (h, n))));
             let named = |a: u64, p: u64| w.u64(a + p).is_some_and(|x| hashes.contains_key(&x)); let places = || step8(0x40).skip(1);
             let rn; let en; let kn; (rn, rname) = vote(places(), |p| records.iter().filter(|a| named(**a, p)).count()); (en, ename) = vote(places(), |p| elements.iter().filter(|a| named(**a, p)).count()); (kn, kname) = vote(places(), |p| kinds.iter().filter(|a| named(**a, p)).count());
+            // a type may have two names; the one that the save writes counts
+            let count = |p: u64| records.iter().filter(|a| named(**a, p)).count(); let places: Vec<u64> = places().filter(|p| count(*p) * 10 >= rn * 9).collect();
+            if places.len() > 1 && !save.is_empty() { let there: FastSet<u64> = (0..save.len().saturating_sub(7)).map(|i| u64::from_le_bytes(save[i..i + 8].try_into().unwrap())).filter(|v| hashes.contains_key(v)).collect();
+                let used: Vec<(usize, std::cmp::Reverse<u64>)> = places.iter().map(|p| (records.iter().filter(|a| w.u64(**a + p).is_some_and(|h| there.contains(&h))).count(), std::cmp::Reverse(*p))).collect(); if round == 0 { println!("types have {} names; so many of each stand in the save: {used:x?}", places.len()) } rname = used.iter().max().unwrap().1.0 }
             println!("round {round}: {texts} texts read, {n} numbers are the hash of one; named: {rn} of {} types, {en} of {} fields, {kn} of {} other kinds; {:?}", records.len(), elements.len(), kinds.len(), t0.elapsed());
             // a kind called `array:X` points to the kind called `X`
             let lists: Vec<(u64, u64)> = kinds.iter().filter_map(|k| w.u64(k + kname).and_then(|h| hashes.get(&h)).and_then(|n| n.split_once(':')).map(|(_, x)| (*k, fnv(x.rsplit(',').next().unwrap())))).collect();
@@ -128,18 +133,20 @@ impl Registry {
         println!("{} types, {} fields, {} other kinds; in a type: name +{rname:x}, size +{size:x}; in a field: name +{ename:x}, place +{place:x}; {y:x?}", records.len(), elements.len(), kinds.len());
         println!("{} fields lie past their object; mark of a value kept apart (such fields with it, all fields with it, bit): {bit:x?}", past.len());
         let text = |a: u64, p: u64| w.u64(a + p).and_then(|h| hashes.get(&h)).cloned().unwrap_or_default();
+        // plain kinds may keep their name in another place than lists and references
+        let kind_text = |k: u64| step8(0x40).skip(1).map(|p| if p == 8 { kname } else { p }).chain([8]).map(|p| text(k, p)).find(|t| !t.is_empty()).unwrap_or_default();
         // which virtual function of a kind tells its size: the one that is right for the plain ones
-        let plain: Vec<(u64, u64)> = kinds.iter().filter_map(|k| plain_size(&text(*k, kname)).map(|n| (*k, u64::from(n)))).collect(); t.clear();
+        let plain: Vec<(u64, u64)> = kinds.iter().filter_map(|k| plain_size(&kind_text(*k)).map(|n| (*k, u64::from(n)))).collect(); t.clear();
         let right: Vec<usize> = (0..24).map(|s| plain.iter().filter(|(k, n)| call(w, &mut t, *k, s).is_some_and(|v| v & 0xFFFF_FFFF == *n)).count()).collect(); let best = (0..24).max_by_key(|s| (right[*s], std::cmp::Reverse(*s))).unwrap();
         let sizes: BTreeMap<u64, u32> = if plain.len() > 2 && right[best] * 10 >= plain.len() * 9 { kinds.iter().filter_map(|k| call(w, &mut t, *k, best as u64).filter(|v| (1..1 << 20).contains(&(v & 0xFFFF_FFFF))).map(|v| (*k, v as u32))).collect() } else { BTreeMap::new() };
         println!("virtual function {best} of a kind tells the size: right for {} of {} plain ones, {} of {} kinds answer; {:?}", right[best], plain.len(), sizes.len(), kinds.len(), t0.elapsed());
         let apart = |e: u64| bit.is_some_and(|(_, _, b)| w.u64(e + b / 64 * 8).is_some_and(|v| v >> (b % 64) & 1 != 0));
         let types: BTreeMap<u64, Type> = fields.iter().map(|(r, l)| (*r, Type { name: text(*r, rname), parent: w.u64(r + y.parent).filter(|p| records.contains(p)).unwrap_or(0), size: u32_at(w, r + size).unwrap_or(0),
             fields: l.iter().map(|e| Field { name: text(*e, ename), place: u32_at(w, e + place).unwrap_or(0), kind: w.u64(e + y.kind).unwrap_or(0), apart: apart(*e) }).collect() })).collect();
-        let kinds: BTreeMap<u64, Kind> = kinds.iter().map(|k| { let name = text(*k, kname); (*k, Kind { size: sizes.get(k).copied().or_else(|| plain_size(&name)), inner: inner.filter(|_| name.contains(':') || name.starts_with('[')).and_then(|i| w.u64(k + i)).filter(|i| is_kind(*i)), name }) }).collect();
+        let kinds: BTreeMap<u64, Kind> = kinds.iter().map(|k| { let name = kind_text(*k); (*k, Kind { size: sizes.get(k).copied().or_else(|| plain_size(&name)), inner: inner.filter(|_| name.contains(':') || name.starts_with('[')).and_then(|i| w.u64(k + i)).filter(|i| is_kind(*i)), name }) }).collect();
         let mut by_name: HashMap<String, u64> = HashMap::new(); for (r, t) in &types { if !t.name.is_empty() { by_name.entry(t.name.clone()).or_insert(*r); } }
         let mut name_cells = HashMap::new(); for (r, l) in &fields { for (a, p) in l.iter().map(|e| (*e, ename)).chain([(*r, rname)]) { let n = text(a, p); if !n.is_empty() { name_cells.insert(a + p, n); } } }
-        Self { tables, types, kinds, by_name, name_cells, hashes, objects: placed }
+        Self { tables, types, kinds, by_name, name_cells, hashes, objects: placed, layout: y }
     }
     pub fn save(&self, path: &str) {
         let x = |a: u64| format!("{a:x}");
@@ -149,6 +156,7 @@ impl Registry {
             "kinds": self.kinds.iter().map(|(k, n)| (x(*k), serde_json::json!([n.name, n.size, n.inner.map(x)]))).collect::<serde_json::Map<_, _>>() });
         std::fs::write(path, serde_json::to_vec(&v).unwrap()).unwrap();
     }
+    pub fn size(&self, kind: u64) -> Option<u32> { self.types.get(&kind).map(|t| t.size).filter(|s| *s > 0).or_else(|| self.kinds.get(&kind).and_then(|k| k.size)) }
     pub fn kind_name(&self, k: u64) -> &str { self.types.get(&k).map(|t| t.name.as_str()).or_else(|| self.kinds.get(&k).map(|k| k.name.as_str())).unwrap_or("") }
     /// The type and its parents, the type first.
     pub fn line(&self, mut r: u64) -> Vec<u64> { let mut v = vec![]; while self.types.contains_key(&r) && !v.contains(&r) { v.push(r); r = self.types[&r].parent } v }
@@ -167,7 +175,7 @@ fn table_list(path: &str) -> Vec<u64> {
 }
 
 /// Reads every text in memory and keeps those whose FNV-1a hash is wanted. Returns how many texts there were and how many were wanted.
-fn names_of(w: &World<'_>, wanted: &mut HashMap<u64, Option<String>>) -> (usize, usize) {
+pub fn names_of(w: &World<'_>, wanted: &mut HashMap<u64, Option<String>>) -> (usize, usize) {
     use std::sync::{atomic::{AtomicUsize, Ordering}, Mutex};
     const PART: u64 = 1 << 20; const LONGEST: usize = 250;
     let parts: Vec<(u64, usize)> = w.source().regions().iter().flat_map(|r| (0..(r.len as u64).div_ceil(PART)).map(move |i| (r.start + i * PART, (r.len as u64 - i * PART).min(PART + LONGEST as u64) as usize))).collect();

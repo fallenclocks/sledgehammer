@@ -16,7 +16,9 @@ catch ... --entry <function> --take 0:1 --once copy when that function starts
 
 With `--saved saved.txt --look <unpacked save> --named names.txt [--nodes nodes.json] [--tags tags.tsv]` it then names the place behind every byte of the save, as `type.field[3].inner`, also inside structures, lists and the separate block that holds the values of scripted classes. `--tags` (from `py/tagged.py`) gives the names that a save writes itself. Then it also looks for the live object of every record, by class and number, and compares field by field; another object of the same class is the control. The names stay private; it prints counts.
 
-`toy/registry.cpp` is a stand-in for such a game. On it all 656 values get the right name.
+Many members are saved without being on the list of fields. Types that scripts can use also list functions, and `registry` runs each one that has no parameters on live objects in the copy: the bytes that `GetArmor` answers come from the member that holds the armor, also behind pointers. Such a member is named `type.GetArmor()`; `~` marks an answer that was worked out from the member. `--members out.txt` lists them.
+
+`toy/registry.cpp` is a stand-in for such a game. On it all 656 values on the list and all 160 that only a function names get the right name.
 
 **A right save does not prove a live value.** Many games pack a part of their state before the save job starts. The trace then ends at the packed copy: changing it changes the save, but not the game. `py/poke.py` cannot tell the two apart; the comparison with the live object can.
 
