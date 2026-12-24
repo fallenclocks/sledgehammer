@@ -102,6 +102,8 @@ Private offline projects (share only the report's counts.json):
   shrt-dump --shrt <table.shrt> [--out <dump.json>] [--json]
                                         show a .shrt table as JSON for review and diffs
                                         (invariants appear as hashes)
+  sqlite <game.exe> [--json]            SQLite inside a game: its version and where its
+                                        functions are, from the list it carries
   address-db --exe <game.exe> --out <db.json> [--runtime-out <rt.json>]
         [--domain <name>] [--json]
                                         build a clean-room universal address database
@@ -690,6 +692,10 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 a.json,
             )
         }
+        "sqlite" => {
+            need(1)?;
+            sqlite(&a.positional[0], a.json)
+        }
         "rtti" => {
             need(1)?;
             rtti(&a.positional[0], a.limit.unwrap_or(50), a.json)
@@ -1033,6 +1039,64 @@ fn find(path: &str, text: &str, limit: usize, json: bool) -> Result<ExitCode, St
             }
         }
         println!("{} strings contain \"{text}\"", hits.len());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Report of `sqlite`.
+#[derive(Serialize)]
+struct SqliteReport {
+    /// Source stamps of every SQLite library in the file.
+    sources: Vec<String>,
+    libraries: Vec<SqliteLibraryReport>,
+}
+
+#[derive(Serialize)]
+struct SqliteLibraryReport {
+    version: String,
+    table: String,
+    functions: std::collections::BTreeMap<&'static str, String>,
+}
+
+fn sqlite(path: &str, json: bool) -> Result<ExitCode, String> {
+    let bytes = read(path)?;
+    let img = image(path, &bytes)?;
+    let report = SqliteReport {
+        sources: sledgehammer_scan::sqlite_sources(&img),
+        libraries: sledgehammer_scan::find_sqlite(&img)
+            .iter()
+            .map(|library| SqliteLibraryReport {
+                version: library.version_text(),
+                table: format!("0x{:X}", library.table.0),
+                functions: library
+                    .functions()
+                    .map(|(name, rva)| (name, format!("0x{:X}", rva.0)))
+                    .collect(),
+            })
+            .collect(),
+    };
+    if json {
+        print(&report)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    for library in &report.libraries {
+        println!(
+            "SQLite {}: list of functions at {}",
+            library.version, library.table
+        );
+        for (name, rva) in &library.functions {
+            println!("  sqlite3_{name}  {rva}");
+        }
+    }
+    if report.libraries.is_empty() {
+        if report.sources.is_empty() {
+            println!("No SQLite in this file. It can be in one of the game's DLLs, or the file can be scrambled on disk.");
+        } else {
+            println!(
+                "SQLite is in this file (source of {}), but without its list of functions.",
+                report.sources.join(", ")
+            );
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

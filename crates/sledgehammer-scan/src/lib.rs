@@ -53,6 +53,7 @@ pub mod runtime_table;
 pub mod rva;
 pub mod shrt;
 pub mod sig;
+pub mod sqlite;
 pub mod x64;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -84,3 +85,4 @@ pub use rtti::{enumerate_classes, undecorate_type_name, RttiClass, RttiVtable};
 pub use runtime_table::{RuntimeEntry, RuntimeTable, RUNTIME_TABLE_SCHEMA};
 pub use rva::Rva;
 pub use sig::{RipOperand, Signature, MAX_FIELD_OFFSET};
+pub use sqlite::{find_sqlite, sqlite_sources, SqliteLibrary};

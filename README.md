@@ -82,6 +82,8 @@ Start with the [read-only investigation workflow](docs/INVESTIGATIONS.md), inclu
 
 [`goals watch marked`](docs/MARKED-SAVES.md) starts from a save file that you edited to hold unmistakable numbers. It finds them in the running game, watches the objects that hold them, and names the code as soon as a number changes. The same save finds the code again after a game update.
 
+[`sqlite`](docs/SQLITE.md) finds the SQLite library inside a game's program file, its version and its functions, with no signature: SQLite carries a list of its own functions whose order never changes.
+
 Use [differential discovery](docs/DIFFERENTIAL.md) to rank locations from labeled training sessions, [inspect structural evidence](docs/STRUCTURE.md) (including the opt-in managed Ghidra 12.2 + Temurin JDK 25 `toolchain`, bounded P-Code `decompile`, clean-room live structural metadata harvesting, two-build `struct-diff`, `rtti-targets`, and `object-graph`) and freeze a prediction for a fresh session. Import reflection and property schemas with [`read-reflection`](docs/READERS.md), synthesize orthogonal locators and structure-assisted repairs with `synth-locators` and `patch-diff` under [signature agreement rules](docs/AGREEMENT.md), compile stripped O(1) runtime tables with `compile-runtime`, and run the [framework acceptance suite](docs/INVESTIGATIONS.md#run-the-acceptance-suite) with the sibling Fable-EXT checkout and [controlled benchmark](docs/BENCHMARK.md). [Conflicting signatures](docs/AGREEMENT.md) block automatic migration.
 
 ```mermaid
