@@ -198,6 +198,30 @@ mod tests {
     }
 
     #[test]
+    fn sure_names_are_added_to_a_book_that_may_not_exist_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("names.json");
+        let path = path.to_str().unwrap();
+        let sha256 = "ab".repeat(32);
+        let name = |rva| SelfName {
+            function: Rva(rva),
+            name: format!("Unit::Heal{rva}"),
+            grade: Grade::Sure,
+            doubt: None,
+            file: None,
+            line: None,
+            contains: Vec::new(),
+        };
+        let offer =
+            |names: &[SelfName]| offer_to_book(path, &sha256, names.iter().map(SelfName::record));
+        assert_eq!(offer(&[name(1)]), Ok(1));
+        assert_eq!(offer(&[name(1), name(2)]), Ok(1));
+        assert_eq!(offer(&[]), Ok(0));
+        let other = offer_to_book(path, &"cd".repeat(32), []);
+        assert!(other.unwrap_err().contains("another EXE build"));
+    }
+
+    #[test]
     fn wrong_arguments_are_refused() {
         let run = |args: &[&str]| {
             let args: Vec<String> = args.iter().map(|&a| a.to_owned()).collect();

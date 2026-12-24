@@ -1,0 +1,78 @@
+# Function names from a program's own assertions and logs
+
+Many programs keep some of their assertions and logs in the version that players get. Each one hands over a message, and often also the name of the function it stands in, the source file and the line. `sledgehammer-discover self-names` collects these from the program file. Nothing is run.
+
+```
+sledgehammer-discover self-names <game.exe> --find Heal --out .sledgehammer-local/self-names.json
+```
+
+```
+1638 sure names and 1202 leads from 214 source files (23886 functions looked at)
+
+heal: 3 functions
+  0x001A2B30  Unit::Heal  unit.cpp:120  contains ClampValue
+  0x001A2C90  Unit::HealAll  unit.cpp:164
+  0x0020F410  is or contains ClampHealth (other functions say this name, too)  math.h:31
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--find <text>` | Show the functions with this in their name, in their source file or in the names they contain, repeatable |
+| `--out <report.json>` | Write everything (`sledgehammer.self-names/1`) |
+| `--book <names.json>` | Offer the sure names to the game's name book, which is made if it is missing |
+| `--json` | Print the report instead of a summary |
+
+You rarely need the command itself. The offline index and the MCP tool server read the same names on their own and put the sure ones into the name book with the evidence grade `self_named`. That grade ranks above a place in a class table (`Unit::vf7`) and below a name from a list in which the game registers its functions.
+
+The report holds names from the game and addresses of one build. Keep it private, like every other report.
+
+## What comes out
+
+For each function that says a name: the `name`, the source `file` and the first `line` that is mentioned, and a `grade`.
+
+* **`sure`**: the function is the one named. This was right at least 95 times in 100 on every program measured below.
+* **`lead`**: the function is the one named, **or the compiler built the code of the one named into it**. `doubt` says why it is not sure. Leads never go into a name book.
+
+`contains` lists other functions that are named in the same function. Their code was built into it. That is worth knowing: a function that contains `ClampHealth` changes health.
+
+File and line are useful beyond the name. They tell which functions come from the same source file and in which order they stand there.
+
+| `doubt` | Why it is only a lead |
+| --- | --- |
+| `said_elsewhere` | Other functions say the same name, not from a line of their own in a `.cpp` file. Often a small function that was built into each of them, or several versions of one template |
+| `header` | The name comes from a header. Its functions are often built into others |
+| `several_names` | The function says several names that no other function says |
+| `destructor` | Often built into the function that also frees the object |
+| `other_classes` | The nearest named functions are all of other classes |
+| `out_of_order` | Compilers keep the functions of a file in the order of the source or sort them by name. This one fits neither |
+| `plain_word` | One plain word may be the topic of a message |
+
+## How it works
+
+1. **What does each called function take?** The texts and numbers that a function hands to its calls are followed through its code, also through string objects that are made from a text. An argument that gets source files, one that gets formats such as `%d`, one that gets conditions such as `count > 0`: these are told apart by the texts of the whole program. An argument that gets another name from nearly every caller, and the same one from all calls of a caller, takes the caller's own name. No function is known by name, and no engine is known.
+2. **Only messages count.** A name counts only in a call that also takes a format, a condition or a source file. Otherwise it may be a list that functions enter other names in.
+3. **Grading.** The compiler builds small functions into others, where they still say their own names. So a name is only sure when no other function says it from the same line, and when none of the doubts above applies.
+
+Where two paths through the code bring different texts to a call, nothing is claimed.
+
+## Measured
+
+Each name was compared with the program's own symbols (PDB), which the command does not read. Other arguments and template arguments count as the same name. Functions without a symbol are not counted.
+
+@@TABLE@@
+
+A lead was the named function or had its code in it in @@LEADS@@ of the cases where the symbols record what was built in. Nearly all sure names that are wrong are of a function that was built into its only caller.
+
+A program without such texts gives nothing and says so: Arx Libertatis, ChakraCore, V8 8.4, WinMerge, PhysX, the DirectX shader compiler, msquic and XAudio2 all gave no name at all.
+
+Before this, the name book held no name from these texts. For the programs in the table the other rules named @@RULES@@.
+
+Time and memory: @@TIME@@.
+
+## Limits
+
+* Many games have no such texts: their assertions are left out of the final build, or give only a file and a line.
+* A static function that was built into its only caller looks like the caller's own name. That is most of the 1 to 4 in 100 sure names that are wrong.
+* The name is the one in the source. An assertion in a lambda gives no name.
+* Names that reach the log inside another object, such as `std::source_location`, are not read yet.
+* The code has to be readable on disk. A program that is packed or encrypted there gives nothing.

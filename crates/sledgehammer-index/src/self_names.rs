@@ -350,7 +350,7 @@ mod tests {
             self
         }
 
-        fn learn(mut self) -> Report {
+        fn builder(mut self) -> PeBuilder {
             // Unwind data of version 1 that describes nothing.
             self.data.put(0x7F00, &[1, 0, 0, 0]);
             for (k, &(start, end)) in self.functions.iter().enumerate() {
@@ -359,7 +359,7 @@ mod tests {
                 self.data
                     .put_u32(UNWIND + 12 * k + 8, section_rva(1) + 0x7F00);
             }
-            let bytes = PeBuilder::new()
+            PeBuilder::new()
                 .section(".text", SCN_CODE, self.code.bytes)
                 .section(".rdata", SCN_RDATA, self.data.bytes)
                 .data_directory(
@@ -367,7 +367,10 @@ mod tests {
                     section_rva(1) + UNWIND as u32,
                     12 * self.functions.len() as u32,
                 )
-                .build_mapped();
+        }
+
+        fn learn(self) -> Report {
+            let bytes = self.builder().build_mapped();
             let image = PeImage::from_mapped(&bytes, DEFAULT_IMAGE_BASE).unwrap();
             learn(&image, &"AB".repeat(32))
         }
@@ -431,6 +434,20 @@ mod tests {
             record.notes[1..],
             [r"src\unit.cpp, line 110", "contains ClampValue"]
         );
+    }
+
+    #[test]
+    fn the_offline_index_finds_sure_names_and_no_leads() {
+        let mut game = Game::new().filled();
+        let heal = game.function(|g| {
+            g.assertion("HealUnit", r"src\unit.cpp", 120);
+            g.assertion("Unit::~Unit", r"src\unit.cpp", 9);
+        });
+        game.function(|g| g.assertion("Unit::~Unit", r"src\unit.cpp", 9));
+        let index = crate::module_index::ModuleIndex::decode(&game.builder().build_file()).unwrap();
+        let hits = index.search("HealUnit");
+        assert_eq!(hits.iter().map(|h| h.rva).collect::<Vec<_>>(), [heal]);
+        assert!(index.search("Unit::~Unit").is_empty());
     }
 
     #[test]
