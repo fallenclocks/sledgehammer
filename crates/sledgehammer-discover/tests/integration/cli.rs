@@ -16,6 +16,29 @@ fn run(args: &[&str]) -> (i32, String) {
 }
 
 #[test]
+fn classes_and_who_uses_on_a_synthetic_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path().join("world.exe");
+    std::fs::write(&world, MockWorld::new(0, 0).image_file()).unwrap();
+    let world = world.to_str().unwrap();
+    let list = dir.path().join("classes.json");
+
+    let (code, out) = run(&["classes", world, "--out", list.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Note: the program has only"), "{out}");
+    let list: serde_json::Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+    assert_eq!(list["schema"], "sledgehammer.classes/1");
+    assert!(list["functions"].as_u64().unwrap() > 0, "{list}");
+
+    let (code, out) = run(&["who-uses", world, "--at", "0x10"]);
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("no instruction at 0x10"), "{out}");
+    let (code, out) = run(&["who-uses", world]);
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("which member?"), "{out}");
+}
+
+#[test]
 fn survey_rtti_find_and_drill_on_synthetic_builds() {
     let dir = tempfile::tempdir().unwrap();
     let world = dir.path().join("world.exe");

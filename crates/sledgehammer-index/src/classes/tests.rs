@@ -218,6 +218,30 @@ fn a_function_in_the_tables_of_two_classes_proves_nothing() {
     assert!(answer.owner.is_none_or(|o| o.grade != Grade::Sure));
 }
 
+#[test]
+fn a_function_that_only_two_children_share_is_not_surely_the_parents() {
+    let mut game = one_class();
+    for (n, own) in [(3, 1), (4, 2)] {
+        game.function(n, |a| {
+            set_table(a, 0);
+            set_table(a, own);
+            a.ret().unwrap();
+        });
+        game.table(own, &[1, 2, 5]);
+    }
+    game.function(5, |a| {
+        a.mov(eax, dword_ptr(rcx + 0x50)).unwrap();
+        a.ret().unwrap();
+    });
+    let parent = class(&game.classes(), 0);
+    let function = format!("0x{:X}", f(5));
+    let claim = parent.arguments.iter().find(|a| a.function == function);
+    assert_eq!(
+        claim.map(|c| (c.grade, c.or_relative)),
+        Some((Grade::Likely, true))
+    );
+}
+
 /// Function 0 hands its object to functions 1 to 4. The body of each reads it.
 fn hands_on(second: fn(&mut CodeAssembler), third: fn(&mut CodeAssembler)) -> Classes {
     let mut game = Game::new();

@@ -358,6 +358,36 @@ fn offline_mode_surface_and_full_hypothesis_workflow() {
         .collect();
     assert_eq!(insn_offsets, vec![0x130, 0x134, 0x138]);
 
+    // member_users answers for the instruction, and for the one after it.
+    for at in [tp.insn_health_read, tp.insn_health_read + 6] {
+        let member = call_ok(
+            &mut server,
+            "member_users",
+            json!({ "insn_rva": format!("0x{at:X}") }),
+        );
+        assert_eq!(member["schema"], "sledgehammer.member-users/1", "{member}");
+        let around = member["around"].as_array().unwrap();
+        assert_eq!(around.len(), 3, "{member}");
+        assert_eq!(member["users_total"], 0, "{member}");
+    }
+    let member = call_ok(
+        &mut server,
+        "member_users",
+        json!({ "function_rva": format!("0x{:X}", tp.fn_player_update), "offset": "0x134" }),
+    );
+    assert_eq!(
+        (&member["offset"], &member["width"]),
+        (&json!("0x134"), &json!(4))
+    );
+    for bad in [
+        json!({}),
+        json!({ "function_rva": "0x1000" }),
+        json!({ "insn_rva": "here" }),
+    ] {
+        let refused = call_raw(&mut server, "member_users", bad);
+        assert_eq!(refused["isError"], true, "{refused}");
+    }
+
     // 6. propose_candidate enforces citations, mandatory non-trivial counterevidence, rejects forged live evidence, and moves Pending -> Lead only.
     let empty_ev = call_raw(
         &mut server,
