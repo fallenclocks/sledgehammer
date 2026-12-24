@@ -84,28 +84,23 @@ Every statement was compared with the debug files that the makers publish. The c
 
 | Program | `sure` users right | `likely` users right |
 | --- | --- | --- |
+| **Gathered apart from the work** | | |
+| Seven programs built with Microsoft's compiler | 98.9% of 5,860 (98.2 to 99.8%) | 88% of 13,378 (77 to 97%) |
+| A graphics library built with Clang | 97.8% of 2,231 | 88% of 1,969 |
 | **Not used while the rules were made** | | |
-| XAudio2 | 99% of 1,452 | 99% of 1,270 |
-| MsQuic, written in C | 95% of 384 | 91% of 375 |
-| ONNX Runtime | 97% of 868 | 90% |
-| DirectX shader compiler | 91% of 3,761 | 75% |
+| XAudio2 | 99% of 1,582 | 98% of 1,197 |
+| MsQuic, written in C | 99% of 815 | 91% of 1,275 |
+| **The first run on these led to one more rule** | | |
+| ONNX Runtime | 98% of 782 | 89% |
+| DirectX shader compiler | 96% of 3,040 | 92% |
 | **Used while the rules were made** | | |
-| Eight programs, among them 0 A.D., V8 and PhysX | 97 to 100% | 82 to 94% |
+| Eight programs, among them 0 A.D., V8 and PhysX | 94 to 99% | 79 to 92% |
 
-The last kind of code in the list above was the reason for the 91%. With a rule against it the shader compiler gets 96% and 93%, but it no longer counts as a program that the rules have not seen. ONNX Runtime stays at 97% and 90%. XAudio2 and MsQuic were measured once, with that rule.
+The seven are a game, two parts of a level editor, a media player, a debugger, a large desktop program and a renderer laid out by a profile. In the first run, `sure` was right in only 91% for the shader compiler. The last kind of code in the list above was the reason.
 
-**Eight more programs were gathered apart from the work** and scored once with the finished code, with the same strict count: a game, two parts of a level editor, a media player, a debugger, a large desktop program, a renderer laid out by a profile, and a graphics library built with Clang.
-
-| | `sure` users right | `likely` users right |
-| --- | --- | --- |
-| Seven built with Microsoft's compiler | 98.5% of 5,941 (97.7 to 99.5%) | 88% of 12,790 (77 to 96%) |
-| One built with Clang | 98.6% of 2,225 | 88% of 1,972 |
-
-In their class lists, 96 of 100 `sure` members stand at the right place, and 91 have the right width and kind too. Sizes are right for 1,943 of 1,944 classes with a table and parents for 501 of 518. For a class known by its destructor, a `likely` argument is right in 76%, and in another 19% it is a parent, a child or the first member.
+**The class list** of the seven: 95 of 100 `sure` members stand at the right place, and 90 have the right width and kind too. Sizes are right for 2,356 of 2,359 classes with a table and parents for 861 of 878. The class of an argument is right in 96% of the `sure` statements, and in nearly all others it is a relative. For a class known by its destructor, a `likely` argument is right in 76%, and in another 19% it is a parent, a child or the first member.
 
 **How much is found.** Asked about one use of a member, `sure` finds 15% of the other functions that use it, and `sure` and `likely` together 28% (11 of these programs, 12,146 questions). Half of the questions get an answer. Going through the virtual functions of the class only, as [`struct_slice`](AI-ASSISTANTS.md) does, finds 3%.
-
-**The class list**, on ONNX Runtime and the shader compiler with that rule: the class of an argument is right in 99% of the `sure` statements, size and parent in nearly all of 1,820. The place of a `sure` member is right in 99%, place, width and kind together in 94%.
 
 **Time and memory.** 0 A.D. with 12,353 functions takes 3 seconds and 100 MB, V8 with 44,509 functions 10 seconds and 317 MB, the shader compiler with 39,031 functions 18 seconds and 340 MB, OpenCV with 91,257 functions 18 seconds and 535 MB. By that a large game with 240,000 functions takes one to two minutes. That is an estimate.
 
