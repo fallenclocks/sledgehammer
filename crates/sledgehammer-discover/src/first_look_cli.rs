@@ -271,7 +271,7 @@ fn scripts(found: &FirstLook) -> String {
     systems.sort_unstable();
     systems.dedup();
     let systems = if systems.is_empty() {
-        "no known system found".into()
+        "none that is known by its marks in the program".into()
     } else {
         systems.join(", ")
     };
@@ -285,6 +285,7 @@ fn save(found: &FirstLook, bare: bool) -> String {
     };
     let state = match save.look.state {
         SaveState::Open => "can be read",
+        SaveState::Partly => "can be read in part",
         SaveState::Unpacks => "can be unpacked and read",
         SaveState::Packed => "is packed in a common way",
         SaveState::Closed => "cannot be read as it is",

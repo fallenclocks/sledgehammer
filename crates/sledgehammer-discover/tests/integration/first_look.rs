@@ -141,7 +141,7 @@ fn a_map_of_types_that_the_game_ships_comes_early_and_no_command_breaks_a_shell(
     assert_eq!(report["type_maps"].as_array().unwrap().len(), 1);
     let plan = report["plan"].as_array().unwrap();
     let how = |s: &Value| s["how"].as_str().unwrap().to_owned();
-    assert!(plan.iter().any(|s| how(s).ends_with("types.usmap")));
+    assert!(plan.iter().any(|s| how(s).ends_with("types.usmap\"")));
     for step in plan {
         // Outside quotes, PowerShell takes `<` for an operator.
         let outside: String = how(step).split('"').step_by(2).collect();

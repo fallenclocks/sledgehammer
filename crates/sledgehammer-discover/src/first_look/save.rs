@@ -17,6 +17,8 @@ const DENSE: f64 = 7.5;
 /// Bytes that the density is measured on. A shorter piece never looks dense, and a longer one
 /// can hide packed parts behind empty ones.
 const BLOCK: usize = 4096;
+/// One dense block in this many makes a save partly packed. Fewer can be a picture.
+const PARTLY: usize = 10;
 /// Shortest text that counts as a name.
 const MIN_NAME: usize = 5;
 /// From this many different names on, a save is said to name its values.
@@ -28,6 +30,8 @@ pub(super) const MANY_NAMES: usize = 20;
 pub enum SaveState {
     /// The values lie open, as text, as a database or as plain numbers.
     Open,
+    /// Some of the file is plain, and some is packed or encrypted.
+    Partly,
     /// The values are packed in a common way, and unpacking a part worked.
     Unpacks,
     /// A common way of packing is marked, and no part was unpacked to check.
@@ -100,12 +104,21 @@ pub fn look_at(bytes: &[u8]) -> SaveLook {
         .filter(|block| block.iter().any(|&b| b != block[0]))
         .map(|block| density(block) >= DENSE)
         .collect();
-    if !blocks.is_empty() && blocks.iter().filter(|&&dense| dense).count() * 2 >= blocks.len() {
+    let dense = blocks.iter().filter(|&&dense| dense).count();
+    if dense > 0 && dense * 2 >= blocks.len() {
         return look(
             SaveState::Closed,
             "dense data, packed in an unknown way or encrypted",
             None,
             names(head),
+        );
+    }
+    if dense > 0 && dense * PARTLY >= blocks.len() {
+        return look(
+            SaveState::Partly,
+            "binary data, in part packed or encrypted",
+            None,
+            names(bytes),
         );
     }
     look(SaveState::Open, "plain binary data", None, names(bytes))
@@ -213,6 +226,13 @@ mod tests {
         save.extend(noise(300_000));
         save[100..102].copy_from_slice(b"\x78\x9C");
         assert_eq!(look_at(&save).state, SaveState::Closed);
+    }
+
+    #[test]
+    fn a_save_that_is_packed_in_part_is_not_called_open() {
+        let mut save: Vec<u8> = (0..70 * BLOCK).map(|i| (i % 7) as u8).collect();
+        save.extend(noise(30 * BLOCK));
+        assert_eq!(look_at(&save).state, SaveState::Partly);
     }
 
     #[test]

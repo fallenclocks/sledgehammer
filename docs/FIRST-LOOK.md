@@ -12,7 +12,7 @@ cargo run --release -p sledgehammer-discover -- first-look "C:\path\to\the game"
 
 | Option | Meaning |
 | --- | --- |
-| `--exe <path>` | The main program, when the choice is not clear. Among several, one that is at least four times larger than the next is taken |
+| `--exe <path>` | The main program, when the choice is not clear. Among several that are no helpers, the one called like the folder is taken, or one that is at least four times larger than the next |
 | `--save <path>` | A save, or a folder with saves. Without it, the newest save is looked for in the folders where games keep them, by the names of the game's folder and program |
 | `--no-save` | Do not look for a save |
 | `--pack <pack.json>` | An [engine pack](../packs/README.md) besides those that Sledgehammer ships, repeatable |

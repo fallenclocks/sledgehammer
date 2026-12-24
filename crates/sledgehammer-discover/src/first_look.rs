@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use sledgehammer_index::engine_pack::identify::evaluate_hazards;
 use sledgehammer_index::engine_pack::Pack;
-use sledgehammer_index::inventory::{self, Entry, Kind};
+use sledgehammer_index::inventory::{self, Entry, GameCandidate, Kind};
 use sledgehammer_index::{catalog, il2cpp};
 use sledgehammer_scan::PeImage;
 
@@ -207,14 +207,9 @@ fn main_program(
 ) -> Result<PathBuf, String> {
     let mut choice = inventory::game_selection(root, entries, exe)?;
     if choice.selected.is_none() {
-        // A game's program is large, and its launchers and helpers are small.
-        let mut by_size: Vec<_> = choice.candidates.iter().collect();
-        by_size.sort_by_key(|c| std::cmp::Reverse(c.size));
-        if let [largest, next, ..] = by_size.as_slice() {
-            if largest.size >= next.size.saturating_mul(TIMES_NEXT) {
-                tell("several programs, took the largest by far. --exe names another".into());
-                choice.selected = Some(largest.path.clone());
-            }
+        if let Some((path, why)) = likely_program(root, &choice.candidates) {
+            tell(format!("several programs, took {why}. --exe names another"));
+            choice.selected = Some(path);
         }
     }
     choice.selected.ok_or_else(|| {
@@ -230,6 +225,35 @@ fn main_program(
             some.join("\n")
         )
     })
+}
+
+/// The one program among several that is called like the folder of the game, or that is far
+/// larger than the others. Helpers do not count: an installer or a compiler of scripts can be
+/// larger than the game.
+fn likely_program(root: &Path, all: &[GameCandidate]) -> Option<(PathBuf, &'static str)> {
+    let tools = ["tools", "tool", "redist", "installers", "support"];
+    let mut some: Vec<_> = all
+        .iter()
+        .filter(|c| !c.reasons.iter().any(|r| r.contains("helper")))
+        .filter(|c| !below(&c.path, &tools))
+        .collect();
+    let plain = |name: Option<&std::ffi::OsStr>| {
+        name.map(|n| folders::plain(&n.to_string_lossy()))
+            .unwrap_or_default()
+    };
+    let folder = plain(root.file_name());
+    let mut named = some.iter().filter(|c| plain(c.path.file_stem()) == folder);
+    if let (Some(one), None) = (named.next(), named.next()) {
+        return Some((one.path.clone(), "the one that is called like the folder"));
+    }
+    some.sort_by_key(|c| std::cmp::Reverse(c.size));
+    match some.as_slice() {
+        [one] => Some((one.path.clone(), "the only one that is no helper")),
+        [largest, next, ..] if largest.size >= next.size.saturating_mul(TIMES_NEXT) => {
+            Some((largest.path.clone(), "the largest by far"))
+        }
+        _ => None,
+    }
 }
 
 /// Whether a path below the folder of the game names one of these folders.
@@ -490,4 +514,42 @@ fn engine(found: &mut FirstLook, more: &[Pack]) -> Result<(), String> {
     found.engines = report.applies;
     found.live_refused = verdict.check_live_or_harvest().err();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn choice(folder: &str, files: &[(&str, u64, &str)]) -> Option<String> {
+        let all: Vec<GameCandidate> = files
+            .iter()
+            .map(|(path, size, reason)| GameCandidate {
+                path: path.into(),
+                size: *size,
+                reasons: vec![(*reason).into()],
+            })
+            .collect();
+        likely_program(Path::new(folder), &all).map(|(p, _)| p.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn a_helper_larger_than_the_game_is_not_taken() {
+        let plain = "eligible x64 executable";
+        let installer = [
+            ("Setup.exe", 172, "likely launcher, helper or runtime"),
+            ("MG9.exe", 90, plain),
+            ("PlayMG9.exe", 2, plain),
+        ];
+        assert_eq!(choice("Some Long Title", &installer).unwrap(), "MG9.exe");
+        let compiler = [
+            ("engine/tools/cc.exe", 130, plain),
+            ("bin/x64/MyGame2.exe", 88, plain),
+            ("bin/x64/Reporter.exe", 40, plain),
+        ];
+        assert_eq!(
+            choice("My Game 2", &compiler).unwrap(),
+            "bin/x64/MyGame2.exe"
+        );
+        assert_eq!(choice("Other", &compiler), None);
+    }
 }

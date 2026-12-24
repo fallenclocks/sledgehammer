@@ -135,7 +135,7 @@ fn names(found: &FirstLook, plan: &mut Plan, command: &dyn Fn(&str, &Path, &str)
                 "{} for people who write mods",
                 some(found.type_maps.len(), "file")
             ),
-            found.root.join(map).display().to_string(),
+            format!("The file \"{}\"", found.root.join(map).display()),
         );
     }
     if let Some(unity) = &found.il2cpp {
@@ -287,6 +287,7 @@ fn running(found: &FirstLook, plan: &mut Plan) {
     if let Some(save) = &found.save {
         let why = match save.look.state {
             SaveState::Open => Some("the values lie open in it"),
+            SaveState::Partly => Some("only a part of its values lies open"),
             SaveState::Unpacks => Some("it unpacks"),
             SaveState::Packed => Some("it is packed in a common way"),
             SaveState::Closed => None,
