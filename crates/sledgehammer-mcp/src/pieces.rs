@@ -56,7 +56,11 @@ impl Cut {
 
 fn limits(args: &Value) -> (usize, usize) {
     let (limit, offset) = page(args);
-    let limit = if args.get("limit").is_some() { limit } else { DEFAULT_LINES };
+    let limit = if args.get("limit").is_some() {
+        limit
+    } else {
+        DEFAULT_LINES
+    };
     (limit, offset)
 }
 

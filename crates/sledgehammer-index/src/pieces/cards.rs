@@ -442,6 +442,7 @@ impl Contents {
             let line = self.line(piece, "", book);
             let mut about: Vec<String> = line.classes.into_iter().take(1).collect();
             about.extend(line.names.into_iter().take(1));
+            about = shortened(&about).collect();
             about.extend(line.texts.into_iter().take(2));
             neighbours.push(Neighbour { piece, how, about });
         };
@@ -554,8 +555,9 @@ impl Contents {
             return None;
         }
         let known = |g: usize| {
-            let name = name(g)?.display();
-            Some((sort_key(name)?, name))
+            // A name for scripts need not be the one in the source.
+            let name = name(g).filter(|n| n.evidence != Evidence::RegistryName)?;
+            Some((sort_key(name.display())?, name.display()))
         };
         let core = self.pieces.core_of(f);
         let before = (core.start..f).rev().find_map(known)?;
@@ -700,6 +702,11 @@ fn list<T: Display>(what: &str, items: impl IntoIterator<Item = T>) -> String {
     out
 }
 
+/// Names of templates can be thousands of letters long.
+fn shortened(names: &[String]) -> impl Iterator<Item = String> + '_ {
+    names.iter().map(|name| cut_text(name, LINE_TEXT))
+}
+
 fn quoted(texts: &[String]) -> impl Iterator<Item = String> + '_ {
     texts.iter().map(|t| format!("{t:?}"))
 }
@@ -722,8 +729,8 @@ impl Display for Line {
         let pieces = |list: &[usize]| list.iter().map(|p| format!("P{p}")).collect::<Vec<_>>();
         for part in [
             list("", quoted(&self.texts)),
-            list("classes", &self.classes),
-            list("names", &self.names),
+            list("classes", shortened(&self.classes)),
+            list("names", shortened(&self.names)),
             list("system", &self.imports),
             list("by", pieces(&self.called_by)),
             list("to", pieces(&self.calls)),
@@ -743,7 +750,9 @@ fn others(what: &str, others: &[Other]) -> String {
     for other in others {
         match (other.number, &other.name) {
             (Some(number), _) => out.push(format!("#{number}")),
-            (None, Some(name)) => out.push(format!("P{}:{name}", other.piece)),
+            (None, Some(name)) => {
+                out.push(format!("P{}:{}", other.piece, cut_text(name, LINE_TEXT)));
+            }
             (None, None) => *pieces.entry(other.piece).or_default() += 1,
         }
     }
@@ -771,6 +780,7 @@ impl Display for FunctionCard {
             write!(f, " part of {whole}")?;
         }
         if let (Some(name), Some(evidence)) = (&self.name, self.evidence) {
+            let name = cut_text(name, 2 * LINE_TEXT);
             write!(f, " {name} ({})", evidence.word())?;
         }
         if let Some(text) = &self.description {

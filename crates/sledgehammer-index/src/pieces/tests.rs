@@ -52,7 +52,10 @@ fn a_program_is_cut_where_its_source_files_end() {
         c.start / FUNCTIONS_PER_FILE == (c.end - 1) / FUNCTIONS_PER_FILE
     };
     assert!(pieces.cores.iter().all(one_file));
-    assert!(pieces.cores.iter().any(|c| c.len() > FUNCTIONS_PER_FILE / 2));
+    assert!(pieces
+        .cores
+        .iter()
+        .any(|c| c.len() > FUNCTIONS_PER_FILE / 2));
     assert_eq!(pieces.holding(Rva(game.f[40] + 9)), Some(3));
     assert_eq!(pieces.holding(Rva(game.f[40] + 25)), None);
 }
@@ -106,7 +109,8 @@ fn programs_that_the_method_does_not_suit_are_refused() {
     let file = game(usual).file;
     let image = PeImage::from_file_bytes(&file).unwrap();
     let (catalog, graph) = (harvest(&image), CallGraph::build(&image));
-    let mapped = PeImage::from_mapped_bytes(&file).unwrap();
+    let memory = [&file[..], &vec![0; 0x5_0000]].concat();
+    let mapped = PeImage::from_mapped(&memory, 0x1_4000_0000).unwrap();
     assert_eq!(find(&mapped, &catalog, &graph), Err(Refusal::NotAFile));
 }
 
@@ -114,10 +118,10 @@ fn programs_that_the_method_does_not_suit_are_refused() {
 fn a_piece_is_found_by_its_words() {
     let game = game(SourceFiles::default());
     let (contents, mut book) = contents(&game.file);
-    // Both words are in piece 5, each in another text.
-    assert_eq!(contents.select("TEXT 61", false, &book), [5]);
-    assert_eq!(contents.select("61 file", false, &book), [5]);
-    assert_eq!(contents.select("61 nothing", false, &book), [0usize; 0]);
+    // Both words are in piece 96, each in another text.
+    assert_eq!(contents.select("TEXT 1161", false, &book), [96]);
+    assert_eq!(contents.select("1161 file", false, &book), [96]);
+    assert_eq!(contents.select("1161 nothing", false, &book), [0usize; 0]);
     call(&mut book, game.f[30], "Door::Open");
     assert_eq!(contents.select("door", false, &book), [2]);
     // The path of the source file says most, and what was asked for comes before it.
@@ -126,7 +130,10 @@ fn a_piece_is_found_by_its_words() {
     assert_eq!(contents.line(5, "61", &book).texts[0], "text 61");
     assert_eq!(contents.line(2, "", &book).names, ["Door::Open"]);
     assert_eq!(line.functions, FUNCTIONS_PER_FILE);
-    assert!(line.to_string().starts_with("P5 12f 276b | \"src"), "{line}");
+    assert!(
+        line.to_string().starts_with("P5 12f 276b | \"src"),
+        "{line}"
+    );
 }
 
 #[test]
@@ -200,7 +207,13 @@ fn names_sort_by_method_and_constructors_come_first() {
     ];
     let keys: Vec<_> = sorted.iter().map(|n| sort_key(n).unwrap()).collect();
     assert!(keys.is_sorted(), "{keys:?}");
-    for unknown in ["Door::vf3", "Door::operator=", "List<int>::Add", "", "~Door"] {
+    for unknown in [
+        "Door::vf3",
+        "Door::operator=",
+        "List<int>::Add",
+        "",
+        "~Door",
+    ] {
         assert_eq!(sort_key(unknown), None, "{unknown}");
     }
 }

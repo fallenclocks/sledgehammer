@@ -20,6 +20,7 @@ mod lead_prompt;
 mod live_session;
 mod live_tools;
 mod mutation;
+mod pieces;
 mod read_screen;
 mod recipe;
 mod research;

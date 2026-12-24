@@ -298,6 +298,11 @@ Game strings and names (keep on your PC):
   migrate-names <legacy.json> --original-exe <game.exe> --out <new.json>
                                         create a new untyped copy for the original
                                         build from a format-1 or format-2 book
+  pieces <game.exe> [--find <words>] [--piece N | --at <rva>] [--names <names.json>]
+        [--all] [--out <report.json>] [--json]
+                                        cut the program back into its source files and say
+                                        in one line what each is about; Microsoft-linked
+                                        programs only (sledgehammer.pieces/1)
   bind <game.exe> --names <names.json> --out <dir> [--min-evidence G]
                                         turn named functions (from sledgehammer-mcp)
                                         into anchors.json (checked signatures plus this

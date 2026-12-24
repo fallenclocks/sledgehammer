@@ -87,6 +87,8 @@ Start with the [read-only investigation workflow](docs/INVESTIGATIONS.md), inclu
 
 [`who-uses`](docs/CLASSES.md) tells which other functions read or write the same member of the same class as one instruction, from the program file alone and without type names. `classes` lists every class it can work out, with size, parent and members. Every statement has a grade.
 
+[`pieces`](docs/PIECES.md) cuts a program file back into its source files and says in one line what each piece is about, so that a person or an AI model finds the piece for a feature and names its functions together. It works for programs that Microsoft's linker made and refuses others.
+
 [`sqlite`](docs/SQLITE.md) finds the SQLite library inside a game's program file, its version and its functions, with no signature: SQLite carries a list of its own functions whose order never changes.
 
 Use [differential discovery](docs/DIFFERENTIAL.md) to rank locations from labeled training sessions, [inspect structural evidence](docs/STRUCTURE.md) (including the opt-in managed Ghidra 12.2 + Temurin JDK 25 `toolchain`, bounded P-Code `decompile`, clean-room live structural metadata harvesting, two-build `struct-diff`, `rtti-targets`, and `object-graph`) and freeze a prediction for a fresh session. Import reflection and property schemas with [`read-reflection`](docs/READERS.md), synthesize orthogonal locators and structure-assisted repairs with `synth-locators` and `patch-diff` under [signature agreement rules](docs/AGREEMENT.md), compile stripped O(1) runtime tables with `compile-runtime`, and run the [framework acceptance suite](docs/INVESTIGATIONS.md#run-the-acceptance-suite) with the sibling Fable-EXT checkout and [controlled benchmark](docs/BENCHMARK.md). [Conflicting signatures](docs/AGREEMENT.md) block automatic migration.
@@ -112,7 +114,7 @@ For local development the full MCP server can also open a game image and save pr
 claude mcp add sledgehammer -- cargo run -q -p sledgehammer-mcp -- "C:\path\to\Game.exe" --names game-names.json
 ```
 
-Rules fill registry names and RTTI slots. The model can search, inspect context and suggest `ai_proposed` names. It cannot assign signatures, raise evidence grades or override stronger names.
+Rules fill registry names and RTTI slots. The model can read [one source file at a time](docs/PIECES.md), search, inspect context and suggest `ai_proposed` names. It cannot assign signatures, raise evidence grades or override stronger names.
 
 Each new name book records the SHA-256 of its EXE. MCP and `bind` reject names from another build. If the game updates, choose a fresh name book path. For a legacy format-1 book, inspect it locally and migrate to a new file only if you know which EXE it came from.
 
