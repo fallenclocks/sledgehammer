@@ -178,7 +178,7 @@ fn border(image: &Image, at: u32, distance: i32) -> bool {
     let Some(to) = at.checked_add_signed(distance) else {
         return true;
     };
-    let (from, to) = (at.min(to), at.max(to));
+    let (from, to) = (at.min(to) & !7, at.max(to));
     (from + 8..=to).step_by(8).any(|at| image.pointed.holds(at))
 }
 
@@ -245,6 +245,7 @@ fn sizes(image: &Image, owners: &[Owner], reach: i32) -> Option<(f64, (i32, u8),
                 .map(|(n, o)| (*n, o.last))
                 .collect();
             let far = numbers.iter().filter(|n| **n > LARGEST).count();
+            let beside = owners.iter().filter(|o| border(image, o.at, distance));
             let different: HashSet<u32> = numbers.iter().copied().collect();
             let same_as_count = numbers
                 .iter()
@@ -253,6 +254,7 @@ fn sizes(image: &Image, owners: &[Owner], reach: i32) -> Option<(f64, (i32, u8),
                 .count();
             if (fits.len() as f64) < 0.97 * all
                 || far as f64 > 0.02 * all
+                || beside.count() as f64 > 0.5 * all
                 || (different.len() as f64) < (all / 4.0).min(8.0)
                 || same_as_count as f64 > 0.5 * all
             {
@@ -345,8 +347,10 @@ fn uncounted(image: &Image, owners: &[Owner]) -> Option<Family> {
         });
         let named: Vec<Owner> = named.collect();
         for at in (-FAR..FAR).step_by(4) {
-            // Other things that point to a list have no size there.
-            let sized = named.iter().filter_map(|owner| {
+            // Other things that point to a list have no size there, and a number behind the end of
+            // the record is that of its neighbour.
+            let own = named.iter().filter(|o| !border(image, o.at, at));
+            let sized = own.filter_map(|owner| {
                 let size = near(image, owner.at, at, 4);
                 let fits = size > owner.last && size <= LARGEST.min(64 * owner.last + 16384);
                 fits.then(|| Owner {

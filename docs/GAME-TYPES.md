@@ -146,6 +146,8 @@ A field that two lists hold is counted twice. In FFmpeg, the record that owns a 
 
 Another 120 programs of the first two kinds, read before the last rules were added, had 10 sure places that were wrong. In one of them, 23 types got the name of the record beside theirs. All its fields were marked as leads, as the reader saw that the names could belong to either.
 
+**Programs gathered apart from the work**, so that no rule could be made on them: eleven, among them a game, two parts of a level editor, a media player, a debugger and a large desktop program. In nine the command finds no type, which is right, and the packed one gives nothing. The desktop program holds a security library with lists of its own. There, 9 of 122 types had been given the size of the record beside theirs, with 25 of 326 sure fields. A number behind the end of a record is no longer taken, and all 113 types that now have a name and a size have the right ones.
+
 In 18 other programs, such as `x265` and `libcurl`, the command finds no type. In three it gives leads that are wrong: V8 (8 types), `dxcompiler` (59) and one free game (3). None of them is sure. In `libvmaf`, which no rule was made on either, it found 10 types with 66 fields. All 66 places are right, and 56 of them are marked sure.
 
 **Speed and memory** on 4 processors: 1.1 seconds and 122 MB for V8 (44,509 functions), 1.3 seconds and 149 MB for `dxcompiler` (41,786), and 3.7 seconds and 402 MB for OpenCV (90 MB, 147,547 functions).

@@ -532,6 +532,73 @@ fn rows_of_equal_size_are_read_as_leads() {
     );
 }
 
+/// Records in a row: type, list, length, function, size and name. Some describe a plain value.
+/// They have one row, no length and no size, and the numbers of the record beside are not theirs.
+#[test]
+fn the_size_of_the_record_beside_is_not_taken() {
+    let dice = &mut Dice(23);
+    let mut p = Program::new();
+    let mut sizes = HashMap::new();
+    let mut records = Vec::new();
+    let row = |p: &mut Program, name: &str, place: u32| {
+        let name = p.tables.text(name);
+        [
+            u64::from(place).to_le_bytes(),
+            pointer(name),
+            pointer(p.tables.rva),
+        ]
+        .concat()
+    };
+    for (n, class) in classes(dice, 90).into_iter().enumerate() {
+        if class.fields.len() < 2 {
+            continue;
+        }
+        let (mut rows, mut plain) = (Vec::new(), Vec::new());
+        if n % 4 == 0 {
+            plain = row(&mut p, &format!("Plain{n}"), 0);
+        }
+        for f in &class.fields {
+            rows.extend(row(&mut p, &f.name, f.offset));
+        }
+        // The one row stands right before the rows of the type beside.
+        let at = p.data.put(8, &[plain.as_slice(), &rows].concat());
+        let own = at + plain.len() as u32;
+        let count = class.fields.len() as u32;
+        if !plain.is_empty() {
+            records.push((at, 0, 0, format!("Plain{n}")));
+        }
+        records.push((own, count, class.size, class.name.clone()));
+        sizes.insert(class.name, class.size);
+    }
+    for (list, count, size, name) in records {
+        let name = p.tables.text(&name);
+        let record = p.data.put(
+            8,
+            &[
+                1u64.to_le_bytes(),
+                pointer(list),
+                u64::from(count).to_le_bytes(),
+                [0; 8],
+                u64::from(size).to_le_bytes(),
+                pointer(name),
+            ]
+            .concat(),
+        );
+        p.tables.put(8, &pointer(record));
+    }
+    let read = p.read();
+    let named = || {
+        read.types
+            .iter()
+            .filter_map(|t| Some((t.name.as_ref()?, t)))
+    };
+    for (name, t) in named() {
+        assert_eq!(t.size, sizes.get(name).copied(), "{name}");
+    }
+    let sized = named().filter(|(_, t)| t.size.is_some()).count();
+    assert!(3 * sized >= 2 * sizes.len(), "{sized} of {}", sizes.len());
+}
+
 /// Rows with a description before or behind the name, and tables of the same shape that give
 /// choices of a value, which can be below zero, in place of a field.
 #[test]
