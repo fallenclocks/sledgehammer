@@ -70,6 +70,23 @@ fn dump(t: &Trace<'_>, w: &World<'_>, out: &str, saved: Option<(&[u8], &[sledgeh
     if !std::env::args().any(|a| a == "--no-branches") { for (step, rip, l) in &ta.branches { writeln!(o, "B {step} {rip:x} {}", ta.labels.list(*l).iter().map(|a| format!("{a:x}")).collect::<Vec<_>>().join(" ")).unwrap() } }
 }
 
+/// Sledgehammer's own `types` command on this copy, to hold it against `registry` here.
+struct Same<'s>(&'s dyn Source, Vec<product::frozen::Region>);
+impl product::frozen::Source for Same<'_> {
+    fn regions(&self) -> &[product::frozen::Region] { &self.1 }
+    fn read(&self, a: u64, into: &mut [u8]) -> bool { self.0.read(a, into) }
+    fn modules(&self) -> &[u64] { self.0.modules() }
+    fn thread(&self) -> u64 { self.0.thread() }
+}
+fn product(source: &dyn Source, out: Option<&str>, find: &[String]) {
+    let t0 = std::time::Instant::now(); let regions = source.regions().iter().map(|r| product::frozen::Region { start: r.start, len: r.len as u64, writable: r.writable, executable: r.executable, private: r.private }).collect();
+    let same = Same(source, regions); let world = product::frozen::World::new(&same).unwrap();
+    match product::frozen::types::find(&world, &|line| println!("{:?} {line}", t0.elapsed())) {
+        Err(e) => println!("{:?} {e}", t0.elapsed()),
+        Ok(list) => { let r = sledgehammer_discover::frozen_types::report(world.base, "", "held", &list, &[]); println!("{:?}, {} MB read, layout {}", t0.elapsed(), world.bytes_read() >> 20, serde_json::to_string(&r.layout).unwrap()); print!("{}", sledgehammer_discover::frozen_types::summary(&r, find)); if let Some(o) = out { std::fs::write(o, serde_json::to_vec(&r).unwrap()).unwrap() } }
+    }
+}
+
 #[cfg(windows)]
 fn still(m: &sledgehammer_emu::moment::Moment, teb: u64) -> Box<dyn Source> {
     let pid = m.copy.strip_prefix("pid:").expect("a copy in a process").parse().unwrap();
@@ -95,6 +112,7 @@ fn main() {
         let source: Box<dyn Source> = if let Some(f) = get("--file") { let exe = m.modules[0].1.clone(); Box::new(open(&f, &exe, t.teb)) } else { still(m, t.teb) };
         a.splice(2..2, [String::new(), String::new()]); source
     } else { Box::new(open(&a[1], &a[2], h(&a[3]))) };
+    if a[4] == "product" { return product(&*source, get("--out").as_deref(), &all("--find")) }
     let t0 = std::time::Instant::now(); let w = World::new(&*source).unwrap();
     eprintln!("world {:?}, {} functions, {} library names", t0.elapsed(), w.functions.len(), w.names.len());
     match a[4].as_str() {

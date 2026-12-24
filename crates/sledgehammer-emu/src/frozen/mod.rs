@@ -21,6 +21,7 @@ mod library;
 mod run;
 mod space;
 pub mod survey;
+pub mod types;
 mod world;
 
 use std::hash::{BuildHasherDefault, Hasher};

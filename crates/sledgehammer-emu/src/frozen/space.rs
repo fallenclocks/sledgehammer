@@ -11,6 +11,8 @@ const BLANK_LEN: u64 = 1 << 20;
 /// Bytes of the scratch range that hold what a run allocates.
 const HEAP_LEN: u64 = 1 << 30;
 const STACK_LEN: u64 = 4 << 20;
+/// Bytes of one copied block that are noted as read.
+const MAX_NOTED: u64 = 256;
 /// Entries of the page cache.
 const CACHED: usize = 4096;
 
@@ -39,6 +41,8 @@ pub struct Space<'w> {
     allocated: u64,
     sizes: FastMap<u64, u64>,
     start: Vec<(u64, Box<Page>)>,
+    /// What a run has read of the game's own memory, when somebody asked for it.
+    log: Option<Vec<(u64, u8)>>,
 }
 
 impl<'w> Space<'w> {
@@ -54,6 +58,7 @@ impl<'w> Space<'w> {
             allocated: 0,
             sizes: FastMap::default(),
             start: Vec::new(),
+            log: None,
         }
     }
 
@@ -137,6 +142,16 @@ impl<'w> Space<'w> {
         seen
     }
 
+    /// Starts to note what is read of the game's own memory.
+    pub(super) fn note_reads(&mut self) {
+        self.log = Some(Vec::new());
+    }
+
+    /// The notes since [`Space::note_reads`], as address and length, in order. Notes no more.
+    pub(super) fn take_reads(&mut self) -> Vec<(u64, u8)> {
+        self.log.take().unwrap_or_default()
+    }
+
     /// Copies memory at `address` into `into`. `false` when some of it is not there.
     pub fn read(&mut self, address: u64, into: &mut [u8]) -> bool {
         let mut done = 0;
@@ -215,6 +230,12 @@ impl<'w> Space<'w> {
 
     /// `memmove`.
     pub(super) fn copy(&mut self, to: u64, from: u64, bytes: u64) -> bool {
+        let own = !self.is_scratch(from);
+        if let Some(log) = self.log.as_mut().filter(|_| own) {
+            // In the pieces that a compiler would have copied it in.
+            let pieces = (0..bytes.min(MAX_NOTED)).step_by(8);
+            log.extend(pieces.map(|at| (from + at, (bytes - at).min(8) as u8)));
+        }
         let mut block = vec![0; bytes as usize];
         self.read(from, &mut block) && self.write(to, &block)
     }
@@ -257,6 +278,10 @@ impl<'w> Space<'w> {
 
 impl Memory for Space<'_> {
     fn read(&mut self, address: u64, size: usize) -> Option<u128> {
+        let own = !self.is_scratch(address);
+        if let Some(log) = self.log.as_mut().filter(|_| own) {
+            log.push((address, size as u8));
+        }
         let mut b = [0; 16];
         Space::read(self, address, &mut b[..size]).then(|| u128::from_le_bytes(b))
     }

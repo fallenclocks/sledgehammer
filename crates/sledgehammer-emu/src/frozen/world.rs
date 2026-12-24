@@ -273,6 +273,24 @@ impl<'s> World<'s> {
         &self.writable
     }
 
+    /// Whether `address` is in memory the game writes its own data to: what it allocated, or
+    /// the writable part of its image, and not the data of a library.
+    #[must_use]
+    pub fn is_own_data(&self, address: u64) -> bool {
+        self.region(address)
+            .is_some_and(|r| r.writable && !r.executable && (r.private || self.is_program(address)))
+    }
+
+    /// Whether `address` may be the virtual table of a class: read-only data of the program
+    /// that starts with the address of code. Unlike [`World::virtual_table`], the code need
+    /// not be a known function, since the shortest ones are listed nowhere.
+    #[must_use]
+    pub fn is_class_table(&self, address: u64) -> bool {
+        address.is_multiple_of(8)
+            && self.read_only.iter().any(|s| (s.0..s.1).contains(&address))
+            && self.u64(address).is_some_and(|first| self.in_code(first))
+    }
+
     /// The function pointers of a virtual table at `address`: none when it is not one.
     pub fn virtual_table(&self, address: u64) -> impl Iterator<Item = u64> + '_ {
         const MAX_SLOTS: u64 = 200;

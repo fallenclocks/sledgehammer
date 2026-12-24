@@ -61,6 +61,8 @@
 //!   and indexed batch provider.
 //! * [`frozen`] reports which functions change the numbers on the screen in a frozen copy
 //!   of the running game, where `sledgehammer-emu` calls them all.
+//! * [`frozen_types`] reports the game's own list of types, found in such a copy: what the
+//!   game calls the fields of its objects, and which members its script functions return.
 //! * [`engine_pack`] loads and checks engine packs (`sledgehammer.engine-pack/1`),
 //!   runs their bounded recipes and identifies which pack applies to a game.
 //! * [`run_directions`] loads and checks run directions
@@ -115,6 +117,7 @@ pub mod experiment;
 pub mod explorer;
 pub mod export;
 pub mod frozen;
+pub mod frozen_types;
 pub mod goal_carry;
 pub mod goals_trace;
 pub mod lifecycle;
