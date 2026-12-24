@@ -63,6 +63,8 @@
 //!   of the running game, where `sledgehammer-emu` calls them all.
 //! * [`frozen_types`] reports the game's own list of types, found in such a copy: what the
 //!   game calls the fields of its objects, and which members its script functions return.
+//! * [`program_types`] reports the same list as far as the program file holds it, with no
+//!   game running, and says how sure each part is.
 //! * [`engine_pack`] loads and checks engine packs (`sledgehammer.engine-pack/1`),
 //!   runs their bounded recipes and identifies which pack applies to a game.
 //! * [`run_directions`] loads and checks run directions
@@ -127,6 +129,7 @@ pub mod narration_trials;
 pub mod next_session;
 pub mod offline;
 pub mod package;
+pub mod program_types;
 pub mod propagate;
 pub mod readers;
 pub mod worker;

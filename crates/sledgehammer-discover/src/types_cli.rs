@@ -1,23 +1,38 @@
 //! CLI handler for `sledgehammer-discover types`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
+
+use sledgehammer_discover::frozen_types::FrozenTypes;
+use sledgehammer_discover::naming::file_sha256;
+use sledgehammer_discover::program_types;
+use sledgehammer_index::type_list;
+use sledgehammer_scan::pe::PeImage;
 
 use super::frozen_cli::Game;
 
 const TYPES_USAGE: &str = "\
-Usage: sledgehammer-discover types (--process <game.exe> | --pid N) [options]
+Usage: sledgehammer-discover types <program.exe or .dll> [options]
+       sledgehammer-discover types (--process <game.exe> | --pid N) [options]
 
-Takes one copy of a running game's memory and finds the game's own list of types in it, as
-many engines keep one for scripts and saves: every type with its name, its size, and the
-name, place and kind of each field. Then it calls the simple functions that types list for
-scripts, such as \"get armor\", in the copy, and tells which member each one returns. No
-layout is given; every part is found by its structure. The game itself is only read, and no
-memory is written to disk. Windows only.
+Finds the game's own list of types, as many engines keep one for scripts and saves: every
+type with its name and its size, and the name, place and kind of each field.
 
-Load a save first, so that the game has objects of its types.
+With a program file it reads the lists that lie in the file as tables, or that its code
+builds at start-up. No game runs, and any system will do. Each place is marked as sure or as
+a lead, and the functions that the same tables name are listed too.
+
+With --process or --pid it takes one copy of a running game's memory and finds the list
+in it. Then it calls the simple functions that types list for scripts, such as \"get armor\",
+in the copy, and tells which member each one returns. The game itself is only read, and no
+memory is written to disk. Windows only. Load a save first, so that the game has objects of
+its types.
+
+No layout is given; every part is found by its structure.
 
 Options:
+  --counts              For a program file: print only how much was found, without any name
   --process <game.exe>  The running game, by the name of its program file
   --pid <N>             The same by process ID
   --copy <how>          auto (default), clone (the game plays on), or pause (the game stands
@@ -32,6 +47,9 @@ Options:
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Default)]
 struct Request {
+    /// The program file, when no running game is asked for.
+    program: Option<PathBuf>,
+    counts: bool,
     game: Game,
     find: Vec<String>,
     addresses: Vec<u64>,
@@ -42,26 +60,49 @@ struct Request {
 fn parse(args: &[String]) -> Result<Request, String> {
     let mut request = Request::default();
     let mut args = args.iter();
+    let mut of_a_game = false;
     while let Some(flag) = args.next() {
         if flag == "--json" {
             request.json = true;
             continue;
         }
+        if flag == "--counts" {
+            request.counts = true;
+            continue;
+        }
         if !flag.starts_with("--") {
-            return Err(format!("unexpected '{flag}'"));
+            if request.program.replace(PathBuf::from(flag)).is_some() {
+                return Err(format!("unexpected '{flag}'"));
+            }
+            continue;
         }
         let value = args.next().ok_or(format!("{flag} needs a value"))?;
         if request.game.option(flag, value)? {
+            of_a_game = true;
             continue;
         }
         match flag.as_str() {
             "--find" if !value.is_empty() => request.find.push(value.clone()),
-            "--address" => request.addresses.push(address(value)?),
+            "--address" => {
+                of_a_game = true;
+                request.addresses.push(address(value)?);
+            }
             "--out" => request.out = Some(PathBuf::from(value)),
             other => return Err(format!("unknown option '{other}'")),
         }
     }
-    request.game.check()?;
+    if request.program.is_some() {
+        if of_a_game {
+            return Err("give a program file or a running game, not both".into());
+        }
+        if request.counts && request.json {
+            return Err("--counts and --json exclude each other".into());
+        }
+    } else if request.counts {
+        return Err("--counts needs a program file".into());
+    } else {
+        request.game.check()?;
+    }
     Ok(request)
 }
 
@@ -77,8 +118,42 @@ pub(crate) fn run_types(args: &[String]) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     parse(args)
-        .and_then(|request| find(&request))
+        .and_then(|request| match &request.program {
+            Some(program) => read(program, &request),
+            None => find(&request),
+        })
         .map_err(|e| format!("types: {e}"))
+}
+
+/// Reads the lists in a program file.
+fn read(program: &Path, request: &Request) -> Result<ExitCode, String> {
+    let start = Instant::now();
+    let bytes = std::fs::read(program).map_err(|e| format!("{}: {e}", program.display()))?;
+    let image = PeImage::from_file_bytes(&bytes).map_err(|e| e.to_string())?;
+    let found = type_list::read(&image, &|line| {
+        eprintln!("{:6.1} s  {line}", start.elapsed().as_secs_f32());
+    });
+    let report = program_types::report(&file_sha256(&bytes), found);
+    let nothing = report.types.is_empty() && report.values.is_empty();
+    if nothing && report.functions.is_empty() {
+        return Err("no list of types found in this program".into());
+    }
+    if request.json {
+        super::print(&report)?;
+    } else if request.counts {
+        print!("{}", program_types::counts(&report));
+    } else {
+        print!("{}", program_types::summary(&report, &request.find));
+    }
+    write(&report, request.out.as_deref())
+}
+
+fn write(report: &FrozenTypes, out: Option<&Path>) -> Result<ExitCode, String> {
+    if let Some(path) = out {
+        let text = serde_json::to_string(report).map_err(|e| e.to_string())?;
+        std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(not(windows))]
@@ -88,7 +163,7 @@ fn find(_: &Request) -> Result<ExitCode, String> {
 
 #[cfg(windows)]
 fn find(request: &Request) -> Result<ExitCode, String> {
-    use sledgehammer_discover::{frozen_types, naming::file_sha256};
+    use sledgehammer_discover::frozen_types;
     use sledgehammer_emu::frozen::{types, World};
 
     let (copy, copied_by) = request.game.take()?;
@@ -103,11 +178,7 @@ fn find(request: &Request) -> Result<ExitCode, String> {
     } else {
         print!("{}", frozen_types::summary(&report, &request.find));
     }
-    if let Some(path) = &request.out {
-        let text = serde_json::to_string(&report).map_err(|e| e.to_string())?;
-        std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    Ok(ExitCode::SUCCESS)
+    write(&report, request.out.as_deref())
 }
 
 #[cfg(test)]
@@ -116,6 +187,14 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split(' ').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_request_can_name_a_program_file() {
+        let request = parse(&args("game.exe --find health --counts --out list.json")).unwrap();
+        assert_eq!(request.program, Some("game.exe".into()));
+        assert_eq!(request.out, Some("list.json".into()));
+        assert!(request.counts);
     }
 
     #[test]
@@ -135,6 +214,12 @@ mod tests {
             "--pid 4 --address here",
             "--pid 4 --number health=87",
             "--pid 4 stray",
+            "--pid 4 --counts",
+            "game.exe --pid 4",
+            "game.exe --address 1F0",
+            "game.exe other.exe",
+            "game.exe --counts --json",
+            "--counts",
             "--pid 4 --out",
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad}");

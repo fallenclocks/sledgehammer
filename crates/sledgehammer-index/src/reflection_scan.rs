@@ -13,6 +13,12 @@
 //!   (`16, 24, 32, 40, 48` bytes) pairing an identifier string pointer (`image_base + rva`)
 //!   with a bounded field offset (`0..=0x10_0000`, `>= 2` distinct offsets).
 //!
+//! A program whose lists [`type_list`](crate::type_list) can read as a whole gives better
+//! answers than single clusters: which number is the offset is settled over all lists together.
+//! Where that reader has read a table or a call, its fields replace the clusters found there.
+//! They come with the name of their type, and numbers that are no offsets do not come at all.
+//! In a program where it is sure of its list, single clusters are left out.
+//!
 //! All detections are static, unverified hypotheses (`verified: false`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -28,6 +34,7 @@ use sledgehammer_scan::sig::MAX_FIELD_OFFSET;
 
 use crate::dehash::Algorithm;
 use crate::reflection::{ReflectionField, MAX_REFLECTION_FIELD_SIZE};
+use crate::type_list::{self, Doubt, Grade, Member, ProgramTypes, Source};
 
 /// Schema identifier for serialized custom-reflection scan reports.
 pub const REFLECTION_SCAN_SCHEMA: &str = "sledgehammer.reflection-scan/1";
@@ -41,14 +48,18 @@ pub const MIN_IDENT_LEN: usize = 2;
 /// Maximum length of an accepted ASCII reflection identifier string.
 pub const MAX_IDENT_LEN: usize = 64;
 
-/// Maximum clusters retained in a single [`ReflectionScanReport`].
-pub const MAX_CLUSTERS: usize = 4096;
+/// Maximum clusters retained in a single [`ReflectionScanReport`]. A type list has one for
+/// each type.
+pub const MAX_CLUSTERS: usize = 32_768;
 
 /// Maximum fields retained per [`ReflectedCluster`].
 pub const MAX_FIELDS_PER_CLUSTER: usize = 4096;
 
 /// Maximum total fields retained across an entire [`ReflectionScanReport`].
 pub const MAX_SCAN_TOTAL_FIELDS: usize = 100_000;
+
+/// Fields with a sure offset in the lists of types of a program that is taken to keep one.
+const FEWEST_SURE: usize = 20;
 
 /// Descriptor table entry strides probed in non-executable sections, in bytes.
 const TABLE_STRIDES: [usize; 5] = [16, 24, 32, 40, 48];
@@ -233,6 +244,19 @@ pub fn scan_reflection_with_vocabulary(
     clusters.extend(scan_call_site_clusters(image, &ident_map, &hash_lookup));
     clusters.extend(scan_static_table_clusters(image, &ident_map, &hash_lookup));
     clusters.extend(crate::initializers::discover_builder_fields(image));
+    let lists = type_list::read(image, &|_| {});
+    let (listed, explained) = (listed_clusters(&lists), Explained::by(&lists));
+    // In a program with a list that is sure, single clusters are chance: line numbers, sizes
+    // and options with a name.
+    let sure = lists
+        .types
+        .iter()
+        .flat_map(|t| &t.members)
+        .filter(|m| m.grade == Grade::Sure);
+    let has_list = sure.count() >= FEWEST_SURE;
+    clusters.retain(|c| c.kind == "builder_chain" || !has_list && !explained.covers(c));
+    let whole: BTreeSet<u32> = listed.iter().map(|c| c.registrar_rva).collect();
+    clusters.extend(listed);
 
     // Deterministic ordering, deduplication, and global capping.
     clusters.sort_by(|a, b| {
@@ -252,11 +276,13 @@ pub fn scan_reflection_with_vocabulary(
         if cluster.entries.len() > budget {
             cluster.entries.truncate(budget);
         }
-        let min_needed = if cluster.kind == "builder_chain" {
-            1
-        } else {
-            MIN_CLUSTER_ENTRIES
-        };
+        // A type of a list that was read as a whole may have a single field.
+        let min_needed =
+            if cluster.kind == "builder_chain" || whole.contains(&cluster.registrar_rva) {
+                1
+            } else {
+                MIN_CLUSTER_ENTRIES
+            };
         if cluster.entries.len() < min_needed {
             continue;
         }
@@ -301,6 +327,90 @@ pub fn scan_reflection_with_vocabulary(
             distinct_types: distinct_type_names.len(),
         },
         clusters: retained,
+    }
+}
+
+/// The types of a program's lists as clusters, one for each list. Parts of a field are left
+/// out, and so are places that are known to be wrong.
+fn listed_clusters(lists: &ProgramTypes) -> Vec<ReflectedCluster> {
+    let mut clusters = Vec::new();
+    for t in &lists.types {
+        let (kind, registrar_rva) = match t.source {
+            Source::Data(at) => ("table", at),
+            Source::Code(at) => ("call_site", at),
+        };
+        let known =
+            |m: &&Member| !m.part && !matches!(m.doubt, Some(Doubt::Outside | Doubt::Shared));
+        let entries: Vec<ScannedField> = t
+            .members
+            .iter()
+            .filter(known)
+            .filter_map(|m| {
+                Some(ScannedField {
+                    class_name: t.name.clone(),
+                    field_name: m.name.clone(),
+                    offset: m.offset.filter(|&o| o <= MAX_FIELD_OFFSET)?,
+                    size: None,
+                    type_tag: m.kind.clone(),
+                    site_rva: m.at,
+                    key_kind: None,
+                    target_kind: Some("offset".to_owned()),
+                })
+            })
+            .take(MAX_FIELDS_PER_CLUSTER)
+            .collect();
+        if !entries.is_empty() {
+            clusters.push(ReflectedCluster {
+                registrar_rva,
+                kind: kind.to_owned(),
+                entries,
+            });
+        }
+    }
+    clusters
+}
+
+/// The tables and calls that the reader of whole lists has read.
+struct Explained {
+    /// First and last entry of each table, sorted.
+    tables: Vec<(u32, u32)>,
+    calls: HashSet<u32>,
+}
+
+impl Explained {
+    fn by(lists: &ProgramTypes) -> Self {
+        let mut tables = Vec::new();
+        let mut calls = HashSet::new();
+        for t in &lists.types {
+            let entries = t.members.iter().map(|m| m.at);
+            if matches!(t.source, Source::Code(_)) {
+                calls.extend(entries);
+            } else if let (Some(from), Some(to)) = (entries.clone().min(), entries.max()) {
+                tables.push((from, to));
+            }
+        }
+        for table in &lists.function_tables {
+            let rows = u32::try_from(table.rows).unwrap_or(0).saturating_sub(1);
+            tables.push((table.start, table.start + rows * table.step));
+        }
+        for list in &lists.values {
+            if let Source::Data(at) = list.source {
+                tables.push((at, at));
+            }
+        }
+        tables.sort_unstable();
+        Explained { tables, calls }
+    }
+
+    /// Whether most entries of a cluster lie in what was read.
+    fn covers(&self, cluster: &ReflectedCluster) -> bool {
+        let read = |at: u32| {
+            let before = self.tables.partition_point(|t| t.0 <= at);
+            let table = before.checked_sub(1).map(|n| self.tables[n]);
+            self.calls.contains(&at) || table.is_some_and(|t| at <= t.1)
+        };
+        let count = cluster.entries.iter().filter(|e| read(e.site_rva)).count();
+        2 * count >= cluster.entries.len()
     }
 }
 

@@ -1,5 +1,6 @@
 //! The report of a game's own list of types (`sledgehammer.frozen-types/1`): what the game
-//! calls the parts of its objects, found in a frozen copy of it.
+//! calls the parts of its objects, found in a frozen copy of it, or in its program file (see
+//! [`program_types`](crate::program_types)).
 //!
 //! It holds the names that the game gives to its types, fields and functions, and where they
 //! are in one build. It holds no values. The names come from the game itself, but which name
@@ -23,15 +24,62 @@ pub struct FrozenTypes {
     pub schema: String,
     /// SHA-256 of the program file.
     pub build: String,
-    /// `clone` when the game played on, `pause` when it stood still for the copy.
+    /// `clone` when the game played on, `pause` when it stood still for the copy, `file` when
+    /// the program file was read and no game.
     pub copied_by: String,
     /// Where the game's records keep what, for reading them in the running game.
-    pub layout: LayoutSeen,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<LayoutSeen>,
     /// Every type, by name.
     pub types: Vec<TypeSeen>,
     /// The addresses that were asked about.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub places: Vec<PlaceSeen>,
+    /// Functions that a table in the program file names, by address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<NamedCode>,
+    /// Names with numbers that are no places, such as the choices of a setting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<ValuesSeen>,
+}
+
+/// Where in the program file something was read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadFrom {
+    /// `data` for a table that the compiler laid down, `code` for a function that hands over
+    /// the parts one by one.
+    pub from: String,
+    /// RVA of the table or the function.
+    pub rva: u32,
+    /// RVA of the record that owns the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<u32>,
+}
+
+/// A function that a table names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedCode {
+    /// Its name.
+    pub name: String,
+    /// RVA of its code.
+    pub rva: u32,
+    /// RVA of the row that names it.
+    pub at: u32,
+}
+
+/// A list of names with numbers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValuesSeen {
+    /// Its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The names, each with its number.
+    pub values: Vec<(String, u32)>,
+    /// Where it was read.
+    pub read_from: ReadFrom,
 }
 
 /// Where the parts of the game's records stand, in bytes from the start of each record.
@@ -107,7 +155,8 @@ pub struct FunctionLayout {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TypeSeen {
-    /// Its name.
+    /// Its name; empty when it was read from the program file and nothing near its list says
+    /// it.
     pub name: String,
     /// Another name of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,6 +177,9 @@ pub struct TypeSeen {
     /// The functions it lists.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub functions: Vec<FunctionSeen>,
+    /// Where in the program file it was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_from: Option<ReadFrom>,
 }
 
 /// One field.
@@ -136,15 +188,37 @@ pub struct TypeSeen {
 pub struct FieldSeen {
     /// Its name; empty when the game's memory did not hold it.
     pub name: String,
-    /// Where in the object its value is.
-    pub offset: u32,
-    /// The kind of its value, as the game calls it.
+    /// Other texts that stand for the same field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_names: Vec<String>,
+    /// Where in the object its value is; none when a list in the program file does not tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
+    /// The bit there that holds its value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit: Option<u8>,
+    /// The kind of its value, as the game calls it. In a program file it may only be a number
+    /// that tells kinds apart, or `#` and the address of what tells it.
     pub kind: String,
     /// Bytes of the value; 0 when not known.
     pub size: u32,
     /// The value is in a block of its own, and `offset` counts from there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub apart: bool,
+    /// In a program file: how sure the offset is, `sure` or `lead`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade: Option<String>,
+    /// Why it is only a lead: `outside` the type, out of `order`, `shared` with another field,
+    /// `unconfirmed` because the size of the type is not known, or the `name` of the field or its
+    /// type is not certain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doubt: Option<String>,
+    /// The entry describes a part of the field beside it, such as the elements of a list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub part: bool,
+    /// RVA of the entry, or of the call that hands the field over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u32>,
 }
 
 /// One function that a type lists.
@@ -260,13 +334,15 @@ pub fn report(
                 .iter()
                 .map(|f| FieldSeen {
                     name: f.name.clone(),
-                    offset: f.offset,
+                    offset: Some(f.offset),
                     kind: name(f.kind),
                     size: list.size(f.kind),
                     apart: f.apart,
+                    ..FieldSeen::default()
                 })
                 .collect(),
             functions: Vec::new(),
+            read_from: None,
         })
         .collect();
     let places: HashMap<u64, usize> = list.types.keys().copied().zip(0..).collect();
@@ -284,7 +360,7 @@ pub fn report(
         schema: FROZEN_TYPES_SCHEMA.into(),
         build: build.into(),
         copied_by: copied_by.into(),
-        layout: layout(list, &rva),
+        layout: Some(layout(list, &rva)),
         types,
         places: addresses
             .iter()
@@ -299,6 +375,8 @@ pub fn report(
                 }
             })
             .collect(),
+        functions: Vec::new(),
+        values: Vec::new(),
     }
 }
 
@@ -404,14 +482,7 @@ pub fn summary(report: &FrozenTypes, find: &[String]) -> String {
         };
     }
     for text in find {
-        let found = matching(types, text);
-        let _ = writeln!(out, "\n\"{text}\": {}", found.len());
-        for line in found.iter().take(SHOWN) {
-            let _ = writeln!(out, "  {line}");
-        }
-        if found.len() > SHOWN {
-            let _ = writeln!(out, "  and {} more in the report", found.len() - SHOWN);
-        }
+        show(&mut out, text, &matching(types, text));
     }
     let _ = writeln!(
         out,
@@ -419,6 +490,17 @@ pub fn summary(report: &FrozenTypes, find: &[String]) -> String {
          copy: look at a value in the running game before you rely on it."
     );
     out
+}
+
+/// Writes the lines that were found for one text.
+pub(crate) fn show(out: &mut String, text: &str, found: &[String]) {
+    let _ = writeln!(out, "\n\"{text}\": {}", found.len());
+    for line in found.iter().take(SHOWN) {
+        let _ = writeln!(out, "  {line}");
+    }
+    if found.len() > SHOWN {
+        let _ = writeln!(out, "  and {} more in the report", found.len() - SHOWN);
+    }
 }
 
 /// A line for every type, field and function whose name holds `text`, in any case.
@@ -441,7 +523,10 @@ fn matching(types: &[TypeSeen], text: &str) -> Vec<String> {
             let apart = if f.apart { " of its own block" } else { "" };
             out.push(format!(
                 "{} +0x{:X}{apart}: {}, {}",
-                t.name, f.offset, f.name, f.kind
+                t.name,
+                f.offset.unwrap_or(0),
+                f.name,
+                f.kind
             ));
         }
         for f in t.functions.iter().filter(|f| holds(&f.name)) {
@@ -569,7 +654,7 @@ mod tests {
         let get = &fighter.functions[0];
         assert_eq!(get.rva, Some(0x1480));
         assert_eq!(get.returns.as_ref().map(|m| m.offset), Some(0x18));
-        let function = report.layout.function.as_ref().unwrap();
+        let function = report.layout.as_ref().unwrap().function.as_ref().unwrap();
         assert_eq!(
             (function.number, &function.tables[..]),
             (Some(8), &[0x21000][..])
