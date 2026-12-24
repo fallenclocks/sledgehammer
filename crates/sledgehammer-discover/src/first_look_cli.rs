@@ -183,8 +183,15 @@ fn summary(found: &FirstLook, bare: bool) -> String {
         (false, "\nTry first, with the game closed:"),
         (true, "\nThen, with the game running:"),
     ] {
+        let mut steps = found
+            .plan
+            .iter()
+            .filter(|s| s.needs_game == needs_game)
+            .peekable();
+        if steps.peek().is_none() {
+            continue;
+        }
         let _ = writeln!(out, "{title}");
-        let steps = found.plan.iter().filter(|s| s.needs_game == needs_game);
         for (n, step) in steps.enumerate() {
             let _ = writeln!(out, "{:>3}. {}: {}", n + 1, step.what, step.why);
             if !bare {

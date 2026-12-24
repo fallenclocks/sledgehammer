@@ -198,4 +198,6 @@ fn a_partly_scrambled_program_is_reported_and_left_alone_while_it_runs() {
     let done = first_look(dir.path(), &["--no-save"]);
     let text = String::from_utf8(done.stdout).unwrap();
     assert!(text.contains("25% of it is scrambled on disk"), "{text}");
+    let any = plan.iter().any(|s| s["needs_game"] == true);
+    assert_eq!(text.contains("with the game running:"), any, "{text}");
 }
