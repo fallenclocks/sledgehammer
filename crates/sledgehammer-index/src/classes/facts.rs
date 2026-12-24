@@ -852,8 +852,8 @@ impl<'p, 'a> Walker<'p, 'a> {
         for r in LOST {
             state.general[r] = self.terms.unknown();
         }
-        for r in 0..6 {
-            state.vector[r] = self.terms.unknown();
+        for lost in &mut state.vector[..6] {
+            *lost = self.terms.unknown();
         }
         state.general[RAX] = self.terms.make(Expr::Result(at));
         state.vector[0] = self.terms.make(Expr::Decimal(at));

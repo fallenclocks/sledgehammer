@@ -139,8 +139,8 @@ impl<'a> Program<'a> {
     fn find_code_pointers(&self) -> Vec<(u32, u32)> {
         let mut found = Vec::new();
         for (section, bytes) in self.image.data_sections() {
-            for (n, word) in bytes.chunks_exact(8).enumerate() {
-                let value = u64::from_le_bytes(word.try_into().expect("eight bytes"));
+            for (n, word) in bytes.as_chunks().0.iter().enumerate() {
+                let value = u64::from_le_bytes(*word);
                 let target = self.pointed(value);
                 if target > 0 && self.is_code(target) {
                     found.push((section.virtual_address + 8 * n as u32, target as u32));

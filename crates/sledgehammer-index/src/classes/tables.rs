@@ -376,7 +376,7 @@ impl Tables {
 
     fn find_sizes(&mut self, code: &Code) {
         let mut sizes: BTreeMap<Table, Counter<i64>> = BTreeMap::new();
-        for (&function, _) in &self.slots {
+        for &function in self.slots.keys() {
             let Some(f) = code.get(function).filter(|f| f.calls.len() <= 60) else {
                 continue;
             };
