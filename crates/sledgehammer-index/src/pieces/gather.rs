@@ -176,7 +176,8 @@ fn functions(
             .filter(|&p| p != rf.begin);
         if let Some((before, _)) = out.last_mut() {
             // A part right behind the function it belongs to is one with it.
-            if part_of.is_some() && rf.begin.wrapping_sub(before.end) < 16 {
+            let own = part_of.is_some_and(|p| p == before.start || Some(p) == before.part_of);
+            if own && rf.begin.wrapping_sub(before.end) < 16 {
                 before.end = rf.end;
                 continue;
             }

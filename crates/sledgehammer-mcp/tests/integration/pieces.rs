@@ -83,6 +83,7 @@ fn names_that_a_model_is_not_sure_of_are_only_descriptions() {
             Some("added"),
             Some("described"),
             Some("kept"),
+            Some("kept"),
             None,
             None,
             None
