@@ -1,0 +1,171 @@
+//! Decides which names are sure and which are leads.
+
+use std::collections::HashMap;
+
+use sledgehammer_scan::Rva;
+
+use super::receivers::Spoken;
+use super::{text, Contained, Doubt, Grade, SelfName};
+
+/// Functions of one source file stand closer together than this.
+const NEAR: u32 = 0x2_0000;
+/// Named functions looked at on each side for one of the same class.
+const NEIGHBOURS: usize = 3;
+/// A shorter name may be any text.
+const MIN_NAME: usize = 3;
+
+/// The names that one function hands to logs and assertions, in the order of its code.
+#[derive(Debug)]
+pub(super) struct Said {
+    pub function: u32,
+    pub names: Vec<Spoken>,
+}
+
+/// One name that a function says, with the first line it is said on.
+fn contained(said: &Said) -> Vec<Contained> {
+    let mut out: Vec<Contained> = Vec::new();
+    for s in &said.names {
+        match out.iter_mut().find(|c| c.name == s.name) {
+            Some(c) => {
+                if c.file.is_none() {
+                    c.file.clone_from(&s.file);
+                    c.line = s.line;
+                } else if c.file == s.file {
+                    c.line = c.line.into_iter().chain(s.line).min();
+                }
+            }
+            None => out.push(Contained {
+                name: s.name.clone(),
+                file: s.file.clone(),
+                line: s.line,
+            }),
+        }
+    }
+    out
+}
+
+/// A function whose name is not in doubt yet.
+struct Candidate<'a> {
+    function: u32,
+    name: &'a Contained,
+}
+
+impl Candidate<'_> {
+    fn class(&self) -> Option<&str> {
+        self.name.name.rsplit("::").nth(1)
+    }
+
+    fn method(&self) -> &str {
+        self.name.name.rsplit("::").next().unwrap_or_default()
+    }
+
+    /// Compilers sort the functions of a file by name, or leave them in the order of the
+    /// source. Does this one come after `other` in either order?
+    fn follows(&self, other: &Self) -> (bool, bool) {
+        let key = |c: &Self| (c.method().to_owned(), c.name.name.clone());
+        (key(other) < key(self), other.name.line < self.name.line)
+    }
+}
+
+/// The name of every function that says one.
+pub(super) fn names(said: &[Said]) -> Vec<SelfName> {
+    let mentions: Vec<(u32, Vec<Contained>)> =
+        said.iter().map(|s| (s.function, contained(s))).collect();
+    let mut speakers: HashMap<&str, usize> = HashMap::new();
+    for one in mentions.iter().flat_map(|(_, names)| names) {
+        *speakers.entry(&one.name).or_default() += 1;
+    }
+    // A name that no other function says, of a function that says only one such name.
+    let own = |names: &[Contained]| -> Vec<usize> {
+        (0..names.len())
+            .filter(|&k| speakers[names[k].name.as_str()] == 1)
+            .collect()
+    };
+    let candidates: Vec<Candidate<'_>> = mentions
+        .iter()
+        .filter_map(|(function, names)| match own(names)[..] {
+            [k] => Some(Candidate {
+                function: *function,
+                name: &names[k],
+            }),
+            _ => None,
+        })
+        .collect();
+    mentions
+        .iter()
+        .map(|(function, names)| {
+            let own = own(names);
+            let at = own.first().copied().unwrap_or(0);
+            let doubt = match own.len() {
+                0 => Some(Doubt::SaidElsewhere),
+                1 => {
+                    let at = candidates.partition_point(|c| c.function < *function);
+                    doubt(&candidates, at)
+                }
+                _ => Some(Doubt::SeveralNames),
+            };
+            let mut contains = names.clone();
+            let Contained { name, file, line } = contains.remove(at);
+            SelfName {
+                function: Rva(*function),
+                name,
+                grade: if doubt.is_none() {
+                    Grade::Sure
+                } else {
+                    Grade::Lead
+                },
+                doubt,
+                file,
+                line,
+                contains,
+            }
+        })
+        .collect()
+}
+
+fn doubt(candidates: &[Candidate<'_>], at: usize) -> Option<Doubt> {
+    let c = &candidates[at];
+    if c.method().starts_with('~') {
+        Some(Doubt::Destructor)
+    } else if c.method().len() < MIN_NAME || !text::is_compound(&c.name.name) {
+        Some(Doubt::PlainWord)
+    } else if c.name.file.as_deref().is_some_and(text::is_header) {
+        Some(Doubt::Header)
+    } else if out_of_order(candidates, at) {
+        Some(Doubt::OutOfOrder)
+    } else if among_strangers(candidates, at) {
+        Some(Doubt::OtherClasses)
+    } else {
+        None
+    }
+}
+
+/// Does the function stand between two of its file that neither the names nor the lines
+/// put it between?
+fn out_of_order(candidates: &[Candidate<'_>], at: usize) -> bool {
+    let c = &candidates[at];
+    if c.name.file.is_none() {
+        return false;
+    }
+    let near = |x: &&Candidate<'_>| x.function.abs_diff(c.function) < NEAR;
+    let same = |x: &&Candidate<'_>| x.name.file == c.name.file;
+    let before = candidates[..at].iter().rfind(same).filter(near);
+    let after = candidates[at + 1..].iter().find(same).filter(near);
+    let (Some(before), Some(after)) = (before, after) else {
+        return false;
+    };
+    let (a, b) = (c.follows(before), after.follows(c));
+    !(a.0 && b.0 || a.1 && b.1)
+}
+
+/// Is the function a method of a class that no neighbour is of? Methods of a class stand
+/// together, so it is often one that was built into another function.
+fn among_strangers(candidates: &[Candidate<'_>], at: usize) -> bool {
+    let c = &candidates[at];
+    let Some(class) = c.class() else { return false };
+    let from = at.saturating_sub(NEIGHBOURS);
+    let to = (at + NEIGHBOURS + 1).min(candidates.len());
+    let near = |x: &&Candidate<'_>| x.function.abs_diff(c.function) < NEAR;
+    let others = candidates[from..at].iter().chain(&candidates[at + 1..to]);
+    !others.filter(near).any(|x| x.class() == Some(class))
+}

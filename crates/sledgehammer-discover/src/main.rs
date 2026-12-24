@@ -419,7 +419,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--min-evidence" => {
                 let g = it.next().ok_or("--min-evidence needs a grade")?;
                 out.min_evidence = Some(Evidence::from_word(g).ok_or_else(|| {
-                    format!("unknown grade '{g}' (ai_proposed, rtti_slot, registry_hash, registry_name, archive_matched, live_traced, mutation_verified)")
+                    format!("unknown grade '{g}' (ai_proposed, rtti_slot, self_named, registry_hash, registry_name, archive_matched, live_traced, mutation_verified)")
                 })?);
             }
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
