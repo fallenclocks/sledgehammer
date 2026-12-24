@@ -94,10 +94,10 @@ The names were compared on a player's PC with the symbols of Satisfactory and wi
 | | Satisfactory, game module | Satisfactory, engine module | Cyberpunk 2077 |
 | --- | --- | --- | --- |
 | Class names right and wrong | 175 and 2 | 117 and 1 | 6,480 and 3 |
-| Members with a name | 987 | 624 | 10,570 |
-| Of these with a known user, `sure` or `likely` | 84% | 84% | 60% |
+| Members with a name | 985 | 602 | 10,764 |
+| Of these with a function that surely uses them | 815 | 501 | 5,078 |
 
-Satisfactory has few names here because most of its types in the list have no size or no class table of their own. The numbers are from before the parents were taken from the list.
+Satisfactory has few names here because most entries of its list are the parameters of functions, and the list does not tell parents. On Cyberpunk 2077 `derives_from` names the direct parent for 4,383 of 6,546 classes, against 767 without the list.
 
 ## How it works
 
