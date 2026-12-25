@@ -534,6 +534,27 @@ jobs:
           if ($s.passes.Count -ne 1 -or $s.read_in_any -lt 1) { throw "the snapshot report read no functions" }
           Write-Host "snapshot: $($s.read_in_any) functions read, $($s.on_disk.functions | ConvertTo-Json -Compress) on disk"
           if (Test-Path (Join-Path $game "Sledgehammer")) { throw "the harness left the Sledgehammer folder in the game folder" }
+      - name: Record scenario without parts of the core in the dummy host
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $game = Join-Path $env:RUNNER_TEMP "dummy-game"
+          $out = Join-Path $env:RUNNER_TEMP "selftest-leave-out"
+          # Every part except the swapchain hooks, which drive the frames the run counts.
+          $parts = "file-hooks", "exit-hook", "crash-watcher", "live-link"
+          ./scripts/selftest/selftest.ps1 -GameProfile scripts/selftest/games/dummy.psd1 -GameDir $game -BinDir target/release -OutDir $out -Scenario record -WatchOnly -LeaveOut $parts -RecordMinutes 1 -HarvestSeconds 0 -NoOpen
+          $code = $LASTEXITCODE
+          $run = Get-ChildItem $out -Directory | Select-Object -Last 1
+          $results = Get-ChildItem $run.FullName -Recurse -File -Filter core-results.jsonl | Select-Object -First 1
+          $lines = @(Get-Content $results.FullName)
+          $lines | Write-Host
+          if ($code -ne 0) { throw "the record scenario without parts failed in the dummy host (exit code $code)" }
+          $cases = @($lines | ConvertFrom-Json | Where-Object { $_.type -eq "case" })
+          foreach ($id in "hooks.files", "crashwatch.start", "record.live") {
+            if (-not ($cases | Where-Object { $_.id -eq $id -and $_.status -eq "SKIP" })) { throw "$id was not left out" }
+          }
+          $swapchain = $cases | Where-Object { $_.id -eq "hooks.swapchain" } | Select-Object -Last 1
+          if ($swapchain.status -ne "PASS" -or $swapchain.detail -match "ExitProcess") { throw "hooks.swapchain: $($swapchain | ConvertTo-Json -Compress)" }
       - name: AI session in the dummy host
         shell: pwsh
         run: |

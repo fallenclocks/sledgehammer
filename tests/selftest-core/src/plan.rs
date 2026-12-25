@@ -49,6 +49,24 @@ impl Scenario {
     }
 }
 
+/// A part of the core a test launch can leave out, to find which one upsets a game.
+/// The safety gate is not one of them: it always runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Part {
+    /// The `CreateFileW` and DirectStorage hooks.
+    FileHooks,
+    /// The swapchain hooks. The `ExitProcess` hook goes with them. Without them no
+    /// `Present` is seen: no heartbeat, and Stage 1 runs from the fallback timer.
+    SwapchainHooks,
+    /// The `ExitProcess` hook alone.
+    ExitHook,
+    /// The crash watcher and its exception filter.
+    CrashWatcher,
+    /// The live link's pipe.
+    LiveLink,
+}
+
 fn default_nonce() -> String {
     "none".to_string()
 }
@@ -218,6 +236,9 @@ pub struct Plan {
     /// invalid, so the core falls back to the default plan, which probes nothing.
     #[serde(default)]
     pub refuse_discovery_probes: bool,
+    /// Record scenario with `watch_only`: parts of the core this launch runs without.
+    #[serde(default)]
+    pub leave_out: Vec<Part>,
 }
 
 /// Longest AI session: the harness's own limit for a recording (240 minutes).
@@ -256,6 +277,7 @@ impl Default for Plan {
             autopilot_launch: None,
             boot_canaries: Vec::new(),
             refuse_discovery_probes: false,
+            leave_out: Vec::new(),
         }
     }
 }
@@ -279,6 +301,12 @@ impl std::fmt::Display for PlanError {
 }
 
 impl Plan {
+    /// Whether this launch runs without `part`.
+    #[must_use]
+    pub fn leaves_out(&self, part: Part) -> bool {
+        self.leave_out.contains(&part)
+    }
+
     /// Parses and checks a plan.
     ///
     /// # Errors
@@ -412,6 +440,11 @@ impl Plan {
                 ));
             }
         }
+        if !self.leave_out.is_empty() && (!self.watch_only || self.ai_session) {
+            return Err(PlanError::Invalid(
+                "leave_out needs the record scenario with watch_only and no AI session",
+            ));
+        }
         if self.refuse_discovery_probes && self.scenario == Scenario::Record {
             return Err(PlanError::Invalid(
                 "an engine-pack hazard refuses discovery probes in this game, so it has no record scenario",
@@ -532,10 +565,24 @@ mod tests {
             r#"{"scenario":"record","watch_only":true,"harvest_only":true}"#,
             r#"{"scenario":"record","watch_only":true,"ai_session":true}"#,
             r#"{"scenario":"record","watch_only":true,"play_script":"play.json"}"#,
+            r#"{"scenario":"record","leave_out":["file-hooks"]}"#,
+            r#"{"scenario":"record","watch_only":true,"leave_out":["gate"]}"#,
+            r#"{"scenario":"record","watch_only":true,"ai_session":true,"record_seconds":60,"leave_out":["live-link"]}"#,
             "not json",
         ] {
             assert!(Plan::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn parts_can_be_left_out_of_a_watch_only_launch() {
+        let plan = Plan::parse(
+            r#"{"scenario":"record","watch_only":true,"leave_out":["file-hooks","swapchain-hooks","exit-hook","crash-watcher","live-link"]}"#,
+        )
+        .unwrap();
+        assert_eq!(plan.leave_out.len(), 5);
+        assert!(plan.leaves_out(Part::FileHooks));
+        assert!(!Plan::default().leaves_out(Part::FileHooks));
     }
 
     #[test]
