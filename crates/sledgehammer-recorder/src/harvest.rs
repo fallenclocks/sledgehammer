@@ -203,12 +203,7 @@ impl Harvester {
                 };
                 let mut merged: Option<Harvest> = None;
                 let mut merged_db: Option<AddressDb> = None;
-                let mut snapshots = match options.snapshot_out.as_ref().map(|_| std::fs::read(&exe))
-                {
-                    Some(Ok(file)) => Some(Snapshots::new(&file, &sha)),
-                    Some(Err(e)) => return push(Err(format!("{}: {e}", exe.display()))),
-                    None => None,
-                };
+                let mut snapshots = options.snapshot_out.as_ref().map(|_| Snapshots::new(&sha));
                 let mut next = first;
                 let mut pass = 0u32;
                 loop {
@@ -219,6 +214,11 @@ impl Harvester {
                         std::thread::sleep(Duration::from_millis(200));
                     }
                     pass += 1;
+                    let every = every.filter(|e| !e.is_zero());
+                    let last = every.is_none() || pass == options.max_passes;
+                    // Reading the program file is much work, so it never falls into the
+                    // game's start: it comes with the last pass, or the first of no fixed end.
+                    let read_file = last || (options.max_passes == 0 && pass == 1);
                     let taken = format!(
                         "in-process, {pass} pass(es), the last {} s after the first frame",
                         begun.elapsed().as_secs()
@@ -229,14 +229,13 @@ impl Harvester {
                         &sha,
                         &taken,
                         pass,
+                        read_file.then_some(exe.as_path()),
                         &mut merged,
                         &mut merged_db,
                         &mut snapshots,
                     ));
                     match every {
-                        Some(e) if !e.is_zero() && pass != options.max_passes => {
-                            next = begun.elapsed() + e
-                        }
+                        Some(e) if !last => next = begun.elapsed() + e,
                         _ => return,
                     }
                 }
@@ -319,6 +318,7 @@ fn run(
     sha: &str,
     taken: &str,
     pass: u32,
+    file: Option<&std::path::Path>,
     merged: &mut Option<Harvest>,
     merged_db: &mut Option<AddressDb>,
     snapshots: &mut Option<Snapshots>,
@@ -352,9 +352,16 @@ fn run(
     let image_bytes = copy.len() as u64;
     drop(image);
     drop(copy);
-    if let (Some(path), Some(found), Some(s)) = (&options.snapshot_out, found, &snapshots) {
+    if let (Some(path), Some(found), Some(s)) = (&options.snapshot_out, found, snapshots.as_mut()) {
+        // Written before the file is read, so that nothing which happens there loses the pass.
         write_json_atomic(path, s.report())?;
         write_json_atomic(&path.with_extension("found.json"), &found)?;
+        drop(found);
+        if let Some(exe) = file {
+            let file = std::fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+            s.read_file(&file);
+            write_json_atomic(path, s.report())?;
+        }
     }
     // Scan heap/data descriptor objects only after dropping the private module copy
     // so our own copy buffer is never scanned as heap.
