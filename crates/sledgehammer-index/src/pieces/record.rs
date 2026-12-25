@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use sledgehammer_scan::pe::PeImage;
+use sledgehammer_scan::rva::Rva;
 
 /// `IMAGE_DEBUG_TYPE_POGO`.
 const DEBUG_TYPE_POGO: u32 = 13;
@@ -72,32 +73,42 @@ fn u32_at(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.try_into().ok()?))
 }
 
-/// Reads the record. `None` when Microsoft's linker did not make this file.
+/// Reads the record, from a program file or from a copy of a loaded one. `None` when
+/// Microsoft's linker did not make the program.
 pub(super) fn read(image: &PeImage<'_>) -> Option<Record> {
-    let data = image.file_bytes()?;
+    let data = image.headers();
     let headers = u32_at(data, 0x3C)? as usize;
     // Between the DOS stub and the headers, on a four-byte boundary.
     (0x40..headers.min(data.len()))
         .step_by(4)
         .find(|&at| data.get(at..at + 4) == Some(b"Rich"))?;
-    let (kind, groups) = groups(data, headers).unwrap_or((LinkKind::Unrecorded, Vec::new()));
+    let (kind, groups) = groups(image, headers).unwrap_or((LinkKind::Unrecorded, Vec::new()));
     Some(Record { kind, groups })
 }
 
-fn groups(data: &[u8], headers: usize) -> Option<(LinkKind, Vec<Group>)> {
+fn groups(image: &PeImage<'_>, headers: usize) -> Option<(LinkKind, Vec<Group>)> {
+    let data = image.headers();
     let optional = headers.checked_add(24)?;
     if u32_at(data, optional + 108)? as usize <= DEBUG_DIRECTORY {
         return None;
     }
     let entry = optional + 112 + DEBUG_DIRECTORY * 8;
     let (rva, size) = (u32_at(data, entry)?, u32_at(data, entry + 4)? as usize);
-    let at = file_offset(data, headers, rva)?;
-    let pogo = (0..(size / DEBUG_ENTRY).min(32))
-        .map(|n| at + n * DEBUG_ENTRY)
-        .find(|&e| u32_at(data, e + 12) == Some(DEBUG_TYPE_POGO))?;
-    let len = u32_at(data, pogo + 16)? as usize;
-    let from = u32_at(data, pogo + 24)? as usize;
-    let list = data.get(from..from.checked_add(len)?)?;
+    let count = (size / DEBUG_ENTRY).min(32);
+    let entries = image.read(Rva(rva), count * DEBUG_ENTRY)?;
+    let pogo = entries
+        .as_chunks::<DEBUG_ENTRY>()
+        .0
+        .iter()
+        .find(|e| u32_at(&e[..], 12) == Some(DEBUG_TYPE_POGO))?;
+    let len = u32_at(pogo, 16)? as usize;
+    let list = match image.file_bytes() {
+        Some(file) => {
+            let from = u32_at(pogo, 24)? as usize;
+            file.get(from..from.checked_add(len)?)?
+        }
+        None => image.read(Rva(u32_at(pogo, 20)?), len)?,
+    };
     // The four letters stand in a number, so they read backwards in the file.
     let kind = match &u32_at(list, 0)?.to_be_bytes() {
         [0, 0, 0, 0] => LinkKind::Plain,
@@ -125,15 +136,4 @@ fn groups(data: &[u8], headers: usize) -> Option<(LinkKind, Vec<Group>)> {
         at = (at + 8 + name.len() + 1).next_multiple_of(4);
     }
     Some((kind, out))
-}
-
-fn file_offset(data: &[u8], headers: usize, rva: u32) -> Option<usize> {
-    let count = u32_at(data, headers + 4)? >> 16;
-    let optional_size = u32_at(data, headers + 20)? & 0xFFFF;
-    let table = headers + 24 + optional_size as usize;
-    (0..count as usize).map(|n| table + n * 40).find_map(|s| {
-        let (start, raw) = (u32_at(data, s + 12)?, u32_at(data, s + 16)?);
-        let inside = rva.checked_sub(start).filter(|&d| d < raw)?;
-        Some(u32_at(data, s + 20)? as usize + inside as usize)
-    })
 }

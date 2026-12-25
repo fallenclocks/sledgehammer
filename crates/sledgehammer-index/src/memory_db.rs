@@ -186,16 +186,7 @@ fn reserved_after(steps: &[PrologStep], end: u8) -> u32 {
         .sum()
 }
 
-fn agrees(step: &PrologStep, insn: &Instruction, steps: &[PrologStep], frame_reg: u8) -> bool {
-    let based_on_frame = || {
-        insn.memory_base() == Register::RSP
-            || (frame_reg != 0 && register_number(insn.memory_base()) == Some(frame_reg))
-    };
-    let displacement_fits = || {
-        insn.memory_base() != Register::RSP
-            || insn.memory_displacement64()
-                == u64::from(step.value.saturating_sub(reserved_after(steps, step.end)))
-    };
+fn agrees(step: &PrologStep, insn: &Instruction, frame_reg: u8) -> bool {
     match step.op {
         UWOP_PUSH_NONVOL => {
             insn.mnemonic() == Mnemonic::Push
@@ -224,24 +215,68 @@ fn agrees(step: &PrologStep, insn: &Instruction, steps: &[PrologStep], frame_reg
                 && insn.op0_kind() == OpKind::Register
                 && register_number(insn.op0_register()) == Some(frame_reg)
         }
-        UWOP_SAVE_NONVOL | UWOP_SAVE_NONVOL_FAR => {
-            insn.mnemonic() == Mnemonic::Mov
-                && insn.op0_kind() == OpKind::Memory
-                && insn.op1_kind() == OpKind::Register
-                && register_number(insn.op1_register()) == Some(step.info)
-                && based_on_frame()
-                && displacement_fits()
-        }
-        UWOP_SAVE_XMM128 | UWOP_SAVE_XMM128_FAR => {
-            matches!(
-                insn.mnemonic(),
-                Mnemonic::Movaps | Mnemonic::Movups | Mnemonic::Movdqa | Mnemonic::Movdqu
-            ) && insn.op0_kind() == OpKind::Memory
-                && based_on_frame()
-        }
         // Operations this test does not model do not count against it.
         _ => true,
     }
+}
+
+/// A register saved in the prologue: its number, whether it is a vector register, and
+/// where from the final stack pointer it went.
+type Saved = (u8, bool, i64);
+
+/// The registers that the prologue saves. Compilers save through the stack pointer and
+/// through copies of it, such as `mov rax, rsp` or `lea r11, [rsp+80h]`.
+fn saves(prologue: &BTreeMap<usize, Instruction>, steps: &[PrologStep]) -> Vec<Saved> {
+    let mut copies: Vec<(Register, i64)> = Vec::new();
+    let mut out = Vec::new();
+    for (&end, insn) in prologue {
+        let end = u8::try_from(end).unwrap_or(u8::MAX);
+        let from_final = |base: Register| {
+            if base == Register::RSP {
+                return Some(i64::from(reserved_after(steps, end)));
+            }
+            copies.iter().rev().find(|c| c.0 == base).map(|c| c.1)
+        };
+        let displaced = || {
+            let displacement = insn.memory_displacement64() as i64;
+            Some(from_final(insn.memory_base())? + displacement)
+        };
+        let to = insn.op0_register();
+        match insn.mnemonic() {
+            Mnemonic::Mov
+                if insn.op0_kind() == OpKind::Register && insn.op1_register() == Register::RSP =>
+            {
+                copies.extend(from_final(Register::RSP).map(|at| (to, at)));
+            }
+            Mnemonic::Lea => {
+                let at = displaced();
+                copies.extend(at.map(|at| (to, at)));
+            }
+            Mnemonic::Mov
+            | Mnemonic::Movaps
+            | Mnemonic::Movups
+            | Mnemonic::Movdqa
+            | Mnemonic::Movdqu
+            | Mnemonic::Vmovaps
+            | Mnemonic::Vmovups
+            | Mnemonic::Vmovdqa
+            | Mnemonic::Vmovdqu
+                if insn.op0_kind() == OpKind::Memory && insn.op1_kind() == OpKind::Register =>
+            {
+                let from = insn.op1_register();
+                let number = if from.is_xmm() {
+                    u8::try_from(from.number()).ok()
+                } else {
+                    register_number(from)
+                };
+                if let (Some(number), Some(at)) = (number, displaced()) {
+                    out.push((number, from.is_xmm(), at));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Compares a function's first bytes with the prologue its unwind codes describe.
@@ -263,6 +298,7 @@ pub fn prologue_agrees(code: &[u8], unwind: &[u8]) -> PrologueCheck {
         }
         ends.insert(decoder.position(), insn);
     }
+    let saved = saves(&ends, &steps);
     let modelled = |s: &&PrologStep| {
         matches!(
             s.op,
@@ -279,9 +315,15 @@ pub fn prologue_agrees(code: &[u8], unwind: &[u8]) -> PrologueCheck {
     let mut agreed = 0usize;
     let (mut push, mut alloc) = (false, false);
     for step in steps.iter().filter(modelled) {
-        let ok = ends
-            .get(&usize::from(step.end))
-            .is_some_and(|insn| agrees(step, insn, &steps, frame_reg));
+        let vector = matches!(step.op, UWOP_SAVE_XMM128 | UWOP_SAVE_XMM128_FAR);
+        let ok = if vector || matches!(step.op, UWOP_SAVE_NONVOL | UWOP_SAVE_NONVOL_FAR) {
+            // Microsoft's compiler saves registers first and gives all these steps the end
+            // of the prologue, so a step's own end does not find its instruction.
+            saved.contains(&(step.info, vector, i64::from(step.value)))
+        } else {
+            ends.get(&usize::from(step.end))
+                .is_some_and(|insn| agrees(step, insn, frame_reg))
+        };
         if !ok {
             return PrologueCheck::Disagrees;
         }
@@ -612,6 +654,58 @@ mod tests {
         assert_eq!(steps[2].value, 0x30);
         assert_eq!(prologue_agrees(&body(), &unwind()), PrologueCheck::Proven);
         assert!(body_decodes(&body()));
+    }
+
+    /// `(end, operation, info, value)`, as Microsoft's compiler lists them.
+    fn codes(size: u8, steps: &[(u8, u8, u8, Option<u16>)]) -> Vec<u8> {
+        let slots: Vec<u16> = steps
+            .iter()
+            .flat_map(|&(end, op, info, value)| {
+                let first = u16::from(end) | u16::from(op) << 8 | u16::from(info) << 12;
+                [Some(first), value].into_iter().flatten()
+            })
+            .collect();
+        let mut out = vec![1, size, u8::try_from(slots.len()).unwrap(), 0];
+        out.extend(slots.iter().flat_map(|s| s.to_le_bytes()));
+        out
+    }
+
+    #[test]
+    fn saves_that_carry_the_end_of_the_prologue_are_found() {
+        // mov [rsp+18h], rbx; push rdi; sub rsp, 20h
+        let code = [0x48, 0x89, 0x5C, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x20];
+        let saved_at = |slot| {
+            let save = (10, UWOP_SAVE_NONVOL, 3, Some(slot));
+            let rest = [
+                (10, UWOP_ALLOC_SMALL, 3, None),
+                (6, UWOP_PUSH_NONVOL, 7, None),
+            ];
+            prologue_agrees(&code, &codes(10, &[&[save][..], &rest].concat()))
+        };
+        assert_eq!(saved_at((0x18 + 8 + 0x20) / 8), PrologueCheck::Proven);
+        assert_eq!(saved_at((0x20 + 8 + 0x20) / 8), PrologueCheck::Disagrees);
+    }
+
+    #[test]
+    fn saves_through_a_copy_of_the_stack_pointer_are_found() {
+        // mov rax, rsp; mov [rax+10h], rbx; push rdi; sub rsp, 20h; movaps [rax-18h], xmm6
+        let code = [
+            0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x0F, 0x29,
+            0x70, 0xE8,
+        ];
+        let unwind = codes(
+            16,
+            &[
+                (16, UWOP_SAVE_XMM128, 6, Some(1)),
+                (16, UWOP_SAVE_NONVOL, 3, Some(7)),
+                (12, UWOP_ALLOC_SMALL, 3, None),
+                (8, UWOP_PUSH_NONVOL, 7, None),
+            ],
+        );
+        assert_eq!(prologue_agrees(&code, &unwind), PrologueCheck::Proven);
+        let mut other = code;
+        other[5] = 0x70; // rsi instead of rbx
+        assert_eq!(prologue_agrees(&other, &unwind), PrologueCheck::Disagrees);
     }
 
     #[test]

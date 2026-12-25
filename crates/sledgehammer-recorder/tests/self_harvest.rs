@@ -170,6 +170,50 @@ fn single_boot_harvest_can_emit_build_bound_live_registries() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The tools for program files read the running copy like the file it came from.
+#[test]
+fn a_snapshot_reads_the_running_program_like_its_file() {
+    use sledgehammer_discover::snapshot::{Report, SNAPSHOT_SCHEMA};
+    use sledgehammer_recorder::HarvestOptions;
+
+    let dir = std::env::temp_dir().join(format!("sh-harvest-snap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let snapshot_out = dir.join("x.snapshot.json");
+    let h = Harvester::start_with_options(
+        dir.join("harvest.json"),
+        HarvestOptions {
+            snapshot_out: Some(snapshot_out.clone()),
+            max_passes: 2,
+            ..HarvestOptions::default()
+        },
+        std::env::current_exe().unwrap(),
+        Duration::ZERO,
+        Some(Duration::from_millis(1)),
+    )
+    .unwrap();
+    let results = h.join();
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+
+    let report: Report = serde_json::from_slice(&std::fs::read(&snapshot_out).unwrap()).unwrap();
+    assert_eq!(report.schema, SNAPSHOT_SCHEMA);
+    let on_disk = report.on_disk.unwrap();
+    let [first, second] = &report.passes[..] else {
+        panic!("{:?}", report.passes);
+    };
+    let c = &first.look.functions;
+    assert_eq!(c, &on_disk.functions);
+    assert!(
+        (c.proven + c.weak) * 100 >= (c.proven + c.weak + c.scrambled) * 95,
+        "{c:?}"
+    );
+    assert_eq!(first.look.found.members, on_disk.found.members);
+    assert_eq!(first.look.found.self_names, on_disk.found.self_names);
+    assert_eq!((second.newly_read, second.lost, second.changed), (0, 0, 0));
+    assert!(dir.join("x.snapshot.found.json").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Functions of `image` the memory harvest would not keep, described for a failure
 /// message: RVA, size, what the unwind codes said, the first bytes and the last
 /// instruction.

@@ -165,6 +165,15 @@ pub struct Plan {
     /// passes (`<nonce>.live-registries.json`, `sledgehammer.live-registries/1`).
     #[serde(default)]
     pub record_live_registries: bool,
+    /// Record scenario: also run the tools for program files on the copy of each harvest
+    /// pass (`<nonce>.snapshot.json`, counts without names, and
+    /// `<nonce>.snapshot.found.json`, names and addresses without code).
+    #[serde(default)]
+    pub record_snapshot: bool,
+    /// Record scenario: stop harvesting after this many passes. With `harvest_only`, the
+    /// run ends then (0: after the first pass; without `harvest_only`: no limit).
+    #[serde(default)]
+    pub record_harvest_passes: u32,
     /// Record scenario: single-boot dump-first harvest mode. Runs only the in-process
     /// [`Harvester`] without starting the 1 kHz thread-suspending stack sampler or live
     /// pipe server, avoiding VEH collisions in engines such as Unreal Engine 5.
@@ -236,6 +245,8 @@ impl Default for Plan {
             record_structure_max_functions: default_record_structure_max_functions(),
             record_address_db: false,
             record_live_registries: false,
+            record_snapshot: false,
+            record_harvest_passes: 0,
             harvest_only: false,
             watch_only: false,
             record_audio: false,
@@ -378,6 +389,11 @@ impl Plan {
                     "an AI session needs a time limit: record_seconds must be 1 to 14400",
                 ));
             }
+        }
+        if self.record_harvest_passes > 1 && self.record_harvest_every_seconds == 0 {
+            return Err(PlanError::Invalid(
+                "several harvest passes need record_harvest_every_seconds",
+            ));
         }
         if self.watch_only {
             if self.scenario != Scenario::Record {
@@ -563,6 +579,11 @@ mod tests {
                 .harvest_only
         );
         assert!(!Plan::default().harvest_only);
+        let passes = r#"{"scenario":"record","record_harvest_passes":2}"#;
+        assert!(Plan::parse(passes).is_err());
+        let passes =
+            r#"{"scenario":"record","record_harvest_passes":2,"record_harvest_every_seconds":60}"#;
+        assert_eq!(Plan::parse(passes).unwrap().record_harvest_passes, 2);
         assert!(
             Plan::parse(r#"{"scenario":"record","watch_only":true}"#)
                 .unwrap()

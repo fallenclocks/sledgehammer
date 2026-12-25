@@ -1,7 +1,7 @@
 use sledgehammer_scan::pe::PeImage;
 use sledgehammer_scan::rva::Rva;
 use sledgehammer_scan::testing::{
-    section_rva, source_files_game, SourceFiles, SourceFilesGame, FUNCTIONS_PER_FILE,
+    load, section_rva, source_files_game, SourceFiles, SourceFilesGame, FUNCTIONS_PER_FILE,
 };
 
 use super::cards::{sort_key, Contents};
@@ -133,13 +133,16 @@ fn programs_that_the_method_does_not_suit_are_refused() {
     let code = 0x400..0x400 + 1200 * 0x24;
     file[code].iter_mut().for_each(|b| *b ^= 0x5A);
     assert_eq!(cut(&file), Err(Refusal::Unreadable));
-    // A copy from memory.
-    let file = game(usual).file;
-    let image = PeImage::from_file_bytes(&file).unwrap();
-    let (catalog, graph) = (harvest(&image), CallGraph::build(&image));
-    let memory = [&file[..], &vec![0; 0x5_0000]].concat();
-    let mapped = PeImage::from_mapped(&memory, 0x1_4000_0000).unwrap();
-    assert_eq!(find(&mapped, &catalog, &graph), Err(Refusal::NotAFile));
+}
+
+#[test]
+fn a_copy_from_memory_is_cut_like_the_file() {
+    let file = game(SourceFiles::default()).file;
+    let base = 0x7FF6_1234_0000;
+    let memory = load(&file, base);
+    let mapped = PeImage::from_mapped(&memory, base).unwrap();
+    let (catalog, graph) = (harvest(&mapped), CallGraph::build(&mapped));
+    assert_eq!(find(&mapped, &catalog, &graph), cut(&file));
 }
 
 #[test]

@@ -505,7 +505,7 @@ jobs:
           # Harvest 1 s after the first frame; the script starts 3 s after it.
           # The host saves, loads and writes a decoy log (tests/dummy-saves.psd1, passed by
           # path): the operating-system labels must find its save and load functions.
-          ./scripts/selftest/selftest.ps1 -GameProfile scripts/selftest/tests/dummy-saves.psd1 -GameDir $game -BinDir target/release -OutDir $out -Scenario record -RecordMinutes 1 -PlayScript $play -PlayStartNow -HarvestSeconds 1 -NoOpen
+          ./scripts/selftest/selftest.ps1 -GameProfile scripts/selftest/tests/dummy-saves.psd1 -GameDir $game -BinDir target/release -OutDir $out -Scenario record -RecordMinutes 1 -PlayScript $play -PlayStartNow -HarvestSeconds 1 -RecordSnapshot -NoOpen
           $code = $LASTEXITCODE
           $run = Get-ChildItem $out -Directory | Select-Object -Last 1
           foreach ($f in Get-ChildItem $run.FullName -Recurse -File -Include core-results.jsonl, summary.txt, results.jsonl) {
@@ -528,6 +528,11 @@ jobs:
           $h = Get-Content $harvest.FullName -Raw | ConvertFrom-Json
           if ($h.format -ne 1 -or $h.graph.calls.Count -lt 1) { throw "the harvest file has no call edges" }
           Write-Host "harvest: $($harvest.Name), $($harvest.Length) bytes, $($h.graph.calls.Count) call edges"
+          $snapshot = Get-ChildItem $run.FullName -Recurse -File -Filter *.snapshot.json | Select-Object -First 1
+          if (-not $snapshot) { throw "no snapshot report was written" }
+          $s = Get-Content $snapshot.FullName -Raw | ConvertFrom-Json
+          if ($s.passes.Count -ne 1 -or $s.read_in_any -lt 1) { throw "the snapshot report read no functions" }
+          Write-Host "snapshot: $($s.read_in_any) functions read, $($s.on_disk.functions | ConvertTo-Json -Compress) on disk"
           if (Test-Path (Join-Path $game "Sledgehammer")) { throw "the harness left the Sledgehammer folder in the game folder" }
       - name: AI session in the dummy host
         shell: pwsh

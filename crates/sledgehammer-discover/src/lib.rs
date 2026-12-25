@@ -133,6 +133,7 @@ pub mod package;
 pub mod program_types;
 pub mod propagate;
 pub mod readers;
+pub mod snapshot;
 pub mod worker;
 
 pub use sledgehammer_diff::{

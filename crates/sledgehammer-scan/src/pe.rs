@@ -298,6 +298,18 @@ impl<'a> PeImage<'a> {
         (self.layout == PeLayout::File).then_some(self.data)
     }
 
+    /// The headers, up to the first section. They are the same in a file and in memory.
+    #[must_use]
+    pub fn headers(&self) -> &'a [u8] {
+        let first = self.sections.iter().map(|s| match self.layout {
+            PeLayout::File if s.raw_size == 0 => u32::MAX,
+            PeLayout::File => s.raw_offset,
+            PeLayout::Mapped => s.virtual_address,
+        });
+        let end = first.min().unwrap_or(0) as usize;
+        &self.data[..end.min(self.data.len())]
+    }
+
     /// Returns how the underlying bytes are laid out.
     #[must_use]
     pub const fn layout(&self) -> PeLayout {
@@ -412,6 +424,17 @@ impl<'a> PeImage<'a> {
     #[must_use]
     pub fn read_u64(&self, rva: Rva) -> Option<u64> {
         read_u64(self.read(rva, 8)?, 0)
+    }
+
+    /// The place in the image that an absolute pointer stored in it leads to. In a copy
+    /// from memory, pointers are relative to where the program was loaded.
+    #[must_use]
+    pub fn pointed(&self, value: u64) -> Option<u32> {
+        [self.image_base, self.preferred_image_base]
+            .into_iter()
+            .filter_map(|base| value.checked_sub(base))
+            .find(|&rva| rva < u64::from(self.size_of_image))
+            .and_then(|rva| u32::try_from(rva).ok())
     }
 
     fn read_u32_rva(&self, rva: u32) -> Option<u32> {
