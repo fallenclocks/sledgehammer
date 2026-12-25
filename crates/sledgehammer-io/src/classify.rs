@@ -7,7 +7,7 @@ pub mod dxgi_formats {
     pub const UNKNOWN: u32 = 0;
     /// `DXGI_FORMAT_R16G16B16A16_FLOAT` (`10`) — linear scRGB 16-bit floating-point HDR
     pub const R16G16B16A16_FLOAT: u32 = 10;
-    /// `DXGI_FORMAT_R10G10B10A2_UNORM` (`24`) — HDR10 ST.2084 PQ 10-bit
+    /// `DXGI_FORMAT_R10G10B10A2_UNORM` (`24`) — 10-bit, HDR10 only with the PQ color space
     pub const R10G10B10A2_UNORM: u32 = 24;
     /// `DXGI_FORMAT_R8G8B8A8_UNORM` (`28`) — standard 8-bit SDR
     pub const R8G8B8A8_UNORM: u32 = 28;
@@ -41,13 +41,13 @@ pub mod d3d12_queue_types {
     pub const COPY: i32 = 3;
 }
 
-/// Color-space / tone-mapping pipeline mode derived from the active swapchain backbuffer format.
+/// Color-space / tone-mapping pipeline mode derived from the active swapchain's format and color space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum HdrColorMode {
-    /// Standard 8-bit SDR (`R8G8B8A8_UNORM` / `B8G8R8A8_UNORM`).
+    /// SDR: 8-bit (`R8G8B8A8_UNORM` / `B8G8R8A8_UNORM`), or 10-bit without the PQ color space.
     Sdr8,
-    /// 10-bit HDR10 ST.2084 PQ (`R10G10B10A2_UNORM`).
+    /// 10-bit HDR10 ST.2084 PQ (`R10G10B10A2_UNORM` with `RGB_FULL_G2084_NONE_P2020`).
     Hdr10,
     /// 16-bit linear scRGB (`R16G16B16A16_FLOAT`).
     ScRgb16,
@@ -65,12 +65,19 @@ impl HdrColorMode {
     }
 }
 
-/// Classifies a numeric `DXGI_FORMAT` into SDR, HDR10, or scRGB mode.
+/// Classifies a swapchain's `DXGI_FORMAT` and `DXGI_COLOR_SPACE_TYPE` into SDR, HDR10, or
+/// scRGB mode.
+///
+/// Games also use 10-bit backbuffers for SDR (Unreal does by default), so that format is
+/// HDR10 only once the game has set the PQ color space. A swapchain starts in
+/// `RGB_FULL_G22_NONE_P709`.
 #[must_use]
-pub const fn classify_dxgi_format(dxgi_format: u32) -> HdrColorMode {
-    match dxgi_format {
-        dxgi_formats::R10G10B10A2_UNORM => HdrColorMode::Hdr10,
-        dxgi_formats::R16G16B16A16_FLOAT => HdrColorMode::ScRgb16,
+pub const fn classify_swapchain(dxgi_format: u32, color_space: i32) -> HdrColorMode {
+    match (dxgi_format, color_space) {
+        (dxgi_formats::R10G10B10A2_UNORM, dxgi_colorspaces::RGB_FULL_G2084_NONE_P2020) => {
+            HdrColorMode::Hdr10
+        }
+        (dxgi_formats::R16G16B16A16_FLOAT, _) => HdrColorMode::ScRgb16,
         _ => HdrColorMode::Sdr8,
     }
 }
@@ -101,11 +108,25 @@ mod tests {
     #[test]
     fn formats_classify_into_modes() {
         assert_eq!(
-            classify_dxgi_format(dxgi_formats::R10G10B10A2_UNORM),
+            classify_swapchain(
+                dxgi_formats::R10G10B10A2_UNORM,
+                dxgi_colorspaces::RGB_FULL_G2084_NONE_P2020
+            ),
             HdrColorMode::Hdr10
         );
         assert_eq!(
-            classify_dxgi_format(dxgi_formats::R16G16B16A16_FLOAT),
+            classify_swapchain(
+                dxgi_formats::R10G10B10A2_UNORM,
+                dxgi_colorspaces::RGB_FULL_G22_NONE_P709
+            ),
+            HdrColorMode::Sdr8,
+            "a 10-bit backbuffer without the PQ color space is SDR"
+        );
+        assert_eq!(
+            classify_swapchain(
+                dxgi_formats::R16G16B16A16_FLOAT,
+                dxgi_colorspaces::RGB_FULL_G22_NONE_P709
+            ),
             HdrColorMode::ScRgb16
         );
         for sdr in [
@@ -115,7 +136,10 @@ mod tests {
             dxgi_formats::B8G8R8A8_UNORM,
             dxgi_formats::B8G8R8A8_UNORM_SRGB,
         ] {
-            assert_eq!(classify_dxgi_format(sdr), HdrColorMode::Sdr8);
+            assert_eq!(
+                classify_swapchain(sdr, dxgi_colorspaces::RGB_FULL_G22_NONE_P709),
+                HdrColorMode::Sdr8
+            );
         }
     }
 

@@ -104,6 +104,8 @@ fn creation_hooks_then_swapchain_methods() {
         )
     }
     .expect("ResizeBuffers");
+    // 10-bit alone is not HDR10: games use it for SDR too.
+    assert_eq!(swapchain::current_color_mode(), Some(HdrColorMode::Sdr8));
     // SAFETY: Plain call on a live swapchain. WARP may refuse the color space; the
     // event fires before the original runs either way.
     let _ = unsafe {
