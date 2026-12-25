@@ -365,9 +365,22 @@ fn a_marked_save_is_found_in_the_objects_that_hold_it() {
     let search = json!({ "cmd": "marked", "marks": marks });
     let first = ask(&search);
     let again = ask(&search);
+    // The groups are left out: `numbers` is found too, and what stands beside it on the heap
+    // changes between two searches.
+    let places = |answer: &Value| -> Vec<(Value, Vec<(Value, Value)>)> {
+        let marks = answer["marks"].as_array().unwrap().iter();
+        marks
+            .map(|mark| {
+                let places = mark["places"].as_array().unwrap().iter();
+                let places = places.map(|p| (p["addr"].clone(), p["ty"].clone()));
+                (mark["total"].clone(), places.collect())
+            })
+            .collect()
+    };
     assert_eq!(
-        first["marks"], again["marks"],
-        "a search must not find itself"
+        places(&first),
+        places(&again),
+        "a search must not find itself: {again}"
     );
     let best = &again["groups"][0];
     assert_eq!(best["shape"], "same_field", "{again}");
