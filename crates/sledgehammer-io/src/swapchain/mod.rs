@@ -22,14 +22,14 @@
 //! [`SwapchainHookError`] values instead of being dropped.
 
 use std::fmt;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 #[cfg(windows)]
 use sledgehammer_hook::HookError;
 use sledgehammer_hook::{HookBackend, HookErrorKind};
 
-use crate::classify::{classify_dxgi_format, dxgi_formats, HdrColorMode};
+use crate::classify::{classify_swapchain, dxgi_colorspaces, dxgi_formats, HdrColorMode};
 use crate::multiplexer::HookMultiplexer;
 
 #[cfg(windows)]
@@ -174,6 +174,8 @@ pub type SwapchainCallback = Arc<dyn Fn(&SwapchainEvent) + Send + Sync>;
 
 static EVENTS: OnceLock<HookMultiplexer<SwapchainCallback>> = OnceLock::new();
 static CURRENT_FORMAT: AtomicU32 = AtomicU32::new(dxgi_formats::UNKNOWN);
+/// `i32::MIN` until a swapchain is seen being created or given a color space.
+static CURRENT_COLOR_SPACE: AtomicI32 = AtomicI32::new(i32::MIN);
 
 /// Callbacks for [`SwapchainEvent`]s, run in ascending priority on the thread that called
 /// the hooked function. A panicking callback is caught and does not stop the chain.
@@ -185,10 +187,16 @@ pub fn swapchain_events() -> &'static HookMultiplexer<SwapchainCallback> {
 /// tests may call it too.
 pub fn dispatch(event: &SwapchainEvent) {
     match *event {
-        SwapchainEvent::Created { format, .. } | SwapchainEvent::AfterResize { format, .. } => {
+        SwapchainEvent::Created { format, .. } => {
             note_format(format);
+            // Every swapchain starts in this one.
+            CURRENT_COLOR_SPACE.store(dxgi_colorspaces::RGB_FULL_G22_NONE_P709, Ordering::Release);
         }
-        _ => {}
+        SwapchainEvent::AfterResize { format, .. } => note_format(format),
+        SwapchainEvent::ColorSpace { color_space, .. } => {
+            CURRENT_COLOR_SPACE.store(color_space, Ordering::Release);
+        }
+        SwapchainEvent::Present { .. } | SwapchainEvent::BeforeResize { .. } => {}
     }
     if let Some(events) = EVENTS.get() {
         events.for_each(|cb| {
@@ -212,10 +220,32 @@ pub fn current_format() -> Option<u32> {
     }
 }
 
-/// SDR, HDR10 or scRGB, from [`current_format`].
+/// The `DXGI_COLOR_SPACE_TYPE` the game last asked for, or DXGI's default since its
+/// swapchain was created. `None` when the swapchain is older than the hooks and has not
+/// been given one since: DXGI cannot be asked.
+#[must_use]
+pub fn current_color_space() -> Option<i32> {
+    match CURRENT_COLOR_SPACE.load(Ordering::Acquire) {
+        i32::MIN => None,
+        cs => Some(cs),
+    }
+}
+
+/// SDR, HDR10 or scRGB, from [`current_format`] and [`current_color_space`]. `None` for a
+/// 10-bit backbuffer whose color space is not known: it can be SDR or HDR10.
 #[must_use]
 pub fn current_color_mode() -> Option<HdrColorMode> {
-    current_format().map(classify_dxgi_format)
+    color_mode(current_format()?, current_color_space())
+}
+
+fn color_mode(format: u32, color_space: Option<i32>) -> Option<HdrColorMode> {
+    match color_space {
+        None if format == dxgi_formats::R10G10B10A2_UNORM => None,
+        cs => Some(classify_swapchain(
+            format,
+            cs.unwrap_or(dxgi_colorspaces::RGB_FULL_G22_NONE_P709),
+        )),
+    }
 }
 
 /// Why a swapchain operation failed.
@@ -423,6 +453,15 @@ mod tests {
             swapchain: 2,
             format: dxgi_formats::R10G10B10A2_UNORM,
         });
+        assert_eq!(
+            current_color_mode(),
+            Some(HdrColorMode::Sdr8),
+            "10-bit alone is not HDR"
+        );
+        dispatch(&SwapchainEvent::ColorSpace {
+            swapchain: 2,
+            color_space: dxgi_colorspaces::RGB_FULL_G2084_NONE_P2020,
+        });
         assert_eq!(current_color_mode(), Some(HdrColorMode::Hdr10));
         dispatch(&SwapchainEvent::AfterResize {
             swapchain: 2,
@@ -430,11 +469,31 @@ mod tests {
         });
         assert_eq!(current_format(), Some(dxgi_formats::R10G10B10A2_UNORM));
         let log = log.lock().unwrap().clone();
-        assert_eq!(log.len(), 6);
+        assert_eq!(log.len(), 8);
         assert_eq!(log[0], ("first", created));
         assert_eq!(log[1], ("second", created));
         assert!(swapchain_events().unregister(first));
         assert!(swapchain_events().unregister(second));
+
+        // A new swapchain starts over.
+        dispatch(&created);
+        assert_eq!(
+            current_color_space(),
+            Some(dxgi_colorspaces::RGB_FULL_G22_NONE_P709)
+        );
+    }
+
+    #[test]
+    fn a_10_bit_swapchain_older_than_the_hooks_has_no_known_mode() {
+        assert_eq!(color_mode(dxgi_formats::R10G10B10A2_UNORM, None), None);
+        assert_eq!(
+            color_mode(dxgi_formats::R8G8B8A8_UNORM, None),
+            Some(HdrColorMode::Sdr8)
+        );
+        assert_eq!(
+            color_mode(dxgi_formats::R16G16B16A16_FLOAT, None),
+            Some(HdrColorMode::ScRgb16)
+        );
     }
 
     #[test]
