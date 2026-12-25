@@ -150,21 +150,23 @@ impl Classes {
             ));
         }
         let mut notes = Vec::new();
-        if let Some(file) = image.file_bytes() {
-            if file.windows(GNU_MARK.len()).any(|w| w == GNU_MARK) {
-                return Err(
-                    "this program was built with GCC or MinGW. The method reads what \
-                            Microsoft's compiler leaves behind and was only measured there"
-                        .into(),
-                );
-            }
-            if rich_entries(file).is_none() {
-                notes.push(
-                    "the file has no mark of Microsoft's linker. If another compiler made it, \
-                     the grades do not hold"
-                        .to_owned(),
-                );
-            }
+        let all = image.file_bytes().map(|file| vec![file]);
+        // Of a copy of a loaded program, the constants hold the mark.
+        let parts = all.unwrap_or_else(|| image.data_sections().map(|s| s.1).collect());
+        let marked = |part: &&[u8]| part.windows(GNU_MARK.len()).any(|w| w == GNU_MARK);
+        if parts.iter().any(marked) {
+            return Err(
+                "this program was built with GCC or MinGW. The method reads what \
+                        Microsoft's compiler leaves behind and was only measured there"
+                    .into(),
+            );
+        }
+        if rich_entries(image.headers()).is_none() {
+            notes.push(
+                "the file has no mark of Microsoft's linker. If another compiler made it, \
+                 the grades do not hold"
+                    .to_owned(),
+            );
         }
         let program = values::Program::new(image);
         let count = program.functions.len();

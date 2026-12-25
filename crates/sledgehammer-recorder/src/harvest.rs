@@ -23,6 +23,7 @@ use sledgehammer_discover::live::{
 };
 use sledgehammer_discover::live_registry::ModuleMap;
 use sledgehammer_discover::memory_db::{harvest_memory_db, merge_passes, PlaintextCounts};
+use sledgehammer_discover::snapshot::{Pass, Snapshots};
 use sledgehammer_scan::PeImage;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
@@ -62,6 +63,9 @@ pub struct HarvestSummary {
     /// With live descriptor registries requested: accepted groups and entries captured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_registries: Option<LiveRegistriesSummary>,
+    /// With a snapshot report requested: what the tools for program files found in this pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Pass>,
 }
 
 /// The address-database part of one pass, in counts.
@@ -99,6 +103,12 @@ pub struct HarvestOptions {
     /// Build-bound runtime-populated descriptor registries (`sledgehammer.live-registries/1`,
     /// zero code bytes), scanned from process heap/data after dropping the private module copy.
     pub live_registries_out: Option<PathBuf>,
+    /// What the tools for program files find in the copy, in counts and without names
+    /// (`sledgehammer.snapshot/1`), pass by pass. What they found in the last pass goes next
+    /// to it as `<stem>.found.json`: names and addresses, no code.
+    pub snapshot_out: Option<PathBuf>,
+    /// Stop after this many passes (0: go on until cancelled).
+    pub max_passes: u32,
 }
 
 type Results = Arc<Mutex<Vec<Result<HarvestSummary, String>>>>;
@@ -150,8 +160,7 @@ impl Harvester {
             HarvestOptions {
                 structure_out,
                 max_structure_functions,
-                address_db_out: None,
-                live_registries_out: None,
+                ..HarvestOptions::default()
             },
             exe,
             first,
@@ -194,6 +203,12 @@ impl Harvester {
                 };
                 let mut merged: Option<Harvest> = None;
                 let mut merged_db: Option<AddressDb> = None;
+                let mut snapshots = match options.snapshot_out.as_ref().map(|_| std::fs::read(&exe))
+                {
+                    Some(Ok(file)) => Some(Snapshots::new(&file, &sha)),
+                    Some(Err(e)) => return push(Err(format!("{}: {e}", exe.display()))),
+                    None => None,
+                };
                 let mut next = first;
                 let mut pass = 0u32;
                 loop {
@@ -216,9 +231,12 @@ impl Harvester {
                         pass,
                         &mut merged,
                         &mut merged_db,
+                        &mut snapshots,
                     ));
                     match every {
-                        Some(e) if !e.is_zero() => next = begun.elapsed() + e,
+                        Some(e) if !e.is_zero() && pass != options.max_passes => {
+                            next = begun.elapsed() + e
+                        }
                         _ => return,
                     }
                 }
@@ -294,6 +312,7 @@ fn write_json_atomic<T: Serialize>(path: &std::path::Path, value: &T) -> Result<
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // One pass: the outputs asked for and what earlier passes left.
 fn run(
     out: &std::path::Path,
     options: &HarvestOptions,
@@ -302,6 +321,7 @@ fn run(
     pass: u32,
     merged: &mut Option<Harvest>,
     merged_db: &mut Option<AddressDb>,
+    snapshots: &mut Option<Snapshots>,
 ) -> Result<HarvestSummary, String> {
     let started = Instant::now();
     let structure_out = options.structure_out.as_deref();
@@ -322,6 +342,9 @@ fn run(
         Some(_) => Some(harvest_memory_db(&image, sha, &holes)?),
         None => None,
     };
+    let found = snapshots
+        .as_mut()
+        .map(|s| s.add(&image, &holes, &h.catalog, &h.call_graph()));
     let registry_map = options
         .live_registries_out
         .as_ref()
@@ -329,6 +352,10 @@ fn run(
     let image_bytes = copy.len() as u64;
     drop(image);
     drop(copy);
+    if let (Some(path), Some(found), Some(s)) = (&options.snapshot_out, found, &snapshots) {
+        write_json_atomic(path, s.report())?;
+        write_json_atomic(&path.with_extension("found.json"), &found)?;
+    }
     // Scan heap/data descriptor objects only after dropping the private module copy
     // so our own copy buffer is never scanned as heap.
     let live_registries = match (&options.live_registries_out, registry_map) {
@@ -400,6 +427,9 @@ fn run(
         millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         address_db,
         live_registries,
+        snapshot: snapshots
+            .as_ref()
+            .and_then(|s| s.report().passes.last().cloned()),
     })
 }
 

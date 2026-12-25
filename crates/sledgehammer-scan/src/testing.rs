@@ -7,6 +7,7 @@
 //! displacements and vtable pointers before building.
 
 use crate::anchor::AnchorTable;
+use crate::pe::PeImage;
 
 const FILE_ALIGN: usize = 0x200;
 const HEADERS_SIZE: usize = 0x400;
@@ -909,4 +910,43 @@ pub fn source_files_game(layout: SourceFiles) -> SourceFilesGame {
         file[0x70..0x74].copy_from_slice(b"Rich");
     }
     SourceFilesGame { file, f }
+}
+
+/// Loads a program file the way Windows does: every section at its address, and the
+/// pointers moved to `base`. Imports stay empty.
+///
+/// # Panics
+/// When `file` is no valid program.
+#[must_use]
+pub fn load(file: &[u8], base: u64) -> Vec<u8> {
+    let image = PeImage::from_file_bytes(file).expect("a program file");
+    let mut out = vec![0; image.size_of_image() as usize];
+    let headers = image.headers();
+    out[..headers.len()].copy_from_slice(headers);
+    for section in image.sections() {
+        let bytes = image.section_bytes(section).expect("inside the file");
+        let at = section.virtual_address as usize;
+        out[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    let word = |from: &[u8], at: usize| {
+        u32::from_le_bytes(from[at..at + 4].try_into().expect("four bytes")) as usize
+    };
+    // The sixth data directory: blocks of a page, a size and two bytes for each pointer.
+    let directory = word(headers, 0x3C) + 24 + 112 + 5 * 8;
+    let (mut at, size) = (word(headers, directory), word(headers, directory + 4));
+    let end = at + size;
+    while at + 8 <= end {
+        let (page, len) = (word(&out, at), word(&out, at + 4));
+        for entry in (at + 8..at + len).step_by(2) {
+            let entry = usize::from(u16::from_le_bytes([out[entry], out[entry + 1]]));
+            if entry >> 12 == 10 {
+                let place = page + (entry & 0xFFF);
+                let old = u64::from_le_bytes(out[place..place + 8].try_into().expect("inside"));
+                let new = old - image.preferred_image_base() + base;
+                out[place..place + 8].copy_from_slice(&new.to_le_bytes());
+            }
+        }
+        at += len.max(8);
+    }
+    out
 }

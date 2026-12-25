@@ -119,10 +119,20 @@
   Record scenario: also scan runtime-populated heap descriptor registries during
   in-process harvest passes (<nonce>.live-registries.json, zero code bytes).
 
+.PARAMETER RecordSnapshot
+  Record scenario: also run the tools for program files (types, self-names, classes,
+  pieces) on the copy of each in-process harvest pass, and count which functions each pass
+  could read (<nonce>.snapshot.json, counts without names, and
+  <nonce>.snapshot.found.json, names and addresses without code).
+
+.PARAMETER HarvestPasses
+  Record scenario: stop harvesting after this many passes. More than one needs
+  -HarvestEvery. Default 0: one pass with -HarvestOnly, no limit without it.
+
 .PARAMETER HarvestOnly
   Record scenario: single-boot dump-first harvest mode. Exits cleanly as soon as the
-  first in-process harvest pass (record.harvest) finishes instead of waiting for a full
-  recording session.
+  in-process harvest (record.harvest) finishes, after one pass or -HarvestPasses, instead
+  of waiting for a full recording session.
 
 .PARAMETER WatchOnly
   Record scenario: lightweight live-watchpoint mode. Opens \\.\pipe\sledgehammer-live
@@ -163,6 +173,9 @@ param(
     [switch]$RecordStructure,
     [switch]$RecordAddressDb,
     [switch]$RecordLiveRegistries,
+    [switch]$RecordSnapshot,
+    [ValidateRange(0, 100)]
+    [int]$HarvestPasses = 0,
     [switch]$HarvestOnly,
     [switch]$WatchOnly,
     [ValidateRange(1, 50000)]
@@ -182,6 +195,8 @@ $script:RecordStructureEnabled = [bool]$RecordStructure
 $script:RecordAddressDbEnabled = [bool]$RecordAddressDb
 $script:RecordLiveRegistriesEnabled = [bool]$RecordLiveRegistries
 $script:HarvestOnlyEnabled = [bool]$HarvestOnly
+$script:RecordSnapshotEnabled = [bool]$RecordSnapshot
+$script:HarvestPassesValue = [int]$HarvestPasses
 $script:WatchOnlyEnabled = [bool]$WatchOnly
 $script:RecordStructureMaxFunctionsValue = [int]$RecordStructureMaxFunctions
 $script:ActiveRecordLaunchDir = ''
@@ -203,6 +218,12 @@ function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [i
         if ($script:RecordLiveRegistriesEnabled) {
             $plan.record_live_registries = $true
         }
+        if ($script:RecordSnapshotEnabled) {
+            $plan.record_snapshot = $true
+        }
+        if ($script:HarvestPassesValue -gt 0) {
+            $plan.record_harvest_passes = $script:HarvestPassesValue
+        }
         if ($script:HarvestOnlyEnabled) {
             $plan.harvest_only = $true
         }
@@ -219,7 +240,7 @@ function Uninstall-Scratch($paths) {
         New-Item -ItemType Directory -Force -Path $script:ActiveRecordLaunchDir | Out-Null
         $harvestDir = Join-Path $paths.Root '_runtime\harvest'
         if (Test-Path -LiteralPath $harvestDir) {
-            foreach ($pat in @('*.structure.json', '*.address-db.json', '*.address-db.report.json', '*.live-registries.json')) {
+            foreach ($pat in @('*.structure.json', '*.address-db.json', '*.address-db.report.json', '*.live-registries.json', '*.snapshot*.json')) {
                 foreach ($f in @(Get-ChildItem -LiteralPath $harvestDir -Filter $pat -File -ErrorAction SilentlyContinue)) {
                     Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $script:ActiveRecordLaunchDir $f.Name) -Force
                 }
@@ -277,6 +298,12 @@ if ($RecordAddressDb -and -not ($Scenario -contains 'record')) {
 if ($RecordLiveRegistries -and -not ($Scenario -contains 'record')) {
     Stop-WithMessage '-RecordLiveRegistries goes with -Scenario record.'
 }
+if ($RecordSnapshot -and -not ($Scenario -contains 'record')) {
+    Stop-WithMessage '-RecordSnapshot goes with -Scenario record.'
+}
+if ($HarvestPasses -gt 1 -and $HarvestEvery -eq 0) {
+    Stop-WithMessage '-HarvestPasses above 1 needs -HarvestEvery.'
+}
 if ($HarvestOnly -and -not ($Scenario -contains 'record')) {
     Stop-WithMessage '-HarvestOnly goes with -Scenario record.'
 }
@@ -297,6 +324,9 @@ if ($RecordAddressDb -and $HarvestSeconds -eq 0) {
 }
 if ($RecordLiveRegistries -and $HarvestSeconds -eq 0) {
     Write-Warn2 '-RecordLiveRegistries has no effect when -HarvestSeconds is 0.'
+}
+if ($RecordSnapshot -and $HarvestSeconds -eq 0) {
+    Write-Warn2 '-RecordSnapshot has no effect when -HarvestSeconds is 0.'
 }
 if ($RecordStructure -and $HarvestSeconds -eq 0) {
     Write-Warn2 '-RecordStructure has no effect when -HarvestSeconds is 0.'

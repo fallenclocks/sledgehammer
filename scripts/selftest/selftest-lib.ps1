@@ -1029,7 +1029,7 @@ function Invoke-Launch($ctx, [string]$scenario) {
     $harvestDir = Join-Path $ctx.Paths.Root '_runtime\harvest'
     if ($scenario -eq 'record' -and (Test-Path -LiteralPath $harvestDir)) {
         foreach ($h in @(Get-ChildItem -LiteralPath $harvestDir -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object {
-            $_.Name -notlike '*.structure.json' -and $_.Name -notlike '*.address-db*.json' -and $_.Name -notlike '*.live-registries.json'
+            $_.Name -notlike '*.structure.json' -and $_.Name -notlike '*.address-db*.json' -and $_.Name -notlike '*.live-registries.json' -and $_.Name -notlike '*.snapshot*.json'
         })) {
             $dest = Join-Path $launchDir ("harvest-" + $h.Name)
             Copy-Item -LiteralPath $h.FullName -Destination $dest -Force

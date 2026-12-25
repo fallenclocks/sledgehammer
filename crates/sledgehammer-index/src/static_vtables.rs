@@ -113,12 +113,7 @@ fn is_readonly_data(image: &PeImage<'_>, rva: u32) -> bool {
 }
 
 fn read_code_pointer_at(image: &PeImage<'_>, rva: u32) -> Option<u32> {
-    let ptr = image.read_u64(Rva(rva))?;
-    let base = image.preferred_image_base();
-    let target = ptr
-        .checked_sub(base)
-        .or_else(|| ptr.checked_sub(image.image_base()))?;
-    let target = u32::try_from(target).ok()?;
+    let target = image.pointed(image.read_u64(Rva(rva))?)?;
     (target != 0 && image.is_code(u64::from(target))).then_some(target)
 }
 

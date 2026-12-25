@@ -344,14 +344,14 @@ impl<'p, 'a> Listing<'p, 'a> {
 /// The functions that a library offers to others.
 fn exports(program: &Program<'_>) -> Vec<u32> {
     let list = || {
-        let file = program.image.file_bytes()?;
+        let headers = program.image.headers();
         let word = |at: usize| {
-            let bytes = file.get(at..at + 4)?;
+            let bytes = headers.get(at..at + 4)?;
             Some(u32::from_le_bytes(bytes.try_into().ok()?))
         };
         // The first data directory of a 64-bit file.
-        let headers = word(0x3C)? as usize;
-        let table = i64::from(word(headers + 24 + 112)?);
+        let start = word(0x3C)? as usize;
+        let table = i64::from(word(start + 24 + 112)?);
         if table == 0 {
             return None;
         }

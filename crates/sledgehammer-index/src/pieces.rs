@@ -68,8 +68,6 @@ impl Trust {
 /// Why a program is not cut into pieces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
-    /// The bytes are a copy of a loaded module, without the linker's record.
-    NotAFile,
     /// The program does not come from Microsoft's linker.
     OtherLinker,
     /// The linker put the code in the order of a profile.
@@ -93,9 +91,6 @@ pub enum Refusal {
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotAFile => f.write_str(
-                "pieces need the program file: a copy from memory lacks the linker's record",
-            ),
             Self::OtherLinker => f.write_str(
                 "this program was not linked by Microsoft's linker. Others, such as those of \
                  gcc and clang, may mix the source files, and nothing in the program tells \
@@ -212,9 +207,6 @@ fn cut(
     catalog: &Catalog,
     graph: &CallGraph,
 ) -> Result<(Pieces, gather::Use), Refusal> {
-    if image.file_bytes().is_none() {
-        return Err(Refusal::NotAFile);
-    }
     let record = record::read(image).ok_or(Refusal::OtherLinker)?;
     if record.kind == LinkKind::ProfileGuided {
         return Err(Refusal::ProfileGuided);

@@ -521,6 +521,11 @@ impl TestCore {
                     .plan
                     .record_live_registries
                     .then(|| dir.join(format!("{}.live-registries.json", self.plan.nonce))),
+                snapshot_out: self
+                    .plan
+                    .record_snapshot
+                    .then(|| dir.join(format!("{}.snapshot.json", self.plan.nonce))),
+                max_passes: self.harvest_passes(),
             };
             let harvest_res = Harvester::start_with_options(
                 file,
@@ -1038,17 +1043,30 @@ impl TestCore {
         self.case(RECORD_OS_EVENTS, status, &detail);
     }
 
+    /// Harvest passes until the harvest ends (0: until the game does).
+    fn harvest_passes(&self) -> u32 {
+        let least = u32::from(self.plan.harvest_only);
+        self.plan.record_harvest_passes.max(least)
+    }
+
     /// Record scenario: reports each harvest pass as it finishes.
     fn poll_harvest(&mut self) {
         let Some(h) = &self.harvester else { return };
         let results = h.drain();
         let finished = h.is_finished();
-        if self.plan.harvest_only && !self.done && !results.is_empty() {
+        // The harness closes a harvest-only game once this case settles.
+        let ends = |r: &Result<sledgehammer_recorder::HarvestSummary, String>| {
+            !self.plan.harvest_only || r.as_ref().map_or(true, |s| s.pass >= self.harvest_passes())
+        };
+        let settled: Vec<bool> = results.iter().map(ends).collect();
+        if self.plan.harvest_only && !self.done && settled.contains(&true) {
             self.finish_record();
         }
-        for r in results {
+        for (r, settled) in results.into_iter().zip(settled) {
             match r {
                 Ok(s) => {
+                    let snapshot = s.snapshot.as_ref();
+                    let snapshot = snapshot.map_or(String::new(), |p| format!("; snapshot: {p}"));
                     let live_reg_note = match &s.live_registries {
                         Some(lr) => format!(
                             ", {} live registry groups ({} entries)",
@@ -1057,7 +1075,7 @@ impl TestCore {
                         None => String::new(),
                     };
                     let detail = format!(
-                        "pass {}: {} strings, {} classes, {} registries{}, {} call edges (added {} strings, {} call edges); {} MB copied ({} KB unreadable) in {} s",
+                        "pass {}: {} strings, {} classes, {} registries{}, {} call edges (added {} strings, {} call edges); {} MB copied ({} KB unreadable) in {} s{snapshot}",
                         s.pass,
                         s.strings,
                         s.classes,
@@ -1070,7 +1088,12 @@ impl TestCore {
                         s.unreadable_bytes >> 10,
                         s.millis / 1000
                     );
-                    self.case(RECORD_HARVEST, Status::Pass, &detail);
+                    let status = if settled {
+                        Status::Pass
+                    } else {
+                        Status::Started
+                    };
+                    self.case(RECORD_HARVEST, status, &detail);
                 }
                 Err(e) => self.case(RECORD_HARVEST, Status::Fail, &e),
             }

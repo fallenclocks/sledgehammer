@@ -42,8 +42,16 @@
   zero code bytes) during harvest passes (default $true; pass -RecordLiveRegistries:$false
   to disable).
 
+.PARAMETER RecordSnapshot
+  Also run the tools for program files on the copy of each harvest pass, and count which
+  functions each pass could read (default off; see docs/SNAPSHOT.md).
+
+.PARAMETER HarvestPasses
+  Stop harvesting after this many passes; with -HarvestOnly the game closes then. More than
+  one needs -HarvestEvery (default 0: one pass with -HarvestOnly, no limit without it).
+
 .PARAMETER HarvestOnly
-  Single-boot dump-first harvest mode: waits for the first in-process harvest pass
+  Single-boot dump-first harvest mode: waits for the in-process harvest
   (harvest_image + optional structure/address-db/live-registries) and closes the game
   automatically so you can feed the output straight into `sledgehammer-discover run --harvest`.
 
@@ -111,6 +119,9 @@ param(
     [switch]$RecordStructure = $true,
     [switch]$RecordAddressDb = $true,
     [switch]$RecordLiveRegistries = $true,
+    [switch]$RecordSnapshot,
+    [ValidateRange(0, 100)]
+    [int]$HarvestPasses = 0,
     [switch]$HarvestOnly,
     [switch]$WatchOnly,
     [switch]$AiSession,
@@ -270,7 +281,7 @@ if ($WatchOnly) {
 }
 if ($HarvestOnly) {
     if (-not $PSBoundParameters.ContainsKey('Duration')) {
-        $Duration = 300
+        $Duration = 300 + [Math]::Max(0, $HarvestPasses - 1) * (60 * $HarvestEvery + 300)
     }
     if (-not $PSBoundParameters.ContainsKey('HarvestEvery')) {
         $HarvestEvery = 0
@@ -319,6 +330,8 @@ if ($BinDir) { $params.BinDir = $BinDir }
 if ([bool]$RecordStructure -and $HarvestSeconds -gt 0) { $params.RecordStructure = $true }
 if ([bool]$RecordAddressDb -and $HarvestSeconds -gt 0) { $params.RecordAddressDb = $true }
 if ([bool]$RecordLiveRegistries -and $HarvestSeconds -gt 0) { $params.RecordLiveRegistries = $true }
+if ([bool]$RecordSnapshot -and $HarvestSeconds -gt 0) { $params.RecordSnapshot = $true }
+if ($HarvestPasses -gt 0) { $params.HarvestPasses = $HarvestPasses }
 if ([bool]$HarvestOnly) { $params.HarvestOnly = $true }
 if ([bool]$WatchOnly) { $params.WatchOnly = $true }
 if ([bool]$AiSession) { $params.AiSession = $true }
@@ -362,7 +375,7 @@ if ($newRun -and $newRun.Count -gt 0) {
     if (Test-Path -LiteralPath $recordDir) {
         $traceFile = Get-ChildItem -LiteralPath $recordDir -Filter '*.shtrace' -File -ErrorAction SilentlyContinue | Select-Object -First 1
         $harvestFile = Get-ChildItem -LiteralPath $recordDir -Filter 'harvest-*.json' -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -notlike '*.structure.json' -and $_.Name -notlike '*.address-db*.json' -and $_.Name -notlike '*.live-registries.json' } |
+            Where-Object { $_.Name -notlike '*.structure.json' -and $_.Name -notlike '*.address-db*.json' -and $_.Name -notlike '*.live-registries.json' -and $_.Name -notlike '*.snapshot*.json' } |
             Select-Object -First 1
         $structureFile = Get-ChildItem -LiteralPath $recordDir -Filter '*.structure.json' -File -ErrorAction SilentlyContinue | Select-Object -First 1
         $addressDbFile = Get-ChildItem -LiteralPath $recordDir -Filter '*.address-db.json' -File -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -402,6 +415,9 @@ if ($newRun -and $newRun.Count -gt 0) {
     if ($structureFile) { Write-Host "    structure/2: $($structureFile.FullName)" }
     if ($addressDbFile) { Write-Host "    address-db:  $($addressDbFile.FullName)" }
     if ($addressDbReportFile) { Write-Host "    memory rep:  $($addressDbReportFile.FullName)" }
+    foreach ($f in @(Get-ChildItem -LiteralPath $recordDir -Filter '*.snapshot*.json' -File -ErrorAction SilentlyContinue)) {
+        Write-Host "    snapshot:    $($f.FullName)"
+    }
     if ($liveRegistriesFile) { Write-Host "    live reg:    $($liveRegistriesFile.FullName)" }
     if ($wavFile) { Write-Host "    audio wav:   $($wavFile.FullName)" }
     if ($audioSidecar) { Write-Host "    audio sync:  $($audioSidecar.FullName)" }

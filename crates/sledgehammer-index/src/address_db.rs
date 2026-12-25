@@ -1139,20 +1139,16 @@ pub(crate) fn leaf_candidates(
     out
 }
 
-/// Every aligned 64-bit value in a non-executable section that, taken as an address
-/// at the preferred image base, lands in code: function-pointer tables, callbacks
+/// Every aligned 64-bit value in a non-executable section that, taken as an address,
+/// lands in code: function-pointer tables, callbacks
 /// and handlers stored in data. [`leaf::find`] still decodes each one before it
 /// counts.
 fn data_code_pointers(image: &PeImage<'_>) -> Vec<u32> {
-    let base = image.preferred_image_base();
     let mut out = Vec::new();
     for (_, bytes) in image.data_sections() {
         for chunk in bytes.as_chunks::<8>().0 {
             let value = u64::from_le_bytes(*chunk);
-            let Some(rva) = value.checked_sub(base) else {
-                continue;
-            };
-            let Ok(rva) = u32::try_from(rva) else {
+            let Some(rva) = image.pointed(value) else {
                 continue;
             };
             if rva != 0 && image.is_code(u64::from(rva)) {
