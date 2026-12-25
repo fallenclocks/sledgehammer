@@ -16,11 +16,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\live-session.ps1
 
 The first pass starts 60 seconds after the first picture, often still in the menu. The next one starts 3 minutes after the first has ended. Load a save in between, and play a little before the third. The game closes after the last pass.
 
+The recorder reads the game's file only at the end of the last pass, because that is much work and a game that is starting needs its memory. Without a fixed number of passes it does so at the end of the first.
+
 ## What it writes
 
 Both files go to the run folder. Neither holds code.
 
-- `<nonce>.snapshot.json` (`sledgehammer.snapshot/1`) holds counts and no names. `on_disk` is the same look at the file. Each entry of `passes` has:
+- `<nonce>.snapshot.json` (`sledgehammer.snapshot/1`) holds counts and no names. `on_disk` is the same look at the file, and is missing until the file has been read. Each entry of `passes` has:
   - `functions`: `proven` and `weak` ones can be read, `scrambled` ones not yet, `virtualised` ones jump into a protector's section at once, and `unreadable` ones could not be copied. Parts of a function that stand elsewhere are not counted.
   - `newly_read`, `lost` and `changed`: what differs from the passes before. If later passes have hardly any `newly_read`, one look is enough.
   - `found`: how much each tool found. `refused` says why a tool gave no answer.

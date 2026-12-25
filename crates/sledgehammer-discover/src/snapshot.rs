@@ -228,26 +228,30 @@ pub struct Snapshots {
 }
 
 impl Snapshots {
-    /// Starts with the program file, whose SHA-256 is `build`. A file that cannot be read as
-    /// a program is left out.
+    /// Starts without any copy. `build` is the SHA-256 of the program file.
     #[must_use]
-    pub fn new(file: &[u8], build: &str) -> Self {
-        let on_disk = PeImage::from_file_bytes(file).ok().map(|image| {
-            let (catalog, graph) = (crate::catalog::harvest(&image), CallGraph::build(&image));
-            let start = Instant::now();
-            let found = Found::new(&image, build, &catalog, &graph).1;
-            look(&functions(&image, &[]), found, start)
-        });
+    pub fn new(build: &str) -> Self {
         Self {
             report: Report {
                 schema: SNAPSHOT_SCHEMA.into(),
                 build: build.into(),
-                on_disk,
+                on_disk: None,
                 passes: Vec::new(),
                 read_in_any: 0,
             },
             read: BTreeMap::new(),
         }
+    }
+
+    /// Reads the program file, to compare the copies with. One that cannot be read as a
+    /// program is left out.
+    pub fn read_file(&mut self, file: &[u8]) {
+        self.report.on_disk = PeImage::from_file_bytes(file).ok().map(|image| {
+            let (catalog, graph) = (crate::catalog::harvest(&image), CallGraph::build(&image));
+            let start = Instant::now();
+            let found = Found::new(&image, &self.report.build, &catalog, &graph).1;
+            look(&functions(&image, &[]), found, start)
+        });
     }
 
     /// Reads one more copy of the running program. `holes` are the ranges of it that could
@@ -353,7 +357,9 @@ mod tests {
         let mut file = plain.clone();
         scramble(&mut file, code.virtual_address - code.raw_offset, 0);
 
-        let mut snapshots = Snapshots::new(&file, &"ab".repeat(32));
+        let mut snapshots = Snapshots::new(&"ab".repeat(32));
+        assert!(snapshots.report().on_disk.is_none());
+        snapshots.read_file(&file);
         let on_disk = snapshots.report().on_disk.clone().unwrap();
         assert_eq!(on_disk.functions.scrambled, functions.len());
         assert_eq!(on_disk.found.pieces, 0);
