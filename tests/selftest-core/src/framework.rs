@@ -21,7 +21,7 @@ use sledgehammer_rt::{BootError, BootEvent, Framework, GateCheck, Stage0Context,
 use sledgehammer_seh::crashwatch::{self, Session};
 
 use crate::checks::{self, *};
-use crate::plan::{Plan, Scenario};
+use crate::plan::{Part, Plan, Scenario};
 use crate::policy::{SelftestRedirects, ORIGINAL_FILE, REDIRECTED_TEXT, REDIRECT_DIR};
 use crate::results::{ResultsLog, Status};
 
@@ -37,6 +37,9 @@ const RELEASE_WAIT: Duration = Duration::from_millis(250);
 
 /// What the developer reads when an AI session starts.
 const SESSION_STARTED: &str = "an AI may play and take pictures over the live link until it ends the session or the recording's time limit passes; press Pause in the game to hold its input, and again to release it";
+
+/// Detail of the cases for a part this launch runs without.
+const LEFT_OUT: &str = "left out by the plan";
 
 /// How long the crash watcher may take to start before `crashwatch.watcher` fails.
 const WATCHER_GRACE: Duration = Duration::from_secs(20);
@@ -203,6 +206,35 @@ impl TestCore {
 
     fn stage0_hooks(&mut self) {
         // Crashwatch first, so a fault in the hooks below is already captured.
+        if self.plan.leaves_out(Part::CrashWatcher) {
+            self.case(CRASHWATCH_START, Status::Skip, LEFT_OUT);
+            self.case(CRASHWATCH_WATCHER, Status::Skip, LEFT_OUT);
+        } else {
+            self.start_crashwatch();
+        }
+
+        if let Err(e) = SelftestRedirects::write_fixtures(&self.root) {
+            let detail = format!("cannot write the redirect fixtures: {e}");
+            self.case(FILES_REDIRECT, Status::Fail, &detail);
+        }
+
+        let backend: Arc<dyn HookBackend> = Arc::new(MinHookBackend);
+        if self.plan.leaves_out(Part::SwapchainHooks) {
+            self.case(HOOKS_SWAPCHAIN, Status::Skip, LEFT_OUT);
+        } else {
+            self.install_swapchain_hooks(backend.clone());
+        }
+        if self.plan.leaves_out(Part::FileHooks) {
+            self.case(HOOKS_FILES, Status::Skip, LEFT_OUT);
+        } else {
+            self.install_file_hooks(backend);
+        }
+        if self.plan.scenario == Scenario::Record && !self.plan.boot_canaries.is_empty() {
+            self.arm_boot_canaries();
+        }
+    }
+
+    fn start_crashwatch(&mut self) {
         let mut cw = crashwatch::Config::new(self.root.join("_runtime/crashes"));
         cw.search_dirs = vec![self.root.join("_bin")];
         match Session::start(&cw) {
@@ -216,15 +248,15 @@ impl TestCore {
                 self.case(CRASHWATCH_WATCHER, Status::Fail, "no crashwatch session");
             }
         }
+    }
 
-        if let Err(e) = SelftestRedirects::write_fixtures(&self.root) {
-            let detail = format!("cannot write the redirect fixtures: {e}");
-            self.case(FILES_REDIRECT, Status::Fail, &detail);
-        }
-
-        let backend: Arc<dyn HookBackend> = Arc::new(MinHookBackend);
+    fn install_swapchain_hooks(&mut self, backend: Arc<dyn HookBackend>) {
         swapchain::swapchain_events().register(0, Arc::new(on_swapchain_event));
-        match swapchain::install(backend.clone(), &SwapchainHookConfig::default()) {
+        let config = SwapchainHookConfig {
+            exit_process: !self.plan.leaves_out(Part::ExitHook),
+            ..SwapchainHookConfig::default()
+        };
+        match swapchain::install(backend, &config) {
             Ok(report) => {
                 let hooked: Vec<&str> = report.hooked.iter().map(|p| p.name()).collect();
                 if report.failed.is_empty() {
@@ -240,7 +272,9 @@ impl TestCore {
             }
             Err(e) => self.case(HOOKS_SWAPCHAIN, Status::Fail, &e.to_string()),
         }
+    }
 
+    fn install_file_hooks(&mut self, backend: Arc<dyn HookBackend>) {
         let mut policy: Arc<dyn files::RedirectPolicy> = self.policy.clone();
         if self.plan.scenario == Scenario::Record && !self.plan.record_save_dirs.is_empty() {
             // In front of the redirects, changing nothing: notes saves and loads.
@@ -268,9 +302,6 @@ impl TestCore {
                 files::poll_late_directstorage();
             }),
         );
-        if self.plan.scenario == Scenario::Record && !self.plan.boot_canaries.is_empty() {
-            self.arm_boot_canaries();
-        }
     }
 
     #[allow(unsafe_code)]
@@ -548,6 +579,15 @@ impl TestCore {
                 RECORD_STARTED,
                 Status::Pass,
                 "harvest-only mode: skipped 1 kHz stack sampler; running single-boot in-process harvest",
+            );
+            return;
+        }
+        if self.plan.leaves_out(Part::LiveLink) {
+            self.case(RECORD_LIVE, Status::Skip, LEFT_OUT);
+            self.case(
+                RECORD_STARTED,
+                Status::Pass,
+                "watch-only mode without the live link: nothing is recorded",
             );
             return;
         }

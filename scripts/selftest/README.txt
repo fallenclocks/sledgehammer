@@ -116,6 +116,13 @@ finds into the same file. To combine harvests from several recordings of the sam
 game build:
   tools\sledgehammer-discover.exe merge-harvest <a.json> <b.json> ... --out <all.json>
 
+If a game crashes only while Sledgehammer is loaded, find the part it cannot take by
+leaving parts out, one launch at a time:
+  selftest.ps1 -Game <game> -Scenario record -WatchOnly -HarvestSeconds 0 -LeaveOut file-hooks
+The parts are file-hooks, swapchain-hooks, exit-hook, crash-watcher and live-link; give
+several with commas. The safety gate always runs. Without swapchain-hooks there is no
+heartbeat, so the launch cannot pass: watch the game itself.
+
 The trace lands in local\selftest\<run>\record\<id>.shtrace. It holds function
 addresses, counts, your key presses and timings only: no game files or memory. Load
 it into the discovery tools with:

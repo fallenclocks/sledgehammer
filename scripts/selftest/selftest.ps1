@@ -140,6 +140,12 @@
   preserving full FPS and avoiding VEH collisions in engines such as Unreal Engine 5.
   May be combined with -AiSession for hands-free AI visual/input watchpoint testing.
 
+.PARAMETER LeaveOut
+  Record scenario with -WatchOnly: parts of the core to run without, to find which one
+  upsets a game: file-hooks, swapchain-hooks (the ExitProcess hook goes with them),
+  exit-hook, crash-watcher, live-link. The safety gate always runs. Without
+  swapchain-hooks there is no heartbeat, so the launch cannot pass; watch the game itself.
+
 .PARAMETER RecordStructureMaxFunctions
   Record scenario: maximum functions included in the live structure harvest pass
   (default 5000).
@@ -178,6 +184,8 @@ param(
     [int]$HarvestPasses = 0,
     [switch]$HarvestOnly,
     [switch]$WatchOnly,
+    [ValidateSet('file-hooks', 'swapchain-hooks', 'exit-hook', 'crash-watcher', 'live-link')]
+    [string[]]$LeaveOut = @(),
     [ValidateRange(1, 50000)]
     [int]$RecordStructureMaxFunctions = 5000,
     [switch]$NoOpen,
@@ -198,6 +206,7 @@ $script:HarvestOnlyEnabled = [bool]$HarvestOnly
 $script:RecordSnapshotEnabled = [bool]$RecordSnapshot
 $script:HarvestPassesValue = [int]$HarvestPasses
 $script:WatchOnlyEnabled = [bool]$WatchOnly
+$script:LeaveOutParts = @($LeaveOut)
 $script:RecordStructureMaxFunctionsValue = [int]$RecordStructureMaxFunctions
 $script:ActiveRecordLaunchDir = ''
 $script:PlanInstalledForLaunch = $false
@@ -229,6 +238,9 @@ function New-Plan($prof, [string]$scenario, [string]$nonce, [string]$exeName, [i
         }
         if ($script:WatchOnlyEnabled) {
             $plan.watch_only = $true
+        }
+        if ($script:LeaveOutParts.Count -gt 0) {
+            $plan.leave_out = @($script:LeaveOutParts)
         }
     }
     $script:PlanInstalledForLaunch = ($scenario -eq 'record')
@@ -312,6 +324,9 @@ if ($HarvestOnly -and $HarvestSeconds -eq 0) {
 }
 if ($WatchOnly -and -not ($Scenario -contains 'record')) {
     Stop-WithMessage '-WatchOnly goes with -Scenario record.'
+}
+if ($LeaveOut.Count -gt 0 -and (-not $WatchOnly -or $AiSession)) {
+    Stop-WithMessage '-LeaveOut goes with -Scenario record -WatchOnly, without -AiSession.'
 }
 if ($WatchOnly -and $HarvestOnly) {
     Stop-WithMessage '-WatchOnly and -HarvestOnly do not go together.'
