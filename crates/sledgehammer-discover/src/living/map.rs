@@ -15,6 +15,8 @@ use super::world::world;
 pub const LIVING_WORLD_SCHEMA: &str = "sledgehammer.living-world/1";
 /// Kinds whose ties are told.
 const TOLD: usize = 40;
+/// Kinds of the world that are told.
+const WORLD: usize = 60;
 
 /// What a game's world is made of. Places of one build, and texts from its memory: keep it
 /// private.
@@ -135,7 +137,7 @@ pub fn map(
             ties: Vec::new(),
         })
         .collect();
-    let [world, world_objects] = world(&seen, TOLD);
+    let [world, world_objects] = world(&seen, WORLD);
     let hubs = hubs(&kinds, &values);
 
     let ties = Ties::new(last, &kinds, &values);
@@ -245,10 +247,13 @@ impl Map {
         }
     }
 
-    /// Finds the kinds of the world in a map that was made before they were told.
-    pub fn find_world(&mut self) {
+    /// Applies what is known today to a map that was made before: finds the kinds of the
+    /// world if they are not told, and drops societies that are none.
+    pub fn bring_up_to_date(&mut self) {
+        let kinds = &self.kinds;
+        self.societies.retain(|&k| is_society(k, &kinds[k].ties));
         if self.world.is_empty() && self.world_objects.is_empty() {
-            [self.world, self.world_objects] = world(&self.kinds, TOLD);
+            [self.world, self.world_objects] = world(&self.kinds, WORLD);
         }
     }
 

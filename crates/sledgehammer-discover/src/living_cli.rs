@@ -173,7 +173,7 @@ fn read(path: &Path) -> Result<Map, String> {
         return Err(bad(format!("not a {LIVING_WORLD_SCHEMA} file")));
     }
     map.check().map_err(bad)?;
-    map.find_world();
+    map.bring_up_to_date();
     Ok(map)
 }
 

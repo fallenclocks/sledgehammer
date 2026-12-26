@@ -82,21 +82,18 @@ pub(super) fn world(kinds: &[KindSeen], most: usize) -> [Vec<usize>; 2] {
             own.collect()
         };
         let mut told = own(&placed);
-        let rest = own(&named);
+        let mut rest = own(&named);
+        rest.retain(|k| !told.contains(k));
         // Some room is kept for the others.
-        let more = rest.iter().filter(|k| !told.contains(k)).count();
-        told.truncate(most - more.min(most / 4));
-        for k in rest {
-            if told.len() < most && !told.contains(&k) {
-                told.push(k);
-            }
-        }
+        told.truncate(most - rest.len().min(most / 4));
+        rest.truncate(most - told.len());
+        told.extend(rest);
         told
     })
 }
 
 /// Which kinds are objects of the largest object system: hundreds of kinds with a pointer at
-/// the same place that leads to one kind, the records of their types. Some types have
+/// the same place, beside their ID, that leads to one kind: the records of their types. Some types have
 /// records of another kind, which are objects of the system themselves.
 fn object_system(kinds: &[KindSeen]) -> Vec<bool> {
     let mut users: BTreeMap<(u32, usize), usize> = BTreeMap::new();
@@ -106,7 +103,9 @@ fn object_system(kinds: &[KindSeen]) -> Vec<bool> {
             .filter_map(|f| Some((f.offset, leads_to(f)?)))
             .collect()
     };
-    for link in kinds.iter().flat_map(links) {
+    // Parts that stand in rows inside of other things would outnumber the objects.
+    let objects = kinds.iter().filter(|k| k.inside.is_none() && has_id(k));
+    for link in objects.flat_map(links) {
         *users.entry(link).or_default() += 1;
     }
     let largest = users
@@ -227,10 +226,14 @@ mod tests {
         };
         let place = position(900.0).replace("16", "40").replace("20", "44");
         let place = place.replace("24", "48");
-        let mut kinds: Vec<KindSeen> = (0..150).map(|_| kind(20, &types(0))).collect();
+        let mut kinds: Vec<KindSeen> = (0..150)
+            .map(|_| kind(20, &format!("{id},{}", types(0))))
+            .collect();
         kinds.push(kind(500, &format!("{id},{},{place}", types(0))));
         kinds.push(kind(500, &format!("{id},{place}")));
         kinds.push(kind(500, &format!("{id},{},{place}", types(3))));
-        assert_eq!(world(&kinds, 10), [vec![151], vec![150, 152]]);
+        let [rest, objects] = world(&kinds, 10);
+        assert_eq!(rest, [151]);
+        assert!(objects.contains(&150) && objects.contains(&152));
     }
 }
