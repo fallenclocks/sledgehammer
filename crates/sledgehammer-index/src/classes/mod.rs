@@ -189,6 +189,7 @@ impl Classes {
         }
         let names = rtti::enumerate_classes(image, 1)
             .into_iter()
+            .filter(|c| !rtti::is_removed_name(&c.name))
             .flat_map(|c| {
                 let primary = c.vtables.into_iter().filter(|v| v.offset == 0);
                 primary.map(move |v| (v.rva.0, c.name.clone()))

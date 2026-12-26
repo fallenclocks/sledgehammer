@@ -7,13 +7,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
-use sledgehammer_scan::pe::PeImage;
+use sledgehammer_scan::pe::{is_scrambled, PeImage};
 use sledgehammer_scan::rva::Rva;
 
 /// `IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE`.
 const WRITE_OR_EXECUTE: u32 = 0xA000_0000;
 /// Longest function without unwind data.
 const MAX_LEAF: u32 = 4096;
+/// Bytes read of a function that is only known from a class table.
+const SHORT: u32 = 256;
 /// Links from a moved piece to its function that are followed.
 const MAX_LINKS: usize = 8;
 
@@ -64,6 +66,9 @@ pub(crate) struct Program<'a> {
     /// `(place, target)` of every aligned pointer to code outside code sections, sorted.
     pub code_pointers: Vec<(u32, u32)>,
     pub layout: Layout,
+    /// The file holds a real share of the code in another form. In an ordinary program the few
+    /// functions that look so have data behind their code.
+    scrambled: bool,
 }
 
 impl<'a> Program<'a> {
@@ -80,15 +85,48 @@ impl<'a> Program<'a> {
                 )
             })
             .collect();
+        let code = image.scrambled_code(0..u32::MAX);
         let mut program = Program {
             image,
             functions: Vec::new(),
             code_pointers: Vec::new(),
             layout: Layout(sections),
+            scrambled: code.scrambled * 100 >= code.functions.max(1),
         };
         program.code_pointers = program.find_code_pointers();
         program.functions = Listing::new(&program).functions();
         program
+    }
+
+    /// Adds short functions that a class table names. One can stand inside the range that the
+    /// exception directory gives for something else.
+    pub fn add(&mut self, starts: impl IntoIterator<Item = u32>) {
+        let known: BTreeSet<u32> = self.functions.iter().map(|f| f.start).collect();
+        let new: BTreeSet<u32> = starts.into_iter().filter(|s| !known.contains(s)).collect();
+        self.functions.extend(new.into_iter().map(|start| Function {
+            start,
+            ranges: vec![(start, start.saturating_add(SHORT))],
+        }));
+        self.functions.sort_unstable_by_key(|f| f.start);
+    }
+
+    /// The file holds these bytes of code in another form.
+    fn is_scrambled(&self, bytes: &[u8]) -> bool {
+        self.scrambled && is_scrambled(bytes)
+    }
+
+    /// The ranges of a function whose code can be read. Many ranges are too short to be judged
+    /// alone, so all of them are judged together, too.
+    pub fn readable(&self, function: &Function) -> Vec<(u32, u32)> {
+        let mut ranges = function.ranges.clone();
+        if self.scrambled {
+            let all = ranges.iter().map(|r| self.bytes(r.0, r.1));
+            if is_scrambled(&all.collect::<Vec<_>>().concat()) {
+                return Vec::new();
+            }
+            ranges.retain(|r| !is_scrambled(self.bytes(r.0, r.1)));
+        }
+        ranges
     }
 
     pub fn inside(&self, rva: i64) -> bool {
@@ -257,7 +295,10 @@ impl<'p, 'a> Listing<'p, 'a> {
         self.called.extend(exports(self.program));
         for range in 0..self.ranges.len() {
             let (from, to) = self.ranges[range];
-            self.scan(from, to, Some(range));
+            // Random bytes would give targets that are none, and cut real functions in two.
+            if !self.program.is_scrambled(self.program.bytes(from, to)) {
+                self.scan(from, to, Some(range));
+            }
         }
         let leaves = self.leaves();
         let parents = self.parents();

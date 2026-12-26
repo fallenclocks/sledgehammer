@@ -20,6 +20,7 @@ mod pieces_cli;
 mod self_names_cli;
 mod trace_cli;
 mod trials_cli;
+mod type_names_cli;
 mod types_cli;
 mod watch_cli;
 
@@ -330,6 +331,12 @@ Game strings and names (keep on your PC):
                                         fields with their places, each sure or a lead
                                         (sledgehammer.frozen-types/1); --counts prints no
                                         names
+  type-names <program.exe> [--find <text>]... [--out <report.json>] [--counts | --json]
+                                        every name of a type in a program with type
+                                        information, the engine's own list, choices with
+                                        their values, and members with a small function
+                                        (sledgehammer.type-names/1); --counts prints no
+                                        names
 
 A running single-player game (Windows; the game is only read):
   frozen --process <game.exe> --number <name>=<value>... [--copy auto|clone|pause]
@@ -592,6 +599,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "types" {
         return types_cli::run_types(rest);
+    }
+    if command == "type-names" {
+        return type_names_cli::run_type_names(rest);
     }
     if command == "classes" {
         return classes_cli::run_classes(rest);
