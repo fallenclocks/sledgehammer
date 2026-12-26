@@ -41,6 +41,10 @@ pub struct Map {
     /// to. The most likely ones first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub world: Vec<usize>,
+    /// The same among the objects of the program's largest object system, such as Unreal's.
+    /// They are parts of the engine, or the world of a game that is made in it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub world_objects: Vec<usize>,
     /// Every kind. Other parts of the map count from 0 here.
     pub kinds: Vec<KindSeen>,
 }
@@ -71,7 +75,7 @@ pub struct KindSeen {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<Field>,
     /// Who they belong to. Only told for the kinds in [`Map::societies`],
-    /// [`Map::world`] and [`Map::hubs`].
+    /// [`Map::world`], [`Map::world_objects`] and [`Map::hubs`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ties: Vec<Tie>,
 }
@@ -131,7 +135,7 @@ pub fn map(
             ties: Vec::new(),
         })
         .collect();
-    let world = world(&seen, TOLD);
+    let [world, world_objects] = world(&seen, TOLD);
     let hubs = hubs(&kinds, &values);
 
     let ties = Ties::new(last, &kinds, &values);
@@ -141,7 +145,8 @@ pub fn map(
         .map(|s| s.0)
         .take(TOLD)
         .collect();
-    let mut told: Vec<usize> = (societies.iter().chain(&world).chain(&hubs))
+    let mut told: Vec<usize> = (societies.iter().chain(&world).chain(&world_objects))
+        .chain(&hubs)
         .copied()
         .collect();
     told.sort_unstable();
@@ -166,6 +171,7 @@ pub fn map(
         societies,
         hubs,
         world,
+        world_objects,
         kinds: seen,
     })
 }
@@ -230,6 +236,7 @@ impl Map {
             .iter()
             .chain(&self.hubs)
             .chain(&self.world)
+            .chain(&self.world_objects)
             .copied()
             .chain(leads);
         match told.find(|&k| k >= count) {
@@ -240,8 +247,8 @@ impl Map {
 
     /// Finds the kinds of the world in a map that was made before they were told.
     pub fn find_world(&mut self) {
-        if self.world.is_empty() {
-            self.world = world(&self.kinds, TOLD);
+        if self.world.is_empty() && self.world_objects.is_empty() {
+            [self.world, self.world_objects] = world(&self.kinds, TOLD);
         }
     }
 
@@ -333,12 +340,20 @@ impl Map {
                 self.describe(k, true, &mut out);
             }
         }
-        if !self.world.is_empty() {
-            let _ = writeln!(
-                out,
-                "\nWith an ID and a place in the world, and what those lead to:"
-            );
-            for &k in &self.world {
+        for (kinds, title) in [
+            (
+                &self.world,
+                "With an ID and a place in the world, and what those lead to:",
+            ),
+            (
+                &self.world_objects,
+                "The same among the objects of one large system, such as Unreal's:",
+            ),
+        ] {
+            if !kinds.is_empty() {
+                let _ = writeln!(out, "\n{title}");
+            }
+            for &k in kinds {
                 self.describe(k, false, &mut out);
             }
         }
@@ -374,9 +389,14 @@ impl Map {
 
     /// Whether the ties of a kind were looked at.
     fn is_told(&self, k: usize) -> bool {
-        [&self.societies, &self.world, &self.hubs]
-            .iter()
-            .any(|told| told.contains(&k))
+        [
+            &self.societies,
+            &self.world,
+            &self.world_objects,
+            &self.hubs,
+        ]
+        .iter()
+        .any(|told| told.contains(&k))
             || !self.kinds[k].ties.is_empty()
     }
 

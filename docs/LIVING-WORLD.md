@@ -61,10 +61,10 @@ A map holds places of one build and texts from the game's memory. Keep it privat
 | its own | One each, shared with nobody | A body, an inventory |
 | next in a row | Everyone has one and it points back | Only how the game keeps a list |
 
-The page has three lists:
+The page has these lists:
 
 1. **Tied to each other both ways,** as people with families are. A tree with one parent each, a ring and a row are left out: the parts of an engine look like that.
-2. **The world:** kinds whose members have an ID and stand somewhere, and what those lead to in two steps, such as the record of a person, a race, a schedule or a room. This list does not need families. A thing that never stands anywhere and that nothing in the world points at, such as a faction, can be missing.
+2. **The world:** kinds whose members have an ID and stand somewhere, and what those lead to in two steps, such as the record of a person, a race, a schedule or a room. Things with an ID and a name of their own come after those. This list does not need families. When hundreds of kinds are objects of one system, as in Unreal, those get a second list: they are parts of the engine, or the world of a game that is made in it.
 3. **Tied to many other kinds and alive.** In a large engine these are mostly parts of the engine.
 
 Ties are only worked out for the kinds in these lists.
