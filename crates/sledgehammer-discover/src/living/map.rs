@@ -5,9 +5,10 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use super::kinds::{Found, Kinds};
-use super::memory::{in_parallel, Moment};
+use super::memory::in_parallel;
 use super::ties::{Sort, Tie, Ties};
 use super::values::{Change, Field, Role, Values};
+use super::watch::Looks;
 
 /// Schema of [`Map`].
 pub const LIVING_WORLD_SCHEMA: &str = "sledgehammer.living-world/1";
@@ -23,11 +24,12 @@ pub struct Map {
     pub schema: String,
     /// SHA-256 of the program file.
     pub build: String,
-    /// `clone` when the game played on while it was copied, `pause` when it stood still.
+    /// `clone` when the game played on while it was copied, `pause` when it stood still, and
+    /// `live` when no copy was made and the running game was read.
     pub copied_by: String,
-    /// Seconds from the first copy to each.
+    /// Seconds from the first time the values were read to each.
     pub moments: Vec<f64>,
-    /// Megabytes that were looked at in the last copy.
+    /// Megabytes that the kinds were looked for in.
     pub megabytes: u64,
     /// Kinds whose members are tied to each other both ways, the most ties first. People
     /// with families are such a kind.
@@ -75,30 +77,30 @@ pub struct About {
     pub build: String,
     /// How the copies were taken.
     pub copied_by: String,
-    /// Seconds from the first copy to each.
+    /// Seconds from the first copy to each. For a running game this is found out here.
     pub moments: Vec<f64>,
     /// Load address of the program.
     pub base: u64,
 }
 
-/// Looks at copies of a running game, the last one last.
+/// Looks at a game, in copies of its memory or while it runs.
 ///
 /// # Errors
-/// When there is no copy or no kind of thing in it.
+/// When there is no copy or no kind of thing in the game.
 pub fn map(
-    moments: &[Moment<'_>],
+    looks: &Looks<'_, '_>,
     about: About,
     name: &dyn Fn(u64) -> Option<String>,
     say: &dyn Fn(&str),
 ) -> Result<Map, String> {
-    let last = moments.last().ok_or("no copy of the game")?;
+    let last = looks.last().ok_or("no copy of the game")?;
     let kinds = Kinds::find(last, say);
     let count = kinds.kinds.iter().filter(|k| !k.members.is_empty()).count();
     if count == 0 {
-        return Err("no kind of thing was found in the copy".into());
+        return Err("no kind of thing was found in the game".into());
     }
     say(&format!("{count} kinds of things"));
-    let values = Values::read(moments, &kinds);
+    let values = Values::read(looks, &kinds);
     let fields: usize = values.fields.iter().map(Vec::len).sum();
     say(&format!("{fields} values"));
 
@@ -149,7 +151,11 @@ pub fn map(
         schema: LIVING_WORLD_SCHEMA.into(),
         build: about.build,
         copied_by: about.copied_by,
-        moments: about.moments,
+        moments: if values.moments.is_empty() {
+            about.moments
+        } else {
+            values.moments
+        },
         megabytes: last.live_bytes() >> 20,
         societies,
         hubs,
@@ -233,7 +239,7 @@ impl Map {
         let fields = || self.kinds.iter().flat_map(|k| &k.fields);
         let with = |role: Role| fields().filter(|f| f.role == role).count();
         let mut out = format!(
-            "{} MB, {} copies over {:.0} s, by {}\n\
+            "{} MB, seen {} times over {:.0} s, by {}\n\
              {} kinds of things, {tables} with a table, {named} with a name, {} members\n\
              {} values, {} of them changed; {} pointers, {} lists, {} IDs, {} IDs of others\n",
             self.megabytes,

@@ -6,9 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use super::kinds::{percentile, spread, Kinds, List, ListForm, FITS};
 use super::memory::{in_parallel, Moment, Place, Rows};
+use super::watch::{Looks, Seen};
 
-/// Members of a kind whose values are read.
-const SAMPLE: usize = 1500;
 /// Fewest members for a kind to be looked at, with and without a table.
 const FEWEST: (usize, usize) = (6, 12);
 /// Numbers of a field that are looked up among the IDs.
@@ -172,6 +171,8 @@ pub struct Values {
     /// Where each kind keeps its IDs.
     pub(super) ids: Vec<Vec<IdField>>,
     pub(super) numberings: Vec<Numbering>,
+    /// For a running game, seconds from the first time its members were read to each.
+    pub(super) moments: Vec<f64>,
 }
 
 /// Some members of a kind in every moment.
@@ -182,19 +183,18 @@ struct Sample {
 }
 
 impl Sample {
-    fn new(moments: &[Moment<'_>], kinds: &Kinds, k: usize) -> Self {
+    fn new(seen: &Seen<'_, '_>, kinds: &Kinds, k: usize) -> Self {
         let kind = &kinds.kinds[k];
-        let members = spread(&kind.members, SAMPLE);
-        let size = kind.size / 8 * 8;
-        let rows: Vec<Rows> = moments.iter().map(|m| m.gather(&members, size)).collect();
+        let rows = seen.rows(kinds, k);
+        let count = rows.first().map_or(0, Rows::len);
         let is_one =
             |rows: &Rows, i: usize| rows.read[i] && kind.table.is_none_or(|t| rows.word(i, 0) == t);
-        let mut lasting: Vec<usize> = (0..members.len())
+        let mut lasting: Vec<usize> = (0..count)
             .filter(|&i| rows.iter().all(|r| is_one(r, i)))
             .collect();
         if lasting.len() < 4 {
             let now = rows.last().expect("at least one moment");
-            lasting = (0..members.len()).filter(|&i| is_one(now, i)).collect();
+            lasting = (0..count).filter(|&i| is_one(now, i)).collect();
         }
         Self { rows, lasting }
     }
@@ -241,9 +241,14 @@ fn is_random(values: &[u64], width: u8) -> bool {
 }
 
 impl Values {
-    /// Looks at the values of every kind. The kinds were found in the last moment.
+    /// Looks at the values of every kind. The kinds were found in the last copy, or in the
+    /// running game.
+    ///
+    /// # Panics
+    /// When there is no copy.
     #[must_use]
-    pub fn read(moments: &[Moment<'_>], kinds: &Kinds) -> Self {
+    pub fn read(looks: &Looks<'_, '_>, kinds: &Kinds) -> Self {
+        let last = looks.last().expect("at least one moment");
         let mut chosen: Vec<usize> = (0..kinds.kinds.len())
             .filter(|&k| {
                 let kind = &kinds.kinds[k];
@@ -257,7 +262,8 @@ impl Values {
             .collect();
         chosen.sort_by_key(|&k| std::cmp::Reverse(kinds.kinds[k].members.len()));
 
-        let found = in_parallel(chosen.len(), |i| ids(moments, kinds, chosen[i]));
+        let (seen, moments) = Seen::new(looks, kinds, &chosen);
+        let found = in_parallel(chosen.len(), |i| ids(last, &seen, kinds, chosen[i]));
         let mut ids = vec![Vec::new(); kinds.kinds.len()];
         let mut sets = Vec::new();
         for (&k, found) in chosen.iter().zip(found) {
@@ -271,11 +277,13 @@ impl Values {
             fields: vec![Vec::new(); kinds.kinds.len()],
             ids,
             numberings,
+            moments,
         };
         let index = Index::new(&values.numberings);
         let fields = in_parallel(chosen.len(), |i| {
             Reader {
-                moments,
+                now: last,
+                seen: &seen,
                 kinds,
                 values: &values,
                 index: &index,
@@ -292,13 +300,17 @@ impl Values {
 
 /// Fields that tell the members of a kind apart and stay with them, with the IDs of all
 /// members.
-fn ids(moments: &[Moment<'_>], kinds: &Kinds, k: usize) -> Vec<(IdField, Vec<u64>)> {
-    let sample = Sample::new(moments, kinds, k);
+fn ids(
+    moment: &Moment<'_>,
+    seen: &Seen<'_, '_>,
+    kinds: &Kinds,
+    k: usize,
+) -> Vec<(IdField, Vec<u64>)> {
+    let sample = Sample::new(seen, kinds, k);
     let (n, now) = (sample.lasting.len(), sample.rows.len() - 1);
     if n < 6 {
         return Vec::new();
     }
-    let moment = moments.last().expect("at least one moment");
     let size = kinds.kinds[k].size / 8 * 8;
     let mut fields = Vec::new();
     for at in (0..size).step_by(4) {
@@ -537,7 +549,8 @@ impl Index {
 
 /// Reads the fields of one kind.
 struct Reader<'a, 's> {
-    moments: &'a [Moment<'s>],
+    now: &'a Moment<'s>,
+    seen: &'a Seen<'a, 's>,
     kinds: &'a Kinds,
     values: &'a Values,
     index: &'a Index,
@@ -545,12 +558,8 @@ struct Reader<'a, 's> {
 }
 
 impl Reader<'_, '_> {
-    fn now(&self) -> &Moment<'_> {
-        self.moments.last().expect("at least one moment")
-    }
-
     fn fields(&self) -> Vec<Field> {
-        let mut sample = Sample::new(self.moments, self.kinds, self.k);
+        let mut sample = Sample::new(self.seen, self.kinds, self.k);
         // A place that was given to another thing meanwhile says nothing about change.
         if let Some(&id) = self.values.ids[self.k].first() {
             let last = sample.rows.len() - 1;
@@ -572,7 +581,7 @@ impl Reader<'_, '_> {
         let mut out = Vec::new();
         let mut at = 0;
         while at < size {
-            if let Some(list) = List::at(self.now(), sample.now(), at) {
+            if let Some(list) = List::at(self.now, sample.now(), at) {
                 out.push(self.list(&list, sample.now()));
                 at += list.width();
             } else if let Some(field) = self.word(&sample, at) {
@@ -592,13 +601,13 @@ impl Reader<'_, '_> {
         field.filled = Some(list.filled);
         field.step = Some(if list.pointers { 0 } else { list.step });
         let mut places: Vec<u64> = list
-            .elements(self.now(), rows)
+            .elements(self.now, rows)
             .into_iter()
             .map(|e| e.1)
             .collect();
         places = spread(&places, 20_000);
         if list.pointers {
-            places = self.now().words_at(&places);
+            places = self.now.words_at(&places);
         }
         field.distinct = count_distinct(places.iter().copied());
         self.leads_to(&mut field, &places);
@@ -622,7 +631,7 @@ impl Reader<'_, '_> {
 
     /// A pointer or an 8-byte ID.
     fn word(&self, sample: &Sample, at: usize) -> Option<Field> {
-        let moment = self.now();
+        let moment = self.now;
         let (rows, n) = (sample.now(), sample.lasting.len());
         let values: Vec<u64> = sample.lasting.iter().map(|&i| rows.word(i, at)).collect();
         let places: Vec<Place> = values.iter().map(|&v| moment.place(v)).collect();
@@ -648,11 +657,12 @@ impl Reader<'_, '_> {
                 };
                 return Some(field);
             }
+            let starts = spread(&self.kinds.kinds[self.k].members, rows.len());
             let own = sample
                 .lasting
                 .iter()
                 .filter(|&&i| {
-                    let start = self.start(i);
+                    let start = starts[i];
                     (start..start + rows.size() as u64).contains(&rows.word(i, at))
                 })
                 .count();
@@ -676,15 +686,6 @@ impl Reader<'_, '_> {
         }
         let link = self.link(&values, wide)?;
         Some(self.id_of(&link, wide, sample, &values))
-    }
-
-    fn start(&self, row: usize) -> u64 {
-        let members = &self.kinds.kinds[self.k].members;
-        if members.len() <= SAMPLE {
-            members[row]
-        } else {
-            members[row * (members.len() - 1) / (SAMPLE - 1)]
-        }
     }
 
     fn link(&self, values: &[u64], field: IdField) -> Option<Link> {
@@ -712,7 +713,7 @@ impl Reader<'_, '_> {
         let mut texts = Vec::new();
         for &a in addresses {
             let mut bytes = [0; 48];
-            if !self.now().read(a, &mut bytes) {
+            if !self.now.read(a, &mut bytes) {
                 continue;
             }
             texts.extend(text(&bytes));

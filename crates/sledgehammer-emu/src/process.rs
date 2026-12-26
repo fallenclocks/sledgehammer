@@ -71,6 +71,20 @@ pub enum Copying {
     Clone,
     /// The game stands still while its writable memory is copied.
     Pause,
+    /// No copy: the game plays on and each read gets what is there at that time.
+    Live,
+}
+
+impl Copying {
+    /// What it is called on the command line and in reports.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Clone => "clone",
+            Self::Pause => "pause",
+            Self::Live => "live",
+        }
+    }
 }
 
 /// Why no copy was taken.
@@ -527,9 +541,10 @@ fn copy_writable(process: &Owned, pid: u32) -> Result<(Copied, Vec<Region>), Str
 enum Memory {
     Shared(Shared),
     Copied { game: Owned, writable: Copied },
+    Running(Owned),
 }
 
-/// A copy of a running game's memory at one moment.
+/// A copy of a running game's memory at one moment, or with [`Copying::Live`] the game itself.
 pub struct FrozenProcess {
     memory: Memory,
     regions: Vec<Region>,
@@ -542,7 +557,7 @@ pub struct FrozenProcess {
 
 impl FrozenProcess {
     /// Checks the game with the safety gate and takes a copy. With `how` left open, the copy
-    /// that lets the game play on is tried first.
+    /// that lets the game play on is tried first, and then the one that pauses it.
     ///
     /// # Errors
     /// When the gate refuses, the program file is packed or encrypted, or Windows does not
@@ -563,7 +578,7 @@ impl FrozenProcess {
 
         let thread = main_thread(pid)?;
         let mut no_clone = None;
-        let shared = if how == Some(Copying::Pause) {
+        let shared = if matches!(how, Some(Copying::Pause | Copying::Live)) {
             None
         } else {
             match share(pid) {
@@ -579,6 +594,10 @@ impl FrozenProcess {
             Some(shared) => {
                 let regions = regions(&shared.memory);
                 (Memory::Shared(shared), regions)
+            }
+            None if how == Some(Copying::Live) => {
+                let regions = regions(&game);
+                (Memory::Running(game), regions)
             }
             None => {
                 let (writable, regions) = copy_writable(&game, pid)?;
@@ -607,6 +626,7 @@ impl FrozenProcess {
         match self.memory {
             Memory::Shared(_) => Copying::Clone,
             Memory::Copied { .. } => Copying::Pause,
+            Memory::Running(_) => Copying::Live,
         }
     }
 }
@@ -633,6 +653,7 @@ impl Source for FrozenProcess {
     fn read(&self, address: u64, into: &mut [u8]) -> bool {
         match &self.memory {
             Memory::Shared(shared) => read(&shared.memory, address, into),
+            Memory::Running(game) => read(game, address, into),
             Memory::Copied { game, writable } => {
                 let i = writable.partition_point(|w| w.0 <= address);
                 if let Some((start, bytes)) = i.checked_sub(1).map(|i| &writable[i]) {

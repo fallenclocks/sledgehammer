@@ -13,7 +13,7 @@ Usage: sledgehammer-discover living-world (--process <game.exe> | --pid N) [opti
        sledgehammer-discover living-world show <map.json> [--kind N]
        sledgehammer-discover living-world carry <old.json> <new.json> [--out <carry.json>]
 
-Copies a running game's memory a few times, some seconds apart, and works out what its world
+Looks at a running game's memory a few times, some seconds apart, and works out what its world
 is made of: the kinds of things, what each of their values does, and who belongs to whom.
 Nobody has to play; load a save with people around, and let time run. The game itself is only
 read, and no memory is written to disk. Windows only.
@@ -24,10 +24,12 @@ of another version of the game. Both read files only.
 Options:
   --process <game.exe>  The running game, by the name of its program file
   --pid <N>             The same by process ID
-  --copies <N>          How many copies, 1 to 5 (default 3)
-  --gap <seconds>       Time between two copies, 1 to 60 (default 5)
-  --copy <how>          auto (default), clone (the game plays on), or pause (the game stands
-                        still for each copy, and all of them are held in memory)
+  --copies <N>          How many times to look, 1 to 5 (default 3)
+  --gap <seconds>       Time between two looks, 1 to 60 (default 5)
+  --copy <how>          clone (the game plays on), live (no copy: the running game is read,
+                        which needs the least memory), pause (the game stands still for each
+                        copy, and all of them are held in memory), or auto (default: clone, and
+                        live where Windows makes no copy)
   --no-names            Leave out class names from the program file and texts from memory
   --counts              Print counts only, safe to share
   --out <file.json>     Write the map (sledgehammer.living-world/1) or what was carried
@@ -60,7 +62,9 @@ fn parse(args: &[String]) -> Result<Request, String> {
         Some(command @ ("show" | "carry")) => (command, &args[1..]),
         _ => ("", args),
     };
-    let (mut game, mut files) = (Game::default(), Vec::new());
+    let mut game = Game::default();
+    game.can_be_live = true;
+    let mut files = Vec::new();
     let (mut copies, mut gap, mut kind) = (3, 5, None);
     let (mut names, mut counts, mut out) = (true, false, None);
     let mut rest = rest.iter();
@@ -188,9 +192,10 @@ fn look(request: &Request) -> Result<(), String> {
     use std::time::{Duration, Instant};
 
     use sledgehammer_discover::living::map::{map, About};
-    use sledgehammer_discover::living::Moment;
+    use sledgehammer_discover::living::{Looks, Moment};
     use sledgehammer_discover::naming::file_sha256;
     use sledgehammer_emu::frozen::Source as _;
+    use sledgehammer_emu::process::{Copying, FrozenProcess, Refusal};
     use sledgehammer_scan::{enumerate_classes, PeImage};
 
     let Request::Look {
@@ -205,17 +210,35 @@ fn look(request: &Request) -> Result<(), String> {
         return Ok(());
     };
     let start = Instant::now();
-    let (mut taken, mut moments, mut copied_by) = (Vec::new(), Vec::new(), "");
-    for i in 0..*copies {
-        if i > 0 {
-            std::thread::sleep(Duration::from_secs((*gap).into()));
+    let wait = || std::thread::sleep(Duration::from_secs((*gap).into()));
+    let pid = game.find()?;
+    let mut how = game.how().unwrap_or(Copying::Clone);
+    let (mut taken, mut moments) = (Vec::new(), Vec::new());
+    while how != Copying::Live && taken.len() < *copies as usize {
+        if !taken.is_empty() {
+            wait();
         }
-        let (copy, how) = game.take()?;
-        moments.push(start.elapsed().as_secs_f64());
-        copied_by = how;
-        taken.push(copy);
+        match FrozenProcess::take(pid, Some(how)) {
+            Ok(copy) => {
+                moments.push(start.elapsed().as_secs_f64());
+                taken.push(copy);
+            }
+            Err(Refusal::Failed(why)) if game.how().is_none() => {
+                eprintln!("{why}, so the running game is read instead");
+                how = Copying::Live;
+            }
+            Err(why) => return Err(why.to_string()),
+        }
     }
-    let first = moments[0];
+    if how == Copying::Live {
+        taken.clear();
+        moments.clear();
+        taken.push(FrozenProcess::take(pid, Some(how)).map_err(|e| e.to_string())?);
+        eprintln!("the game has to run until this is done");
+    } else {
+        eprintln!("copies taken; the game is no longer needed");
+    }
+    let first = moments.first().copied().unwrap_or_default();
     moments.iter_mut().for_each(|m| *m -= first);
 
     let last = taken.last().ok_or("no copy")?;
@@ -236,11 +259,19 @@ fn look(request: &Request) -> Result<(), String> {
     }
     let about = About {
         build: file_sha256(&exe),
-        copied_by: copied_by.into(),
+        copied_by: how.name().into(),
         moments,
         base,
     };
-    let looks: Vec<Moment<'_>> = taken.iter().map(|copy| Moment::new(copy)).collect();
+    let seen: Vec<Moment<'_>> = taken.iter().map(|copy| Moment::new(copy)).collect();
+    let looks = match seen.as_slice() {
+        [game] if how == Copying::Live => Looks::Running {
+            game,
+            times: *copies as usize,
+            wait: &wait,
+        },
+        copies => Looks::Copies(copies),
+    };
     let say = |line: &str| eprintln!("{:.0} s: {line}", start.elapsed().as_secs_f64());
     let mut found = map(&looks, about, &|table| classes.get(&table).cloned(), &say)?;
     if !names {
@@ -265,7 +296,9 @@ mod tests {
 
     #[test]
     fn a_look_names_one_game_and_a_sensible_number_of_copies() {
-        let good = parse(&args("--process game.exe --copies 4 --gap 10 --counts"));
+        let good = parse(&args(
+            "--process game.exe --copy live --copies 4 --gap 10 --counts",
+        ));
         assert!(matches!(
             good,
             Ok(Request::Look {
@@ -282,6 +315,7 @@ mod tests {
             "--pid 4 --copies 0",
             "--pid 4 --copies 6",
             "--pid 4 --gap 61",
+            "--pid 4 --copy still",
             "--pid 4 --kind 3",
             "--pid 4 map.json",
         ] {

@@ -1,12 +1,14 @@
 //! A made-up world with families, homes and moods, in two versions of its program.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use sledgehammer_emu::frozen::{Region, Source};
 
 use super::carry::{carry, By};
 use super::map::{map, About, Map};
 use super::ties::Sort;
 use super::values::Role;
-use super::Moment;
+use super::{Looks, Moment};
 
 const PROGRAM: u64 = 0x1_4000_0000;
 const HEAP: u64 = 0x2_0000_0000;
@@ -214,7 +216,7 @@ fn look(next_version: bool) -> Map {
         ..About::default()
     };
     let name = |table: u64| (table == HOUSE).then(|| "House".to_owned());
-    map(&moments, about, &name, &|_| {}).unwrap()
+    map(&Looks::Copies(&moments), about, &name, &|_| {}).unwrap()
 }
 
 /// The sort of the ties to people that are read at `offset`, with a record's table if it is
@@ -264,6 +266,55 @@ fn a_world_that_runs_by_itself_shows_families_homes_and_moods() {
     );
     let bare = map.without_names();
     assert!(bare.kinds.iter().all(|k| k.name.is_none()));
+}
+
+/// The world while it runs. It gets to its next moment when time passes.
+struct Running {
+    moments: Vec<World>,
+    now: AtomicUsize,
+}
+
+impl Source for Running {
+    fn regions(&self) -> &[Region] {
+        &self.moments[0].regions
+    }
+
+    fn read(&self, address: u64, into: &mut [u8]) -> bool {
+        self.moments[self.now.load(Ordering::Relaxed)].read(address, into)
+    }
+
+    fn modules(&self) -> &[u64] {
+        &[]
+    }
+
+    fn thread(&self) -> u64 {
+        0
+    }
+}
+
+#[test]
+fn a_running_world_gives_the_same_map_as_copies_of_it() {
+    let game = Running {
+        moments: (0..3).map(|m| world(false, m)).collect(),
+        now: AtomicUsize::new(0),
+    };
+    let looks = Looks::Running {
+        game: &Moment::with_images(&game, &[(PROGRAM, PROGRAM + 0x2000)]),
+        times: 3,
+        wait: &|| {
+            game.now.fetch_add(1, Ordering::Relaxed);
+        },
+    };
+    let about = About {
+        base: PROGRAM,
+        ..About::default()
+    };
+    let name = |table: u64| (table == HOUSE).then(|| "House".to_owned());
+    let mut live = map(&looks, about, &name, &|_| {}).unwrap();
+    assert_eq!(live.moments.len(), 3);
+    let copies = look(false);
+    live.moments.clone_from(&copies.moments);
+    assert_eq!(live, copies);
 }
 
 #[test]

@@ -218,6 +218,37 @@ fn gcd(a: u64, b: u64) -> u64 {
     }
 }
 
+/// The largest number that nearly all of `lengths` are a multiple of. Strays among many
+/// members have something else where the others have a list, and one odd length would spoil
+/// a divisor of all.
+fn common_step(lengths: &[u64]) -> u64 {
+    let strays = lengths.len() / 100;
+    if strays == 0 {
+        return lengths.iter().fold(0, |g, &l| gcd(g, l));
+    }
+    let fits = |step: u64| lengths.iter().filter(|l| !l.is_multiple_of(step)).count() <= strays;
+    // It divides every length that is no stray.
+    let one = |length: u64| {
+        let (mut left, mut step, mut prime) = (length, 1, 2);
+        while left > 1 {
+            if prime * prime > left {
+                prime = left;
+            }
+            let mut power = 1;
+            while left.is_multiple_of(prime) {
+                left /= prime;
+                if fits(power * prime) {
+                    power *= prime;
+                }
+            }
+            step *= power;
+            prime += 1;
+        }
+        step
+    };
+    spread(lengths, 5).into_iter().map(one).max().unwrap_or(0)
+}
+
 impl Kinds {
     /// Finds the kinds in one moment.
     #[must_use]
@@ -817,7 +848,8 @@ impl List {
                 filled: spans.len(),
             };
             if form == ListForm::Ends {
-                list.step = spans.iter().fold(0, |g, s| gcd(g, s.1)) as usize;
+                let lengths: Vec<u64> = spans.iter().map(|s| s.1).collect();
+                list.step = common_step(&lengths) as usize;
             } else if spans.iter().all(|s| s.1 == 1) && fits < 30 {
                 continue; // a pointer with two small numbers behind it
             }
@@ -1052,5 +1084,20 @@ impl Shape {
             both += usize::from(points(a, i) && points(b, i));
         }
         both >= 2 && 10 * both >= 6 * mine.min(theirs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::common_step;
+
+    #[test]
+    fn a_few_strays_do_not_change_the_size_of_an_element() {
+        let mut lengths: Vec<u64> = (1..=600).map(|i| i % 9 * 0x1a8 + 0x1a8).collect();
+        assert_eq!(common_step(&lengths), 0x1a8);
+        lengths[0] = 34;
+        lengths[300] = 7;
+        assert_eq!(common_step(&lengths), 0x1a8);
+        assert_eq!(common_step(&[48, 72, 24, 8]), 8);
     }
 }
