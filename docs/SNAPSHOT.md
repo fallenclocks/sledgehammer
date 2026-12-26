@@ -43,4 +43,4 @@ So with much of the code closed, `sure` is less sure: one in eight of these user
 
 The check that tells real code from scrambled code used to take 59% of ChakraCore's ordinary functions for scrambled, and 70% of `dxcompiler`'s. Microsoft's compiler notes a saved register at the end of the prologue, not at the instruction that saves it. Now it is less than 0.1% in these two, 0.1% in Python, 0.5% in `cryptography` and 1.6% in ONNX Runtime.
 
-No commercial game has been read this way yet.
+One commercial game has been read this way so far, Red Dead Redemption 2 in Story Mode (1.0.1491.50). Its file shows 86 of 191,145 functions; one pass at the menu read 190,161 (99.5%), and two more passes with a save loaded added one. The tools found 13,882 classes and 101,047 members there, but only 108 class names, 226 function names and no type list. There is no answer key for it, so this says how much was found, not how much is right.
