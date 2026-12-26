@@ -57,6 +57,7 @@ pub mod structure_v2;
 pub mod toolchain;
 pub mod trace;
 pub mod type_list;
+pub mod type_names;
 pub mod unreal;
 mod values;
 pub mod watch_observation;

@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::pe::PeImage;
 use crate::rva::Rva;
+use crate::type_name::MAX_NAME;
 
 /// Schema identifier for serialized RTTI type-name trust reports (Appendix B.11).
 pub const RTTI_TRUST_SCHEMA: &str = "sledgehammer.rtti-trust/1";
@@ -172,9 +173,6 @@ pub fn assess_rtti_trust_pair(
 
 /// Most base classes read from one class hierarchy.
 const MAX_BASES: u32 = 64;
-/// Longest decorated type name accepted.
-const MAX_NAME: usize = 1024;
-
 /// One vtable of a class.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RttiVtable {
@@ -410,6 +408,13 @@ pub fn undecorate_type_name(decorated: &str) -> String {
     parts.join("::")
 }
 
+/// The name was replaced by a number, as some games do before release. Such a number tells
+/// classes apart in one build and says nothing else.
+#[must_use]
+pub fn is_removed_name(name: &str) -> bool {
+    name.bytes().all(|b| b.is_ascii_digit() || b == b' ')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,6 +426,14 @@ mod tests {
         assert_eq!(undecorate_type_name(".?AUPod@@"), "Pod");
         assert_eq!(undecorate_type_name(".?AV?$Vec@H@@"), "?$Vec@H");
         assert_eq!(undecorate_type_name("Plain"), "Plain");
+    }
+
+    #[test]
+    fn a_number_is_a_removed_name() {
+        assert!(is_removed_name("1234      "));
+        for name in ["Player", ".?AVPlayer@@", "Player2", "opaque:12"] {
+            assert!(!is_removed_name(name), "{name}");
+        }
     }
 
     #[test]

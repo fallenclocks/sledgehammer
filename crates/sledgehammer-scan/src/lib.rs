@@ -54,6 +54,7 @@ pub mod rva;
 pub mod shrt;
 pub mod sig;
 pub mod sqlite;
+pub mod type_name;
 pub mod x64;
 
 #[cfg(any(test, feature = "test-support"))]

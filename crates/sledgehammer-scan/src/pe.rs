@@ -152,6 +152,14 @@ const fn is_common_code_byte(byte: u8) -> bool {
     )
 }
 
+/// Whether the bytes of a function look random, as in [`PeImage::scrambled_code`]. Short ones
+/// never do.
+#[must_use]
+pub fn is_scrambled(bytes: &[u8]) -> bool {
+    let common = bytes.iter().filter(|b| is_common_code_byte(**b)).count();
+    bytes.len() >= SCRAMBLED_MIN_BYTES && common * 10 < bytes.len()
+}
+
 /// `UNW_FLAG_CHAININFO`: the unwind info continues another function's entry.
 const UNW_FLAG_CHAININFO: u8 = 0x4;
 /// Chained fragments followed before giving up (real chains are 1 or 2 deep).
@@ -521,10 +529,9 @@ impl<'a> PeImage<'a> {
             let Some(bytes) = self.read(Rva(f.begin), size) else {
                 continue;
             };
-            let common = bytes.iter().filter(|b| is_common_code_byte(**b)).count();
             out.functions += 1;
             out.bytes += size as u64;
-            if common * 10 < size {
+            if is_scrambled(bytes) {
                 out.scrambled += 1;
                 out.scrambled_bytes += size as u64;
             }

@@ -140,6 +140,8 @@ pub(crate) struct Facts {
     pub accesses: Vec<Access>,
     /// Sorted by address.
     pub stores: Vec<Store>,
+    /// Numbers of four bytes stored behind the result of a call: where, and the number. Sorted.
+    pub numbers: Vec<(Place, u32)>,
     /// By address.
     pub calls: Vec<Call>,
     /// What calls hand over, each once.
@@ -396,6 +398,7 @@ struct Notes {
     index: HashMap<Term, Node>,
     accesses: Vec<Access>,
     stores: Vec<Store>,
+    numbers: Vec<(Place, u32)>,
     calls: BTreeMap<u32, Call>,
     places: Vec<Place>,
     known_places: HashMap<Place, u16>,
@@ -605,7 +608,15 @@ impl<'p, 'a> Walker<'p, 'a> {
     }
 
     fn function(&mut self, function: &Function) -> Facts {
-        self.ranges.clone_from(&function.ranges);
+        // Random bytes say nothing. The function still stands in its class tables.
+        self.ranges = self.program.readable(function);
+        let within = |r: &(u32, u32)| (r.0..r.1).contains(&function.start);
+        if !self.ranges.iter().any(within) {
+            return Facts {
+                start: function.start,
+                ..Facts::default()
+            };
+        }
         self.terms.clear();
         let start = i64::from(function.start);
         let (blocks, size) = self.blocks(start);
@@ -681,6 +692,9 @@ impl<'p, 'a> Walker<'p, 'a> {
         facts.stores = notes.stores;
         facts.stores.sort_unstable();
         facts.stores.dedup();
+        facts.numbers = notes.numbers;
+        facts.numbers.sort_unstable();
+        facts.numbers.dedup();
         facts.returns = notes.returns.into_iter().collect();
         facts
     }
@@ -836,6 +850,13 @@ impl<'p, 'a> Walker<'p, 'a> {
         }
         let Some(notes) = notes else { return };
         let (base, offset) = self.terms.split(address);
+        if let (4, Expr::Result(_), Expr::Constant(c)) =
+            (width, self.terms.get(base), self.terms.get(value))
+        {
+            if let Some(to) = notes.node(&self.terms, base) {
+                notes.numbers.push(((to, offset), c as u32));
+            }
+        }
         let known = |t: Term| !matches!(self.terms.get(t), Expr::Unknown(_));
         let keep = width == 8
             && match self.terms.get(value) {
