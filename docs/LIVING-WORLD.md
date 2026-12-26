@@ -1,6 +1,6 @@
 # Mapping a game's world while it runs by itself
 
-`sledgehammer-discover living-world` works out what a game's world is made of without anybody playing: the kinds of things the game keeps, what each of their values does, and who belongs to whom. It copies the running game's memory a few times, some seconds apart, and compares the copies. After a patch, it finds the same things in the new version.
+`sledgehammer-discover living-world` works out what a game's world is made of without anybody playing: the kinds of things the game keeps, what each of their values does, and who belongs to whom. It looks at the running game's memory a few times, some seconds apart, and compares what it sees. After a patch, it finds the same things in the new version.
 
 It needs no names from the game. Where the program file has class names, they are added.
 
@@ -32,12 +32,14 @@ cargo run --release -p sledgehammer-discover -- living-world carry world.json wo
 | Option | Meaning |
 | --- | --- |
 | `--process <game.exe>` or `--pid <N>` | The running game |
-| `--copies <N>` | How many copies, 1 to 5 (default 3). With one copy, nothing is known about change. |
-| `--gap <seconds>` | Time between two copies (default 5) |
-| `--copy auto\|clone\|pause` | As for [`frozen`](FROZEN.md). `pause` holds every copy in memory, so it needs that much free memory for each. |
+| `--copies <N>` | How many times to look, 1 to 5 (default 3). With one look, nothing is known about change. |
+| `--gap <seconds>` | Time between two looks (default 5) |
+| `--copy auto\|clone\|live\|pause` | `clone` and `pause` as for [`frozen`](FROZEN.md); `pause` holds every copy in memory, so it needs that much free memory for each. `live` makes no copy, see below. `auto` (default) is `clone`, and `live` where Windows makes no copy. |
 | `--no-names` | Leave out class names and texts |
 | `--counts` | Print counts only, safe to share |
 | `--out <file.json>` | Write the map (`sledgehammer.living-world/1`) or the match (`sledgehammer.living-world-carry/1`) |
+
+**Without a copy.** Windows does not copy the memory of every large game. `live` reads the game while it runs: it looks for the kinds once, then reads up to 1,500 members of each kind again at every look, and keeps only what changed. The game has to run until the tool is done. What is read at the start and at the end is a minute or two apart, so a few things will have moved in between.
 
 A map holds places of one build and texts from the game's memory. Keep it private, like every other report. No memory of the game is written to disk.
 
@@ -45,7 +47,7 @@ A map holds places of one build and texts from the game's memory. Keep it privat
 
 **Kinds.** Everything the game keeps many of: people, houses, items, roads. Each has a number, how many there are, the size of one, and its class name if there is one.
 
-**Values.** For every place in a kind: a pointer and what it leads to, a list and what is in it, the thing's own ID, the ID of something else, one of a few states, a decimal or whole number, text, and so on. Each says how many members changed it between the copies, and whether it only rises, only falls or runs like a clock.
+**Values.** For every place in a kind: a pointer and what it leads to, a list and what is in it, the thing's own ID, the ID of something else, one of a few states, a decimal or whole number, text, and so on. Each says how many members changed it between the looks, and whether it only rises, only falls or runs like a clock.
 
 **Ties.** Who belongs to whom, by numbers alone:
 
@@ -68,7 +70,7 @@ Kinds whose members are tied to each other both ways come first on the page, bec
 1. The [safety gate](ARCHITECTURE.md) decides first, as for everything that touches a game. Anti-cheat, online launches and program files that are packed or encrypted are refused.
 2. Things of a class are found by the class's table of functions in the program. The others are found from long lists of pointers, and then by following every pointer and list from one kind to the next.
 3. The size of a thing comes from what stands behind it. No memory manager's own data is read.
-4. Each value is judged over up to 1,500 members and all copies.
+4. Each value is judged over up to 1,500 members and all looks. A game with very many kinds gets smaller samples in `live`.
 5. An ID is a number that tells all members apart. A number elsewhere is the ID of something when nearly all of its values are IDs of one kind and chance does not explain that.
 6. A game that numbers its people 1, 2, 3 makes every small number look like somebody's ID. So a tie by number within one kind only counts when the other side says the same.
 
@@ -88,6 +90,8 @@ The core ran on memory copies of free games, on Linux with 4 cores. The right an
 | Freeciv (C, no classes) | 44 MB | 3 s | 3,636 of 3,872 map tiles. 116 of 135 cities, mixed with other things. Fewer than half of the units in one kind. |
 
 On a busy machine the larger ones took up to 40 seconds. Memory use was the size of the copies plus at most about 700 MB.
+
+`live` was tried on a running Dwarf Fortress 0.47.04 and on a made-up world of 8.7 GB, which is the same save 14 times over. The large one took 115 s and 4.1 GB of memory for the tool itself. It is packed with small objects, so a game that size should need less.
 
 The rules were made while looking at these games, so expect less on others. An earlier version of the method had been tried on 0.47.05 and 0.44.12 without changes for them; this version was adjusted once for 0.44.12.
 
