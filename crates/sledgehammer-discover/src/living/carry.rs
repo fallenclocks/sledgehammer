@@ -1,0 +1,441 @@
+//! Finds each kind of an old map again in a map of another version of the game.
+//!
+//! Names settle it where both programs have them. Otherwise a kind is known by the roles of
+//! its values in their order, its size and how many members it has. What was found then tells
+//! about the rest: kinds that lead to the same ones, and tables that stand next to each other
+//! in the program, as the order in which a program is put together seldom changes.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+use super::map::{KindSeen, Map};
+use super::memory::in_parallel;
+use super::values::{Field, Role};
+
+/// Schema of [`Carried`].
+pub const CARRIED_SCHEMA: &str = "sledgehammer.living-world-carry/1";
+/// Fewest members of a kind that is looked for by its looks.
+const FEWEST: usize = 12;
+/// Kinds of the new map that are compared value by value.
+const COMPARED: usize = 40;
+/// Values of a kind that are compared.
+const VALUES: usize = 256;
+/// Lead over the second best that is needed in each round, the last one for all others.
+const LEADS: [f64; 4] = [0.25, 0.12, 0.06, 0.03];
+/// Least likeness of a find.
+const LIKE: f64 = 0.6;
+/// Lead from which a find is sure.
+pub const SURE: f64 = 0.3;
+
+/// Where the kinds of an old map are in a new one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Carried {
+    /// Always [`CARRIED_SCHEMA`].
+    pub schema: String,
+    /// SHA-256 of the old program file.
+    pub from: String,
+    /// SHA-256 of the new program file.
+    pub to: String,
+    /// The kinds that were found again.
+    pub kinds: Vec<KindMoved>,
+    /// Kinds of the old map that were looked for and not found.
+    pub lost: Vec<usize>,
+}
+
+/// How a kind was found again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum By {
+    /// Both programs call it the same.
+    Name,
+    /// By its looks and what it leads to.
+    Looks,
+}
+
+/// A kind that was found again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KindMoved {
+    /// Its place in the old map.
+    pub from: usize,
+    /// Its place in the new map.
+    pub to: usize,
+    /// How it was found.
+    pub by: By,
+    /// How far ahead of the second best it is.
+    pub lead: f64,
+    /// Whether that is far enough to rely on it. Check the others by hand.
+    pub sure: bool,
+    /// Its values.
+    pub fields: Vec<FieldMoved>,
+}
+
+/// A value of a kind that was found again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldMoved {
+    /// Bytes from the start of the object in the old version.
+    pub from: u32,
+    /// The same in the new version.
+    pub to: u32,
+    /// It still does the same.
+    pub same: bool,
+}
+
+/// A place in the other map with how much speaks for it.
+type Candidate = (f64, usize);
+
+/// Finds the kinds of `old` in `new`.
+#[must_use]
+pub fn carry(old: &Map, new: &Map) -> Carried {
+    let named = by_name(old, new);
+    let taken: HashSet<usize> = named.values().copied().collect();
+    let (one, other) = (Side::new(old), Side::new(new));
+    let looked_for: Vec<usize> = (one.known.iter().copied())
+        .filter(|k| !named.contains_key(k))
+        .collect();
+    let open: Vec<usize> = (other.known.iter().copied())
+        .filter(|k| !taken.contains(k))
+        .collect();
+    let candidates = in_parallel(looked_for.len(), |i| {
+        candidates(old, new, looked_for[i], &open)
+    });
+
+    let mut found: HashMap<usize, usize> = named.clone();
+    let mut leads: HashMap<usize, f64> = HashMap::new();
+    for need in LEADS {
+        // Kinds that look alike are only told apart when each side likes the other best.
+        let mut firsts: Vec<(f64, f64, usize, usize)> = Vec::new();
+        let mut wanted: HashMap<usize, Vec<Candidate>> = HashMap::new();
+        for (&k, all) in looked_for.iter().zip(&candidates) {
+            let mut scores: Vec<Candidate> = all
+                .iter()
+                .map(|&(s, j)| (s + one.around(&other, &found, k, j), j))
+                .collect();
+            for &(score, j) in &scores {
+                wanted.entry(j).or_default().push((score, k));
+            }
+            scores.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            if let Some(&(first, j)) = scores.first() {
+                let second = scores.get(1).map_or(0.0, |s| s.0);
+                firsts.push((first - second, first, k, j));
+            }
+        }
+        let mut best: Vec<(f64, f64, usize, usize)> = (firsts.into_iter())
+            .map(|(lead, score, k, j)| {
+                let others = wanted[&j].iter().filter(|w| w.1 != k).map(|w| w.0);
+                (lead.min(score - others.fold(0.0, f64::max)), score, k, j)
+            })
+            .collect();
+        best.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.2.cmp(&b.2)));
+        found.clone_from(&named);
+        leads.clear();
+        let mut used = taken.clone();
+        for (lead, score, k, j) in best {
+            if lead >= need && score >= LIKE && used.insert(j) {
+                found.insert(k, j);
+                leads.insert(k, lead);
+            }
+        }
+    }
+
+    let mut pairs: Vec<(usize, usize)> = found.into_iter().collect();
+    pairs.sort_unstable();
+    let kinds = in_parallel(pairs.len(), |i| {
+        let (from, to) = pairs[i];
+        let lead = leads.get(&from).copied();
+        KindMoved {
+            from,
+            to,
+            by: if lead.is_some() { By::Looks } else { By::Name },
+            lead: lead.unwrap_or(1.0),
+            sure: lead.is_none_or(|l| l >= SURE),
+            fields: align(&old.kinds[from].fields, &new.kinds[to].fields).1,
+        }
+    });
+    let lost = (one.known.iter().copied())
+        .filter(|k| pairs.binary_search_by_key(k, |p| p.0).is_err())
+        .collect();
+    Carried {
+        schema: CARRIED_SCHEMA.into(),
+        from: old.build.clone(),
+        to: new.build.clone(),
+        kinds,
+        lost,
+    }
+}
+
+/// Kinds with a name that only one kind has in either map.
+fn by_name(old: &Map, new: &Map) -> HashMap<usize, usize> {
+    let names = |map: &Map| {
+        let mut names: HashMap<String, Option<usize>> = HashMap::new();
+        for (k, kind) in map.kinds.iter().enumerate() {
+            if let Some(name) = &kind.name {
+                names
+                    .entry(name.clone())
+                    .and_modify(|k| *k = None)
+                    .or_insert(Some(k));
+            }
+        }
+        names
+    };
+    let theirs = names(new);
+    names(old)
+        .into_iter()
+        .filter_map(|(name, k)| Some((k?, (*theirs.get(&name)?)?)))
+        .collect()
+}
+
+/// The kinds of `new` that look the most like `k`.
+fn candidates(old: &Map, new: &Map, k: usize, open: &[usize]) -> Vec<Candidate> {
+    let kind = &old.kinds[k];
+    let roles = roles(kind);
+    let mut close: Vec<Candidate> = (open.iter().copied())
+        .filter_map(|j| {
+            let other = &new.kinds[j];
+            let (a, b) = (kind.fields.len(), other.fields.len());
+            let apart = kind.size.abs_diff(other.size);
+            if kind.table.is_some() != other.table.is_some()
+                || a.abs_diff(b) > 3.max(a / 10)
+                || apart as f64 > (0.15 * kind.size as f64).max(32.0)
+            {
+                return None;
+            }
+            let theirs = self::roles(other);
+            let same: usize = roles.iter().zip(theirs).map(|(&a, b)| a.min(b)).sum();
+            let size = if apart == 0 { 0.0 } else { 0.1 };
+            Some((
+                same as f64 / a.max(b) as f64 - size - count_apart(kind, other),
+                j,
+            ))
+        })
+        .collect();
+    close.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    close.truncate(COMPARED);
+    let society = old.societies.contains(&k);
+    for (score, j) in &mut close {
+        let other = &new.kinds[*j];
+        *score = align(first(&kind.fields), first(&other.fields)).0 - count_apart(kind, other);
+        // Few kinds are tied to themselves both ways, so that says a lot.
+        match (society, new.societies.contains(j)) {
+            (true, true) => *score += 0.5,
+            (false, false) => {}
+            _ => *score -= 0.3,
+        }
+    }
+    close
+}
+
+fn first(fields: &[Field]) -> &[Field] {
+    &fields[..fields.len().min(VALUES)]
+}
+
+/// A little for numbers of members that differ, as another world was loaded.
+fn count_apart(a: &KindSeen, b: &KindSeen) -> f64 {
+    0.03 * ((a.members + 1) as f64 / (b.members + 1) as f64).ln().abs()
+}
+
+/// How many values have each role.
+fn roles(kind: &KindSeen) -> [usize; 16] {
+    let mut out = [0; 16];
+    for f in &kind.fields {
+        out[f.role as usize] += 1;
+    }
+    out
+}
+
+/// How alike two values are.
+fn alike(a: &Field, b: &Field) -> Option<f64> {
+    if a.width != b.width {
+        return None;
+    }
+    let mut score = match (a.role == b.role, a.width) {
+        (true, _) => 1.0,
+        (_, 4) => 0.25,
+        _ => 0.3,
+    };
+    if a.change.is_some() && a.change == b.change {
+        score += 0.2;
+    }
+    if a.role == Role::State && a.values == b.values && !a.values.is_empty() {
+        score += 0.4;
+    }
+    Some(if a.offset == b.offset {
+        score
+    } else {
+        score - 0.02
+    })
+}
+
+/// The best way to pair two lists of values without changing their order, and how good it is
+/// for each value.
+fn align(a: &[Field], b: &[Field]) -> (f64, Vec<FieldMoved>) {
+    let (n, m) = (a.len(), b.len());
+    let mut best = vec![0.0_f64; (n + 1) * (m + 1)];
+    let at = |i: usize, j: usize| i * (m + 1) + j;
+    for i in 0..n {
+        for j in 0..m {
+            let pair = alike(&a[i], &b[j]).map_or(f64::MIN, |s| best[at(i, j)] + s);
+            best[at(i + 1, j + 1)] = pair.max(best[at(i, j + 1)]).max(best[at(i + 1, j)]);
+        }
+    }
+    let (mut i, mut j, mut pairs) = (n, m, Vec::new());
+    while i > 0 && j > 0 {
+        let here = best[at(i, j)];
+        if here == best[at(i, j - 1)] {
+            j -= 1;
+        } else if here == best[at(i - 1, j)] {
+            i -= 1;
+        } else {
+            i -= 1;
+            j -= 1;
+            pairs.push(FieldMoved {
+                from: a[i].offset,
+                to: b[j].offset,
+                same: a[i].role == b[j].role,
+            });
+        }
+    }
+    pairs.reverse();
+    (best[at(n, m)] / n.max(m).max(1) as f64, pairs)
+}
+
+/// What the kinds of one map have to do with each other.
+struct Side<'a> {
+    map: &'a Map,
+    /// The kinds that can be told by their looks.
+    known: Vec<usize>,
+    /// For each kind, the kinds that lead to it, and those it leads to, with how.
+    near: [Vec<Vec<(usize, u16)>>; 2],
+    /// Kinds with a table in the order of the tables, and the place of each in it.
+    tables: Vec<(u64, usize)>,
+    place: BTreeMap<usize, usize>,
+}
+
+impl<'a> Side<'a> {
+    fn new(map: &'a Map) -> Self {
+        let count = map.kinds.len();
+        let mut near = [vec![Vec::new(); count], vec![Vec::new(); count]];
+        let mut link = |from: usize, to: usize, how: u16| {
+            near[0][to].push((from, how));
+            near[1][from].push((to, how));
+        };
+        for (k, kind) in map.kinds.iter().enumerate() {
+            for f in &kind.fields {
+                if let Some(to) = f.to.filter(|_| f.share >= 0.5) {
+                    link(k, to, f.role as u16);
+                }
+            }
+            for tie in &kind.ties {
+                if let Some(record) = tie.path.get(1) {
+                    link(k, record.kind, 100 + tie.sort as u16);
+                }
+            }
+        }
+        let known: Vec<usize> = (0..count)
+            .filter(|&k| !map.kinds[k].fields.is_empty() && map.kinds[k].members >= FEWEST)
+            .collect();
+        let mut tables: Vec<(u64, usize)> = known
+            .iter()
+            .filter_map(|&k| Some((map.kinds[k].table?, k)))
+            .collect();
+        tables.sort_unstable();
+        let place = tables.iter().enumerate().map(|(i, t)| (t.1, i)).collect();
+        Self {
+            map,
+            known,
+            near,
+            tables,
+            place,
+        }
+    }
+
+    /// What the kinds found so far say about `k` here being `j` there.
+    fn around(&self, there: &Self, found: &HashMap<usize, usize>, k: usize, j: usize) -> f64 {
+        let (mut all, mut same) = (0, 0);
+        for (mine, theirs) in self.near.iter().zip(&there.near) {
+            let theirs: HashSet<&(usize, u16)> = theirs[j].iter().collect();
+            for &(other, how) in &mine[k] {
+                if let Some(&moved) = found.get(&other) {
+                    all += 1;
+                    same += usize::from(theirs.contains(&(moved, how)));
+                }
+            }
+        }
+        let near = if all == 0 {
+            0.0
+        } else {
+            0.6 * same as f64 / all as f64
+        };
+        near + self.in_order(there, found, k, j)
+    }
+
+    fn in_order(&self, there: &Self, found: &HashMap<usize, usize>, k: usize, j: usize) -> f64 {
+        let (Some(&at), Some(table)) = (self.place.get(&k), there.map.kinds[j].table) else {
+            return 0.0;
+        };
+        // How far a table found near this one is from it, here and there.
+        let apart = |&(theirs, other): &(u64, usize)| {
+            let moved = there.map.kinds[*found.get(&other)?].table?;
+            Some((
+                theirs.abs_diff(self.tables[at].0),
+                moved,
+                moved.abs_diff(table),
+            ))
+        };
+        let before = self.tables[at.saturating_sub(11)..at].iter().rev();
+        let behind = self.tables[at + 1..].iter().take(11);
+        let (low, high) = (
+            before.clone().find_map(apart),
+            behind.clone().find_map(apart),
+        );
+        if low.is_none() && high.is_none() {
+            return 0.0;
+        }
+        let ordered = usize::from(low.is_none_or(|l| l.1 < table))
+            + usize::from(high.is_none_or(|h| table < h.1));
+        let next = [
+            before.take(1).find_map(apart),
+            behind.take(1).find_map(apart),
+        ];
+        let close = next.iter().flatten().filter(|n| n.0 == n.2).count();
+        0.15 * ordered as f64 + 0.35 * close as f64
+    }
+}
+
+impl Carried {
+    /// A page to read.
+    #[must_use]
+    pub fn summary(&self, old: &Map, new: &Map) -> String {
+        use std::fmt::Write as _;
+        let sure = self.kinds.iter().filter(|k| k.sure).count();
+        let mut out = format!(
+            "{} of {} kinds found again, {sure} of them surely\n",
+            self.kinds.len(),
+            self.kinds.len() + self.lost.len()
+        );
+        let told: Vec<usize> = old.societies.iter().chain(&old.hubs).copied().collect();
+        for k in told {
+            let Some(moved) = self.kinds.iter().find(|m| m.from == k) else {
+                let _ = writeln!(out, "  {}: not found", old.call(k));
+                continue;
+            };
+            let kept = moved.fields.iter().filter(|f| f.same).count();
+            let _ = writeln!(
+                out,
+                "  {} is {} now, {}; {kept} of {} values found",
+                old.call(k),
+                new.call(moved.to),
+                if moved.sure {
+                    "surely"
+                } else {
+                    "to be checked"
+                },
+                old.kinds[k].fields.len()
+            );
+        }
+        out
+    }
+}

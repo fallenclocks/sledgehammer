@@ -1,7 +1,8 @@
 //! `sledgehammer-discover`: try the discovery and patch-day tools on any game's EXE.
 //!
-//! Commands read local files and run no game code; `frozen` and `types --process` alone read
-//! a running game, and run its code in an interpreter, on a copy. `survey`, `self-check`
+//! Commands read local files and run no game code; `frozen`, `types --process` and
+//! `living-world` alone read a running game, the first two run its code in an interpreter, on
+//! a copy. `survey`, `self-check`
 //! and `drill` print counts only, safe to paste into an issue or a chat.
 //! Keep all game strings, names and key matching reports on your PC.
 
@@ -12,6 +13,7 @@ mod directions_cli;
 mod first_look_cli;
 mod frozen_cli;
 mod guide_stream;
+mod living_cli;
 mod marked_cli;
 mod pack_cli;
 mod pieces_cli;
@@ -335,6 +337,16 @@ A running single-player game (Windows; the game is only read):
                                         call every function in a frozen copy of the game's
                                         memory and list the ones that change these numbers
                                         from the screen (sledgehammer.frozen-hunt/1)
+  living-world --process <game.exe> [--copies N] [--gap S] [--copy auto|clone|pause]
+        [--no-names] [--counts] [--out <map.json>]
+                                        watch the game's world run by itself in a few copies
+                                        of its memory: the kinds of things, what each of
+                                        their values does, and who belongs to whom
+                                        (sledgehammer.living-world/1)
+  living-world show <map.json> [--kind N]
+  living-world carry <old.json> <new.json> [--out <carry.json>]
+                                        print such a map, and find its kinds again in the
+                                        map of another version (reads files only)
   types --process <game.exe> [--copy auto|clone|pause] [--find <text>]...
         [--address <hex>]... [--out <report.json>] [--json]
                                         find the game's own list of types in a frozen copy of
@@ -571,6 +583,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "frozen" {
         return frozen_cli::run_frozen(rest);
+    }
+    if command == "living-world" {
+        return living_cli::run_living(rest);
     }
     if command == "self-names" {
         return self_names_cli::run_self_names(rest);

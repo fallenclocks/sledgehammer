@@ -1,0 +1,111 @@
+# Mapping a game's world while it runs by itself
+
+`sledgehammer-discover living-world` works out what a game's world is made of without anybody playing: the kinds of things the game keeps, what each of their values does, and who belongs to whom. It copies the running game's memory a few times, some seconds apart, and compares the copies. After a patch, it finds the same things in the new version.
+
+It needs no names from the game. Where the program file has class names, they are added.
+
+Windows only, for single-player games. The game is only read. Developer only: nothing here ships to players.
+
+## Use it
+
+1. Start the game and load a save in a place with many people, such as a town.
+2. Let the game run. Do not pause it: values that change tell what is alive.
+3. Run the tool:
+
+```powershell
+cargo run --release -p sledgehammer-discover -- living-world --process Game.exe --out world.json
+```
+
+4. Look at what it found, first as a page and then one kind at a time:
+
+```powershell
+cargo run --release -p sledgehammer-discover -- living-world show world.json
+cargo run --release -p sledgehammer-discover -- living-world show world.json --kind 353
+```
+
+5. After a patch, map the new version the same way and match the two:
+
+```powershell
+cargo run --release -p sledgehammer-discover -- living-world carry world.json world-new.json --out carry.json
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--process <game.exe>` or `--pid <N>` | The running game |
+| `--copies <N>` | How many copies, 1 to 5 (default 3). With one copy, nothing is known about change. |
+| `--gap <seconds>` | Time between two copies (default 5) |
+| `--copy auto\|clone\|pause` | As for [`frozen`](FROZEN.md). `pause` holds every copy in memory, so it needs that much free memory for each. |
+| `--no-names` | Leave out class names and texts |
+| `--counts` | Print counts only, safe to share |
+| `--out <file.json>` | Write the map (`sledgehammer.living-world/1`) or the match (`sledgehammer.living-world-carry/1`) |
+
+A map holds places of one build and texts from the game's memory. Keep it private, like every other report. No memory of the game is written to disk.
+
+## What comes out
+
+**Kinds.** Everything the game keeps many of: people, houses, items, roads. Each has a number, how many there are, the size of one, and its class name if there is one.
+
+**Values.** For every place in a kind: a pointer and what it leads to, a list and what is in it, the thing's own ID, the ID of something else, one of a few states, a decimal or whole number, text, and so on. Each says how many members changed it between the copies, and whether it only rises, only falls or runs like a clock.
+
+**Ties.** Who belongs to whom, by numbers alone:
+
+| Sort | What it looks like | What it can be |
+| --- | --- | --- |
+| partner | One each, and the other one points back | A spouse |
+| several, both ways | Several each, and they point back | Friends, former spouses |
+| up, like a parent | One or two each, and the other side has many | A parent, a master |
+| down, like a child | The other side of that | A child, an apprentice |
+| belongs to | One each, shared by many | A home, a workplace, a town |
+| its own | One each, shared with nobody | A body, an inventory |
+| next in a row | Everyone has one and it points back | Only how the game keeps a list |
+
+Kinds whose members are tied to each other both ways come first on the page, because people with families look like that. Next come the kinds with the most ties to others.
+
+**These are leads.** The tool sees that two people point at each other, not that they are married. Look at a few in the running game before relying on one, and record that the usual way.
+
+## How it works
+
+1. The [safety gate](ARCHITECTURE.md) decides first, as for everything that touches a game. Anti-cheat, online launches and program files that are packed or encrypted are refused.
+2. Things of a class are found by the class's table of functions in the program. The others are found from long lists of pointers, and then by following every pointer and list from one kind to the next.
+3. The size of a thing comes from what stands behind it. No memory manager's own data is read.
+4. Each value is judged over up to 1,500 members and all copies.
+5. An ID is a number that tells all members apart. A number elsewhere is the ID of something when nearly all of its values are IDs of one kind and chance does not explain that.
+6. A game that numbers its people 1, 2, 3 makes every small number look like somebody's ID. So a tie by number within one kind only counts when the other side says the same.
+
+`carry` uses class names when both versions have them. Otherwise it compares the order of the values, the size, the number of members, the kinds it is tied to and the order of the tables in the program. A match is `sure` when each side fits the other clearly better than anything else. Check the others by hand.
+
+## Measured
+
+The core ran on memory copies of free games, on Linux with 4 cores. The right answers came from the games' source and debug information.
+
+| Game | Memory | Time | Result |
+| --- | --- | --- | --- |
+| Dwarf Fortress 0.47.04 (C++) | 636 MB | 20 to 26 s | All 39,268 people in one kind of 39,422. All 11 sorts of family tie that it holds, and no other society. All 66 creatures on the map, and all 13,296 character records. |
+| Dwarf Fortress 0.47.05 | 620 MB | 15 s | 37,655 people in a kind of 37,761, the same 11 sorts of tie |
+| Dwarf Fortress 0.44.12 | 692 MB | 23 s | 27,736 people, 8 sorts of tie |
+| Widelands (C++) | 312 MB | 3 s | Where workers, carriers and soldiers are, which ware is carried, who builds a site, and both ends of each road. One wrong society: the entries of a list. |
+| MegaGlest (C++) | 557 MB | 5 s | 40 pointers between classes, 38 of them to the declared class or one derived from it; 27 others that the answer key has were missed |
+| Freeciv (C, no classes) | 44 MB | 3 s | 3,636 of 3,872 map tiles. 116 of 135 cities, mixed with other things. Fewer than half of the units in one kind. |
+
+On a busy machine the larger ones took up to 40 seconds. Memory use was the size of the copies plus at most about 700 MB.
+
+The rules were made while looking at these games, so expect less on others. An earlier version of the method had been tried on 0.47.05 and 0.44.12 without changes for them; this version was adjusted once for 0.44.12.
+
+**Matching versions.** Class names were hidden from the tool and then used to grade it:
+
+| Versions | Could be found | Said | Right | Of the sure ones |
+| --- | --- | --- | --- | --- |
+| 0.47.04 to 0.47.05, a small update | 279 | 216 | 204 | 172 of 174 |
+| 0.44.12 to 0.47.04, about two years | 246 | 145 | 126 | 90 of 94 |
+
+People were found again, as sure, both times.
+
+## Limits
+
+- **No commercial game has been measured,** and none with several gigabytes in use. The time grows with the memory.
+- **It finds structure, not meaning.** "Married" is a guess that a person makes from "one each, and it points back".
+- **Numbers that look like IDs.** Of 18 values that the tool took for IDs in Widelands, 10 were small numbers that fit by chance.
+- **Without classes it is weaker.** Kinds can be split or mixed, and sizes can be too small, as in Freeciv.
+- **Values kept apart.** An engine that keeps each value of all people in a column of its own has no record to find. The columns show up as lists.
+- **Only what is loaded.** People in a town that the game has not loaded are not in memory.
+- **Encrypted or packed programs** stay closed.
