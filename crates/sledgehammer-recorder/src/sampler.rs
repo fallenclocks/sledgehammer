@@ -27,6 +27,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
+use crate::unwind_bounds::step;
 use crate::{rebase, Aggregator, KeyTracker};
 
 /// Extra zeroed bytes after the stack copy, so an unwind step that reads a little past
@@ -443,16 +444,10 @@ impl Sampler<'_> {
                     c.Rip = unsafe { (c.Rsp as *const u64).read_unaligned() };
                     c.Rsp += 8;
                 } else {
-                    // SAFETY: `entry` belongs to `image_base`. The stack pointer and frame
-                    // registers point into the copy (plus slack), or are whatever the
-                    // thread held: a read through one that is no address ends the walk.
+                    // SAFETY: `entry` is what the lookup returned for this frame, and the
+                    // copy with its slack is ours.
                     let stepped = unsafe {
-                        sledgehammer_seh::try_virtual_unwind(
-                            image_base,
-                            pc,
-                            entry.cast(),
-                            (&raw mut *c).cast(),
-                        )
+                        step(image_base, entry, c, copy_lo, copy_lo + len + SLACK as u64)
                     };
                     if !stepped {
                         break;
@@ -734,6 +729,19 @@ fn run(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU32;
+
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, RemoveVectoredExceptionHandler, EXCEPTION_CONTINUE_SEARCH,
+        EXCEPTION_POINTERS,
+    };
+    #[cfg(target_env = "msvc")]
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        RtlCaptureContext, RtlCaptureStackBackTrace,
+    };
+    #[cfg(target_env = "msvc")]
+    use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
+
     use super::*;
 
     #[test]
@@ -782,6 +790,94 @@ mod tests {
             )
         };
         assert!(!stepped);
+    }
+
+    /// The thread whose faults [`count_fault`] counts, and how many it saw.
+    static FAULT_THREAD: AtomicU32 = AtomicU32::new(0);
+    static FAULTS: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "system" fn count_fault(_: *mut EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: No preconditions.
+        if unsafe { GetCurrentThreadId() } == FAULT_THREAD.load(Ordering::Acquire) {
+            FAULTS.fetch_add(1, Ordering::AcqRel);
+        }
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
+    /// The crash of 2026-12-25: a game's vectored handler sees a fault before the guard
+    /// around the unwinder does, so there must be none.
+    #[test]
+    fn a_bad_frame_register_raises_nothing() {
+        // A function entry and its unwind information: push rbp; sub rsp, 0x40;
+        // lea rbp, [rsp+0x20].
+        #[repr(C, align(16))]
+        struct Image([u32; 3], [u8; 12]);
+        let image = Image(
+            [0, 0x100, 12],
+            [1, 10, 3, 0x25, 10, 3, 5, 0x72, 1, 0x50, 0, 0],
+        );
+        let base = std::ptr::from_ref(&image) as u64;
+        let stack = [0u64; 64];
+        let lo = stack.as_ptr() as u64;
+        let mut ctx = AlignedContext(CONTEXT::default());
+        ctx.0.Rip = base + 50;
+        ctx.0.Rsp = lo;
+        ctx.0.Rbp = 0x50;
+        // SAFETY: No preconditions.
+        FAULT_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+        // SAFETY: The handler only counts; it is taken off below.
+        let handler = unsafe { AddVectoredExceptionHandler(1, Some(count_fault)) };
+        assert!(!handler.is_null());
+        // SAFETY: `image` holds the entry at its start and its unwind information at 12.
+        let stepped = unsafe {
+            step(
+                base,
+                std::ptr::from_ref(&image).cast(),
+                &mut ctx.0,
+                lo,
+                lo + 512,
+            )
+        };
+        // SAFETY: The handle from above.
+        unsafe { RemoveVectoredExceptionHandler(handler) };
+        assert!(!stepped);
+        assert_eq!(FAULTS.load(Ordering::Acquire), 0);
+    }
+
+    /// The bounds must not cut a sound walk short: it finds what Windows finds.
+    #[test]
+    #[cfg(target_env = "msvc")]
+    #[inline(never)]
+    fn a_walk_of_the_own_stack_is_as_long_as_the_systems() {
+        let mut want = [std::ptr::null_mut(); 64];
+        let mut ctx = AlignedContext(CONTEXT::default());
+        // SAFETY: Both write to buffers of the size they are given.
+        let n = unsafe {
+            RtlCaptureContext(&raw mut ctx.0);
+            RtlCaptureStackBackTrace(0, 64, want.as_mut_ptr(), std::ptr::null_mut())
+        };
+        let (mut lo, mut hi) = (0usize, 0usize);
+        // SAFETY: Two writable places.
+        unsafe { GetCurrentThreadStackLimits(&raw mut lo, &raw mut hi) };
+        let mut got = Vec::new();
+        while ctx.0.Rip != 0 && got.len() < 64 {
+            got.push(ctx.0.Rip);
+            let mut base = 0u64;
+            // SAFETY: A lookup in the loaded modules' exception tables.
+            let entry =
+                unsafe { RtlLookupFunctionEntry(ctx.0.Rip, &raw mut base, std::ptr::null_mut()) };
+            if entry.is_null() {
+                break;
+            }
+            // SAFETY: The entry is for this frame, and the live stack is readable.
+            if !unsafe { step(base, entry, &mut ctx.0, lo as u64, hi as u64) } {
+                break;
+            }
+        }
+        let want: Vec<u64> = want[..usize::from(n)].iter().map(|&p| p as u64).collect();
+        assert!(want.len() > 5, "{want:x?}");
+        // The first frame is this function, at two different places in it.
+        assert_eq!(got[1..], want[1..]);
     }
 
     #[test]

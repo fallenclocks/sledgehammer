@@ -47,6 +47,7 @@ use crate::protocol::{
     WATCH_SLOTS,
 };
 use crate::sampler::{AlignedContext, Module};
+use crate::unwind_bounds::{general_registers, step};
 
 /// Distinct places remembered.
 const TABLE: usize = 1024;
@@ -163,14 +164,6 @@ unsafe extern "system" fn on_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: As above; the status bits must be cleared by whoever handles the stop.
     unsafe { (*ctx).Dr6 = 0 };
     EXCEPTION_CONTINUE_EXECUTION
-}
-
-/// The general registers in [`reg_index`]'s order.
-fn general_registers(ctx: &CONTEXT) -> [u64; 16] {
-    [
-        ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.Rbx, ctx.Rsp, ctx.Rbp, ctx.Rsi, ctx.Rdi, ctx.R8, ctx.R9,
-        ctx.R10, ctx.R11, ctx.R12, ctx.R13, ctx.R14, ctx.R15,
-    ]
 }
 
 /// The state component that holds the AVX-512 mask registers (`XSTATE_AVX512_KMASK`).
@@ -316,17 +309,9 @@ fn record(slot: usize, watched: u64, len: usize, ctx: &CONTEXT) {
             c.0.Rip = unsafe { (c.0.Rsp as *const u64).read() };
             c.0.Rsp += 8;
         } else {
-            // SAFETY: `entry` belongs to `image_base`; `c` is a copy of this thread's
-            // context at the stop, so the walk reads this thread's own live stack. A read
-            // through a register that is no address ends the walk.
-            let stepped = unsafe {
-                sledgehammer_seh::try_virtual_unwind(
-                    image_base,
-                    pc,
-                    entry.cast(),
-                    (&raw mut c.0).cast(),
-                )
-            };
+            // SAFETY: `entry` is what the lookup returned for this frame; `c` is a copy of
+            // this thread's context at the stop, so its live stack is the one to read.
+            let stepped = unsafe { step(image_base, entry, &mut c.0, stack_lo, stack_hi) };
             if !stepped {
                 break;
             }

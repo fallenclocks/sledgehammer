@@ -76,6 +76,8 @@ mod live;
 mod player;
 #[cfg(windows)]
 mod sampler;
+#[cfg(any(windows, test))]
+mod unwind_bounds;
 #[cfg(windows)]
 mod watch;
 pub mod watch_promote;
