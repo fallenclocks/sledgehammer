@@ -1,11 +1,12 @@
 //! What a game's world is made of, found while it runs by itself.
 //!
-//! Nobody plays. A few copies of the game's memory, some seconds apart, are enough to tell
+//! Nobody plays. Looking at the game's memory a few times, some seconds apart, is enough to tell
 //! which kinds of things the game keeps many of, what each of their values does, and which
 //! things belong together: who is married to whom, who lives and works where. It takes no
 //! name from the game, so it also works where the game gives none.
 //!
-//! - [`Moment`] is one copy, read in pieces.
+//! - [`Moment`] is the game's memory, read in pieces.
+//! - [`Looks`] are the copies of it, or the running game that is read again and again.
 //! - [`Kinds`] are the kinds of things, found by structure.
 //! - [`Values`] are what their members hold.
 //! - [`Ties`] are who belongs to whom.
@@ -24,8 +25,11 @@ pub mod memory;
 mod tests;
 pub mod ties;
 pub mod values;
+pub mod watch;
+mod world;
 
 pub use kinds::Kinds;
 pub use memory::Moment;
 pub use ties::Ties;
 pub use values::Values;
+pub use watch::Looks;

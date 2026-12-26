@@ -36,6 +36,8 @@ pub(crate) struct Game {
     process: Option<String>,
     pid: Option<u32>,
     copy: String,
+    /// The command can also work on the running game, without a copy.
+    pub(crate) can_be_live: bool,
 }
 
 impl Game {
@@ -45,6 +47,10 @@ impl Game {
             "--process" => self.process = Some(value.into()),
             "--pid" => self.pid = Some(value.parse().map_err(|_| "--pid needs a number")?),
             "--copy" if matches!(value, "auto" | "clone" | "pause") => self.copy = value.into(),
+            "--copy" if value == "live" && self.can_be_live => self.copy = value.into(),
+            "--copy" if self.can_be_live => {
+                return Err("--copy is auto, clone, live or pause".into());
+            }
             "--copy" => return Err("--copy is auto, clone or pause".into()),
             _ => return Ok(false),
         }
@@ -59,36 +65,44 @@ impl Game {
         Ok(())
     }
 
+    /// The process ID of the game.
+    #[cfg(windows)]
+    pub(crate) fn find(&self) -> Result<u32, String> {
+        let Some(name) = &self.process else {
+            return self.pid.ok_or("no process".into());
+        };
+        match sledgehammer_emu::process::find(name)?.as_slice() {
+            [pid] => Ok(*pid),
+            [] => Err(format!("{name} is not running")),
+            many => Err(format!(
+                "{} processes are called {name}; pass one of {many:?} as --pid",
+                many.len()
+            )),
+        }
+    }
+
+    /// How the game is to be copied; `None` leaves it open.
+    #[cfg(windows)]
+    pub(crate) fn how(&self) -> Option<sledgehammer_emu::process::Copying> {
+        use sledgehammer_emu::process::Copying;
+
+        match self.copy.as_str() {
+            "clone" => Some(Copying::Clone),
+            "pause" => Some(Copying::Pause),
+            "live" => Some(Copying::Live),
+            _ => None,
+        }
+    }
+
     /// Copies the game's memory, and says how that was done.
     #[cfg(windows)]
     pub(crate) fn take(
         &self,
     ) -> Result<(sledgehammer_emu::process::FrozenProcess, &'static str), String> {
-        use sledgehammer_emu::process::{find, Copying, FrozenProcess};
+        use sledgehammer_emu::process::FrozenProcess;
 
-        let pid = match (&self.process, self.pid) {
-            (Some(name), _) => match find(name)?.as_slice() {
-                [pid] => *pid,
-                [] => return Err(format!("{name} is not running")),
-                many => {
-                    return Err(format!(
-                        "{} processes are called {name}; pass one of {many:?} as --pid",
-                        many.len()
-                    ))
-                }
-            },
-            (None, pid) => pid.ok_or("no process")?,
-        };
-        let how = match self.copy.as_str() {
-            "clone" => Some(Copying::Clone),
-            "pause" => Some(Copying::Pause),
-            _ => None,
-        };
-        let copy = FrozenProcess::take(pid, how).map_err(|e| e.to_string())?;
-        let copied_by = match copy.copying() {
-            Copying::Clone => "clone",
-            Copying::Pause => "pause",
-        };
+        let copy = FrozenProcess::take(self.find()?, self.how()).map_err(|e| e.to_string())?;
+        let copied_by = copy.copying().name();
         if let Some(why) = &copy.no_clone {
             eprintln!("{why}, so the game stood still while its memory was copied");
         }

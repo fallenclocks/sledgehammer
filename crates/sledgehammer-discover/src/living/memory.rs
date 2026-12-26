@@ -1,5 +1,5 @@
-//! One moment of a running game's memory, read in pieces: a scan over everything that the
-//! game can write, and small reads at many addresses. Nothing is kept beyond that, so a game
+//! A game's memory, read in pieces: a scan over everything that the game can write, and small
+//! reads at many addresses. Nothing is kept beyond that, so a game
 //! that uses many gigabytes does not need as many again here.
 
 use sledgehammer_emu::frozen::{Region, Source};
@@ -54,7 +54,7 @@ impl Place {
     }
 }
 
-/// One copy of a game's memory.
+/// A game's memory: one copy of it, or the memory of the game while it runs.
 pub struct Moment<'s> {
     source: &'s dyn Source,
     /// Writable memory of the game, by address.
@@ -255,7 +255,7 @@ impl<'s> Moment<'s> {
 }
 
 /// The same number of bytes from many addresses.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Rows {
     size: usize,
     bytes: Vec<u8>,
@@ -264,6 +264,32 @@ pub struct Rows {
 }
 
 impl Rows {
+    /// What `later`, read from the same addresses, holds in another way.
+    pub(super) fn changes(&self, later: &Self) -> Changes {
+        let (old, new) = (
+            self.bytes.as_chunks::<8>().0,
+            later.bytes.as_chunks::<8>().0,
+        );
+        Changes {
+            words: (old.iter().zip(new).enumerate())
+                .filter(|(_, (old, new))| old != new)
+                .map(|(i, (_, &new))| (i as u32, new))
+                .collect(),
+            read: later.read.clone(),
+        }
+    }
+
+    /// The rows as they were later.
+    pub(super) fn with(&self, changes: &Changes) -> Self {
+        let mut rows = self.clone();
+        let words = rows.bytes.as_chunks_mut::<8>().0;
+        for &(i, new) in &changes.words {
+            words[i as usize] = new;
+        }
+        rows.read.clone_from(&changes.read);
+        rows
+    }
+
     /// The bytes of one row.
     #[must_use]
     pub fn row(&self, i: usize) -> &[u8] {
@@ -301,6 +327,13 @@ impl Rows {
     pub fn is_empty(&self) -> bool {
         self.read.is_empty()
     }
+}
+
+/// What is different in rows that were read again. The size of a row has to be a multiple
+/// of 8.
+pub(super) struct Changes {
+    words: Vec<(u32, [u8; 8])>,
+    read: Vec<bool>,
 }
 
 fn words(bytes: &[u8]) -> Vec<u64> {
