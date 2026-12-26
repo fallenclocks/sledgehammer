@@ -416,7 +416,9 @@ impl Carried {
             self.kinds.len(),
             self.kinds.len() + self.lost.len()
         );
-        let told: Vec<usize> = old.societies.iter().chain(&old.hubs).copied().collect();
+        let told: Vec<usize> = (old.societies.iter().chain(&old.world).chain(&old.hubs))
+            .copied()
+            .collect();
         for k in told {
             let Some(moved) = self.kinds.iter().find(|m| m.from == k) else {
                 let _ = writeln!(out, "  {}: not found", old.call(k));

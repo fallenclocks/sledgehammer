@@ -13,7 +13,7 @@ use super::memory::{in_parallel, Changes, Moment, Rows};
 
 /// Members of a kind whose values are read.
 const SAMPLE: usize = 1500;
-/// The same for every kind of a game that has too many kinds to keep that much of each.
+/// Fewest that are watched, for a game that has too many kinds to keep that much of each.
 const SMALLEST_SAMPLE: usize = 100;
 /// Bytes of members that are kept, unless the smallest samples take more.
 const ROOM: usize = 256 << 20;
@@ -47,8 +47,11 @@ impl<'a, 's> Looks<'a, 's> {
 /// Some members of every kind, at each moment.
 pub(super) enum Seen<'a, 's> {
     Copies(&'a [Moment<'s>]),
-    /// For each kind, what it was at first and what had changed at each later moment.
-    Kept(Vec<Option<(Rows, Vec<Changes>)>>),
+    Kept {
+        game: &'a Moment<'s>,
+        /// For each kind, what it was at first and what had changed at each later moment.
+        kinds: Vec<Option<(Rows, Vec<Changes>)>>,
+    },
 }
 
 impl<'a, 's> Seen<'a, 's> {
@@ -80,7 +83,17 @@ impl<'a, 's> Seen<'a, 's> {
         for (&k, kept) in chosen.iter().zip(kept) {
             all[k] = Some(kept);
         }
-        (Self::Kept(all), at)
+        (Self::Kept { game, kinds: all }, at)
+    }
+
+    /// More members of kind `k` as they are now, when only `watched` of them were kept.
+    pub(super) fn more(&self, kinds: &Kinds, k: usize, watched: usize) -> Option<Rows> {
+        match self {
+            Self::Kept { game, .. } if watched < kinds.kinds[k].members.len().min(SAMPLE) => {
+                Some(gather(game, kinds, k, SAMPLE))
+            }
+            _ => None,
+        }
     }
 
     /// The same members of kind `k` at each moment.
@@ -90,7 +103,7 @@ impl<'a, 's> Seen<'a, 's> {
                 .iter()
                 .map(|m| gather(m, kinds, k, SAMPLE))
                 .collect(),
-            Self::Kept(kept) => {
+            Self::Kept { kinds: kept, .. } => {
                 let (first, later) = kept[k].as_ref().expect("only chosen kinds are asked for");
                 let later = later.iter().map(|changes| first.with(changes));
                 std::iter::once(first.clone()).chain(later).collect()

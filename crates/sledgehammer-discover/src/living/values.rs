@@ -175,36 +175,61 @@ pub struct Values {
     pub(super) moments: Vec<f64>,
 }
 
-/// Some members of a kind in every moment.
+/// Some members of a kind.
 struct Sample {
-    rows: Vec<Rows>,
-    /// Members that were the same thing all along.
+    /// As they are now.
+    now: Rows,
+    /// Rows of `now` that are members.
     lasting: Vec<usize>,
+    /// Members in every moment: the same ones, or fewer when a running game has too many
+    /// kinds to keep as much of each.
+    watched: Vec<Rows>,
+    /// Rows of `watched` that were the same thing all along.
+    steady: Vec<usize>,
+    /// `watched` has the members of `now`.
+    is_same: bool,
 }
 
 impl Sample {
     fn new(seen: &Seen<'_, '_>, kinds: &Kinds, k: usize) -> Self {
         let kind = &kinds.kinds[k];
-        let rows = seen.rows(kinds, k);
-        let count = rows.first().map_or(0, Rows::len);
+        let watched = seen.rows(kinds, k);
         let is_one =
             |rows: &Rows, i: usize| rows.read[i] && kind.table.is_none_or(|t| rows.word(i, 0) == t);
-        let mut lasting: Vec<usize> = (0..count)
-            .filter(|&i| rows.iter().all(|r| is_one(r, i)))
+        let last = watched.last().expect("at least one moment");
+        let present =
+            |rows: &Rows| -> Vec<usize> { (0..rows.len()).filter(|&i| is_one(rows, i)).collect() };
+        let mut steady: Vec<usize> = (0..last.len())
+            .filter(|&i| watched.iter().all(|r| is_one(r, i)))
             .collect();
-        if lasting.len() < 4 {
-            let now = rows.last().expect("at least one moment");
-            lasting = (0..count).filter(|&i| is_one(now, i)).collect();
+        if steady.len() < 4 {
+            steady = present(last);
         }
-        Self { rows, lasting }
+        let more = seen.more(kinds, k, last.len());
+        let is_same = more.is_none();
+        let now = more.unwrap_or_else(|| last.clone());
+        let lasting = if is_same {
+            steady.clone()
+        } else {
+            present(&now)
+        };
+        Self {
+            now,
+            lasting,
+            watched,
+            steady,
+            is_same,
+        }
     }
 
-    fn now(&self) -> &Rows {
-        self.rows.last().expect("at least one moment")
+    /// The value of a member now.
+    fn value(&self, i: usize, field: IdField) -> u64 {
+        value(&self.now, self.lasting[i], field)
     }
 
-    fn value(&self, t: usize, i: usize, field: IdField) -> u64 {
-        value(&self.rows[t], self.lasting[i], field)
+    /// The value of a watched member at a moment.
+    fn value_at(&self, t: usize, i: usize, field: IdField) -> u64 {
+        value(&self.watched[t], self.steady[i], field)
     }
 }
 
@@ -307,7 +332,7 @@ fn ids(
     k: usize,
 ) -> Vec<(IdField, Vec<u64>)> {
     let sample = Sample::new(seen, kinds, k);
-    let (n, now) = (sample.lasting.len(), sample.rows.len() - 1);
+    let n = sample.lasting.len();
     if n < 6 {
         return Vec::new();
     }
@@ -317,7 +342,7 @@ fn ids(
         let widths: &[u8] = if at % 8 == 0 { &[4, 8] } else { &[4] };
         for &width in widths {
             let field = (at as u32, width);
-            let values: Vec<u64> = (0..n).map(|i| sample.value(now, i, field)).collect();
+            let values: Vec<u64> = (0..n).map(|i| sample.value(i, field)).collect();
             let small: Vec<u64> = values.iter().copied().filter(|&v| v < SMALL).collect();
             let plain = width == 4
                 && small.len() as f64 >= FITS * n as f64
@@ -335,22 +360,25 @@ fn ids(
             let whole = at / 8 * 8;
             let pointers = (0..n)
                 .filter(|&i| {
-                    let word = sample.now().word(sample.lasting[i], whole);
+                    let word = sample.now.word(sample.lasting[i], whole);
                     moment.place(word).is_somewhere()
                 })
                 .count();
             if 10 * pointers > 3 * n || at % 8 == 4 && pointers > 0 {
                 continue;
             }
-            let same = (0..now)
+            let (watched, last) = (sample.steady.len(), sample.watched.len() - 1);
+            let same = (0..last)
                 .map(|t| {
-                    (0..n)
-                        .filter(|&i| sample.value(t, i, field) == values[i])
+                    (0..watched)
+                        .filter(|&i| {
+                            sample.value_at(t, i, field) == sample.value_at(last, i, field)
+                        })
                         .count()
                 })
                 .sum::<usize>() as f64
-                / (now.max(1) * n) as f64;
-            let steady = if now == 0 { 1.0 } else { same };
+                / (last.max(1) * watched.max(1)) as f64;
+            let steady = if last == 0 { 1.0 } else { same };
             if steady >= 0.55 {
                 fields.push((steady, field));
             }
@@ -562,27 +590,30 @@ impl Reader<'_, '_> {
         let mut sample = Sample::new(self.seen, self.kinds, self.k);
         // A place that was given to another thing meanwhile says nothing about change.
         if let Some(&id) = self.values.ids[self.k].first() {
-            let last = sample.rows.len() - 1;
-            let same: Vec<usize> = (0..sample.lasting.len())
+            let last = sample.watched.len() - 1;
+            let same: Vec<usize> = (0..sample.steady.len())
                 .filter(|&i| {
-                    let now = sample.value(last, i, id);
-                    (0..last).all(|t| sample.value(t, i, id) == now)
+                    let now = sample.value_at(last, i, id);
+                    (0..last).all(|t| sample.value_at(t, i, id) == now)
                 })
-                .map(|i| sample.lasting[i])
+                .map(|i| sample.steady[i])
                 .collect();
             if same.len() >= 6 {
-                sample.lasting = same;
+                if sample.is_same {
+                    sample.lasting.clone_from(&same);
+                }
+                sample.steady = same;
             }
         }
         if sample.lasting.len() < 4 {
             return Vec::new();
         }
-        let size = sample.now().size();
+        let size = sample.now.size();
         let mut out = Vec::new();
         let mut at = 0;
         while at < size {
-            if let Some(list) = List::at(self.now, sample.now(), at) {
-                out.push(self.list(&list, sample.now()));
+            if let Some(list) = List::at(self.now, &sample.now, at) {
+                out.push(self.list(&list, &sample.now));
                 at += list.width();
             } else if let Some(field) = self.word(&sample, at) {
                 out.push(field);
@@ -632,7 +663,7 @@ impl Reader<'_, '_> {
     /// A pointer or an 8-byte ID.
     fn word(&self, sample: &Sample, at: usize) -> Option<Field> {
         let moment = self.now;
-        let (rows, n) = (sample.now(), sample.lasting.len());
+        let (rows, n) = (&sample.now, sample.lasting.len());
         let values: Vec<u64> = sample.lasting.iter().map(|&i| rows.word(i, at)).collect();
         let places: Vec<Place> = values.iter().map(|&v| moment.place(v)).collect();
         let set = places.iter().filter(|p| p.is_somewhere()).count();
@@ -726,13 +757,16 @@ impl Reader<'_, '_> {
     }
 
     fn number(&self, sample: &Sample, at: usize) -> Option<Field> {
-        let (n, last) = (sample.lasting.len(), sample.rows.len() - 1);
+        let n = sample.lasting.len();
         let id = (at as u32, 4);
-        let over_time: Vec<Vec<u32>> = (0..=last)
-            .map(|t| (0..n).map(|i| sample.value(t, i, id) as u32).collect())
+        let now: Vec<u32> = (0..n).map(|i| sample.value(i, id) as u32).collect();
+        let over_time: Vec<Vec<u32>> = (0..sample.watched.len())
+            .map(|t| {
+                let watched = 0..sample.steady.len();
+                watched.map(|i| sample.value_at(t, i, id) as u32).collect()
+            })
             .collect();
-        let now = &over_time[last];
-        if over_time.iter().flatten().all(|&v| v == 0) {
+        if over_time.iter().flatten().chain(&now).all(|&v| v == 0) {
             return None;
         }
         let mut field = Field::new(at, 4, Role::Number);
@@ -747,7 +781,7 @@ impl Reader<'_, '_> {
             x == 0.0 || (1e-6..1e8).contains(&x.abs())
         });
         let big = part(&|v| as_signed(v).unsigned_abs() > 1 << 24);
-        let pairs = is_pair(now);
+        let pairs = is_pair(&now);
         let letters = now.iter().all(|v| v.to_le_bytes().iter().all(u8::is_ascii))
             && part(&|v| v.to_le_bytes().iter().all(|b| (32..127).contains(b))) > 0.6;
         let junk = big > 0.03 && field.changes < 0.3 && field.distinct > 12 && decimal <= 0.98;
@@ -801,14 +835,14 @@ impl Reader<'_, '_> {
 
 /// Part of the members whose value changed.
 fn changes(sample: &Sample, field: IdField) -> f64 {
-    let (n, last) = (sample.lasting.len(), sample.rows.len() - 1);
+    let (n, last) = (sample.steady.len(), sample.watched.len() - 1);
     let changed = (0..n)
         .filter(|&i| {
-            let now = sample.value(last, i, field);
-            (0..last).any(|t| sample.value(t, i, field) != now)
+            let now = sample.value_at(last, i, field);
+            (0..last).any(|t| sample.value_at(t, i, field) != now)
         })
         .count();
-    changed as f64 / n as f64
+    changed as f64 / n.max(1) as f64
 }
 
 fn how(over_time: &[Vec<u32>], number: &dyn Fn(u32) -> f64) -> Option<Change> {

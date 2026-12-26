@@ -168,11 +168,12 @@ fn run(request: &Request) -> Result<ExitCode, String> {
 fn read(path: &Path) -> Result<Map, String> {
     let bad = |e: String| format!("{}: {e}", path.display());
     let bytes = std::fs::read(path).map_err(|e| bad(e.to_string()))?;
-    let map: Map = serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))?;
+    let mut map: Map = serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))?;
     if map.schema != LIVING_WORLD_SCHEMA {
         return Err(bad(format!("not a {LIVING_WORLD_SCHEMA} file")));
     }
     map.check().map_err(bad)?;
+    map.find_world();
     Ok(map)
 }
 

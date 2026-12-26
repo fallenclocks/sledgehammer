@@ -26,6 +26,7 @@ mod tests;
 pub mod ties;
 pub mod values;
 pub mod watch;
+mod world;
 
 pub use kinds::Kinds;
 pub use memory::Moment;

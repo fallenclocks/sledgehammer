@@ -61,7 +61,13 @@ A map holds places of one build and texts from the game's memory. Keep it privat
 | its own | One each, shared with nobody | A body, an inventory |
 | next in a row | Everyone has one and it points back | Only how the game keeps a list |
 
-Kinds whose members are tied to each other both ways come first on the page, because people with families look like that. Next come the kinds with the most ties to others.
+The page has three lists:
+
+1. **Tied to each other both ways,** as people with families are. A tree with one parent each, a ring and a row are left out: the parts of an engine look like that.
+2. **The world:** kinds whose members have an ID and stand somewhere, and what those lead to in two steps, such as the record of a person, a race, a schedule or a room. This list does not need families. A thing that never stands anywhere and that nothing in the world points at, such as a faction, can be missing.
+3. **Tied to many other kinds and alive.** In a large engine these are mostly parts of the engine.
+
+Ties are only worked out for the kinds in these lists.
 
 **These are leads.** The tool sees that two people point at each other, not that they are married. Look at a few in the running game before relying on one, and record that the usual way.
 
@@ -70,7 +76,7 @@ Kinds whose members are tied to each other both ways come first on the page, bec
 1. The [safety gate](ARCHITECTURE.md) decides first, as for everything that touches a game. Anti-cheat, online launches and program files that are packed or encrypted are refused.
 2. Things of a class are found by the class's table of functions in the program. The others are found from long lists of pointers, and then by following every pointer and list from one kind to the next.
 3. The size of a thing comes from what stands behind it. No memory manager's own data is read.
-4. Each value is judged over up to 1,500 members and all looks. A game with very many kinds gets smaller samples in `live`.
+4. Each value is judged over up to 1,500 members and all looks. For a game with very many kinds, `live` sees change in fewer of them, 100 or more.
 5. An ID is a number that tells all members apart. A number elsewhere is the ID of something when nearly all of its values are IDs of one kind and chance does not explain that.
 6. A game that numbers its people 1, 2, 3 makes every small number look like somebody's ID. So a tie by number within one kind only counts when the other side says the same.
 
@@ -85,7 +91,7 @@ The core ran on memory copies of free games, on Linux with 4 cores. The right an
 | Dwarf Fortress 0.47.04 (C++) | 636 MB | 20 to 26 s | All 39,268 people in one kind of 39,422. All 11 sorts of family tie that it holds, and no other society. All 66 creatures on the map, and all 13,296 character records. |
 | Dwarf Fortress 0.47.05 | 620 MB | 15 s | 37,655 people in a kind of 37,761, the same 11 sorts of tie |
 | Dwarf Fortress 0.44.12 | 692 MB | 23 s | 27,736 people, 8 sorts of tie |
-| Widelands (C++) | 312 MB | 3 s | Where workers, carriers and soldiers are, which ware is carried, who builds a site, and both ends of each road. One wrong society: the entries of a list. |
+| Widelands (C++) | 312 MB | 3 s | Where workers, carriers and soldiers are, which ware is carried, who builds a site, and both ends of each road. Workers are first in the list of the world. |
 | MegaGlest (C++) | 557 MB | 5 s | 40 pointers between classes, 38 of them to the declared class or one derived from it; 27 others that the answer key has were missed |
 | Freeciv (C, no classes) | 44 MB | 3 s | 3,636 of 3,872 map tiles. 116 of 135 cities, mixed with other things. Fewer than half of the units in one kind. |
 
@@ -106,7 +112,8 @@ People were found again, as sure, both times.
 
 ## Limits
 
-- **No commercial game has been measured,** and none with several gigabytes in use. The time grows with the memory.
+- **One commercial game has been tried.** Oblivion Remastered, 9 GB in use: 77 s and 2 GB for the tool, in `live`, as Windows made no copy. The records of people, creatures, places, factions, schedules and quests were in the map, but the first version of the tool did not point them out. The list of the world was made with that map at hand.
+- **Linked lists are not read as lists.** Only the first entry is seen, as a pointer.
 - **It finds structure, not meaning.** "Married" is a guess that a person makes from "one each, and it points back".
 - **Numbers that look like IDs.** Of 18 values that the tool took for IDs in Widelands, 10 were small numbers that fit by chance.
 - **Without classes it is weaker.** Kinds can be split or mixed, and sizes can be too small, as in Freeciv.

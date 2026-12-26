@@ -109,6 +109,22 @@ pub struct Ties<'a, 's> {
     members: std::sync::Mutex<HashMap<usize, std::sync::Arc<HashMap<u64, u64>>>>,
 }
 
+/// Whether the members of `k` are tied to each other as people are. The parts of a machine
+/// are too: a tree in which each has one parent and nothing else, a ring in which everyone
+/// has a next one, or a row in which each points at the next and at the previous one.
+pub(super) fn is_society(k: usize, ties: &[Tie]) -> bool {
+    let own = || ties.iter().filter(|t| t.to == k);
+    let up: Vec<&Tie> = own().filter(|t| t.sort == Sort::Up).collect();
+    let in_row = |tie: &Tie| {
+        let back = tie.reverse_of.and_then(|b| ties.get(b));
+        tie.path.len() == 1 && back.is_some_and(|b| b.path.len() == 1 && b.sort == Sort::Partner)
+    };
+    let parents = up.len() > 1 || up.iter().any(|t| t.each > 1.2);
+    parents
+        || own().any(|t| t.sort == Sort::Mutual)
+        || own().any(|t| t.sort == Sort::Partner && t.have < 0.97 && !in_row(t))
+}
+
 impl Tie {
     /// Whether it ties members of one kind to each other, and both sides say so.
     #[must_use]
@@ -268,8 +284,24 @@ impl<'a, 's> Ties<'a, 's> {
     fn ends(&self, k: usize, records: &Links, path: &[Step], out: &mut Vec<Found>) {
         for field in &self.values.fields[k] {
             let Some(to) = field.to else { continue };
+            let mut to = to;
             let links = match field.role {
                 Role::Pointer if field.share > 0.5 => self.pointers(records, field),
+                // Small records of several sorts can look like one kind. Those that are
+                // reached on one way are of one sort.
+                Role::Pointer if !path.is_empty() => {
+                    let links = self.pointers(records, field);
+                    let count = links.len();
+                    let sorts = self.by_kind(&links).into_iter();
+                    let Some((most, links)) = sorts.max_by_key(|(_, l)| l.len()) else {
+                        continue;
+                    };
+                    if links.len() * 10 < count * 9 {
+                        continue;
+                    }
+                    to = most;
+                    links
+                }
                 Role::IdOf => {
                     let numbers = self.numbers(records, (field.offset, field.width));
                     let id = (field.to_offset.unwrap_or(0), field.width);
@@ -382,16 +414,16 @@ impl<'a, 's> Ties<'a, 's> {
             return Vec::new();
         };
         let all = self.all(k);
-        let own: HashMap<u64, u64> = self.numbers(&all, id).into_iter().collect();
+        let own = self.numbers(&all, id);
         let Some(numbering) = self.numbering(k, id) else {
             return Vec::new();
         };
         // Strays among the members have numbers that are no IDs.
         let numbering = &self.values.numberings[numbering];
-        let by_id: HashMap<u64, u64> = (own.iter())
-            .filter(|(_, &id)| numbering.owner(id).is_some())
-            .map(|(&m, &id)| (id, m))
-            .collect();
+        let mut by_id: HashMap<u64, u64> = HashMap::new();
+        for &(member, id) in own.iter().filter(|o| numbering.owner(o.1).is_some()) {
+            by_id.entry(id).or_insert(member);
+        }
 
         let mut found: Vec<(Vec<Step>, Links)> = Vec::new();
         let mut consider = |path: Vec<Step>, numbers: Vec<(u64, u64)>| {
@@ -633,4 +665,48 @@ fn different(all: impl Iterator<Item = u64>) -> usize {
     all.sort_unstable();
     all.dedup();
     all.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_society, Sort, Step, Tie};
+
+    fn tie(sort: Sort, have: f64, each: f64, reverse_of: Option<usize>) -> Tie {
+        let step = Step {
+            kind: 0,
+            offset: 8,
+            list: false,
+        };
+        Tie {
+            path: vec![step],
+            to: 0,
+            sort,
+            links: 100,
+            have,
+            each,
+            sharing: 1.0,
+            mutual: None,
+            reverse_of,
+        }
+    }
+
+    #[test]
+    fn families_are_a_society_and_trees_rings_and_rows_are_not() {
+        let couple = tie(Sort::Partner, 0.4, 1.0, None);
+        let parents = tie(Sort::Up, 0.8, 1.9, Some(1));
+        let children = tie(Sort::Down, 0.3, 3.0, Some(0));
+        assert!(is_society(0, &[parents, children.clone()]));
+        assert!(is_society(0, std::slice::from_ref(&couple)));
+        assert!(!is_society(1, &[couple]), "of another kind");
+
+        let one_parent = tie(Sort::Up, 1.0, 1.0, Some(1));
+        assert!(!is_society(0, &[one_parent, children]), "a tree");
+        assert!(
+            !is_society(0, &[tie(Sort::Partner, 1.0, 1.0, None)]),
+            "a ring"
+        );
+        let next = tie(Sort::Partner, 0.8, 1.0, Some(1));
+        let previous = tie(Sort::Partner, 0.8, 1.0, Some(0));
+        assert!(!is_society(0, &[next, previous]), "a row");
+    }
 }

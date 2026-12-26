@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use super::kinds::{Found, Kinds};
 use super::memory::in_parallel;
-use super::ties::{Sort, Tie, Ties};
+use super::ties::{is_society, Sort, Tie, Ties};
 use super::values::{Change, Field, Role, Values};
 use super::watch::Looks;
+use super::world::world;
 
 /// Schema of [`Map`].
 pub const LIVING_WORLD_SCHEMA: &str = "sledgehammer.living-world/1";
@@ -36,6 +37,10 @@ pub struct Map {
     pub societies: Vec<usize>,
     /// Kinds with many ties to others, the most first.
     pub hubs: Vec<usize>,
+    /// What seems to be the game's world: things with an ID and a place, and what those lead
+    /// to. The most likely ones first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub world: Vec<usize>,
     /// Every kind. Other parts of the map count from 0 here.
     pub kinds: Vec<KindSeen>,
 }
@@ -65,7 +70,8 @@ pub struct KindSeen {
     /// What each member holds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<Field>,
-    /// Who they belong to. Only told for the kinds in [`Map::societies`] and [`Map::hubs`].
+    /// Who they belong to. Only told for the kinds in [`Map::societies`],
+    /// [`Map::world`] and [`Map::hubs`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ties: Vec<Tie>,
 }
@@ -104,31 +110,9 @@ pub fn map(
     let fields: usize = values.fields.iter().map(Vec::len).sum();
     say(&format!("{fields} values"));
 
-    let ties = Ties::new(last, &kinds, &values);
-    let mut societies: Vec<usize> = ties
-        .societies()
-        .into_iter()
-        .map(|s| s.0)
-        .take(TOLD)
-        .collect();
-    let hubs = hubs(&kinds, &values);
-    let mut told: Vec<usize> = societies.iter().chain(&hubs).copied().collect();
-    told.sort_unstable();
-    told.dedup();
-    let mut found = in_parallel(told.len(), |i| ties.of(told[i])).into_iter();
-    let mut all_ties: Vec<Vec<Tie>> = vec![Vec::new(); kinds.kinds.len()];
-    for &k in &told {
-        all_ties[k] = found.next().unwrap_or_default();
-    }
-    societies.retain(|&k| all_ties[k].iter().any(Tie::is_both_ways));
-    say(&format!("ties of {} kinds", told.len()));
-
-    let seen = kinds
-        .kinds
-        .iter()
-        .zip(values.fields)
-        .zip(all_ties)
-        .map(|((kind, fields), ties)| KindSeen {
+    let mut seen: Vec<KindSeen> = (kinds.kinds.iter())
+        .zip(&values.fields)
+        .map(|(kind, fields)| KindSeen {
             name: kind.table.and_then(name),
             members: kind.members.len(),
             size: kind.size,
@@ -143,10 +127,32 @@ pub fn map(
             .into(),
             side_by_side: kind.side_by_side,
             inside: kind.inside,
-            fields,
-            ties,
+            fields: fields.clone(),
+            ties: Vec::new(),
         })
         .collect();
+    let world = world(&seen, TOLD);
+    let hubs = hubs(&kinds, &values);
+
+    let ties = Ties::new(last, &kinds, &values);
+    let mut societies: Vec<usize> = ties
+        .societies()
+        .into_iter()
+        .map(|s| s.0)
+        .take(TOLD)
+        .collect();
+    let mut told: Vec<usize> = (societies.iter().chain(&world).chain(&hubs))
+        .copied()
+        .collect();
+    told.sort_unstable();
+    told.dedup();
+    let found = in_parallel(told.len(), |i| ties.of(told[i]));
+    for (&k, ties) in told.iter().zip(found) {
+        seen[k].ties = ties;
+    }
+    societies.retain(|&k| is_society(k, &seen[k].ties));
+    say(&format!("ties of {} kinds", told.len()));
+
     Ok(Map {
         schema: LIVING_WORLD_SCHEMA.into(),
         build: about.build,
@@ -159,6 +165,7 @@ pub fn map(
         megabytes: last.live_bytes() >> 20,
         societies,
         hubs,
+        world,
         kinds: seen,
     })
 }
@@ -222,11 +229,19 @@ impl Map {
             .societies
             .iter()
             .chain(&self.hubs)
+            .chain(&self.world)
             .copied()
             .chain(leads);
         match told.find(|&k| k >= count) {
             Some(k) => Err(format!("it speaks of kind {k} and has only {count}")),
             None => Ok(()),
+        }
+    }
+
+    /// Finds the kinds of the world in a map that was made before they were told.
+    pub fn find_world(&mut self) {
+        if self.world.is_empty() {
+            self.world = world(&self.kinds, TOLD);
         }
     }
 
@@ -259,6 +274,14 @@ impl Map {
             out,
             "{} kinds with members tied to each other both ways",
             self.societies.len()
+        );
+        let _ = writeln!(
+            out,
+            "{} kinds that seem to be the world, {} of them with a name",
+            self.world.len(),
+            (self.world.iter())
+                .filter(|&&k| self.kinds[k].name.is_some())
+                .count()
         );
         for &k in &self.societies {
             let kind = &self.kinds[k];
@@ -310,6 +333,15 @@ impl Map {
                 self.describe(k, true, &mut out);
             }
         }
+        if !self.world.is_empty() {
+            let _ = writeln!(
+                out,
+                "\nWith an ID and a place in the world, and what those lead to:"
+            );
+            for &k in &self.world {
+                self.describe(k, false, &mut out);
+            }
+        }
         let _ = writeln!(out, "\nTied to many other kinds, and alive:");
         for &k in self.hubs.iter().take(20) {
             self.describe(k, false, &mut out);
@@ -322,18 +354,30 @@ impl Map {
         let alive = kind.fields.iter().filter(|f| f.changes > 0.0).count();
         let _ = writeln!(
             out,
-            "  {}: {} of them, {:#x} bytes, {} values of which {alive} changed, {} sorts of ties",
+            "  {}: {} of them, {:#x} bytes, {} values of which {alive} changed, {}",
             self.call(k),
             kind.members,
             kind.size,
             kind.fields.len(),
-            kind.ties.len()
+            if self.is_told(k) {
+                format!("{} sorts of ties", kind.ties.len())
+            } else {
+                "ties not looked at".into()
+            }
         );
         if ties {
             for tie in kind.ties.iter().filter(|t| t.mutual.is_some()) {
                 let _ = writeln!(out, "    {}", self.tie(tie));
             }
         }
+    }
+
+    /// Whether the ties of a kind were looked at.
+    fn is_told(&self, k: usize) -> bool {
+        [&self.societies, &self.world, &self.hubs]
+            .iter()
+            .any(|told| told.contains(&k))
+            || !self.kinds[k].ties.is_empty()
     }
 
     fn tie(&self, tie: &Tie) -> String {

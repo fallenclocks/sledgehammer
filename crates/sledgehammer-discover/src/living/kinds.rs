@@ -701,14 +701,14 @@ impl Kinds {
             .collect();
         starts.sort_unstable();
         let inside = in_parallel(self.kinds.len(), |k| self.owner_around(k, &starts));
-        for (kind, inside) in self.kinds.iter_mut().zip(inside) {
-            kind.inside = inside;
+        for (k, kind) in self.kinds.iter_mut().enumerate() {
+            kind.inside = inside[k].map(|i| i.0).filter(|_| !is_around(&inside, k));
         }
     }
 
     /// The kind whose members have these inside, at a few fixed places. `starts` has every
     /// member of every kind.
-    fn owner_around(&self, k: usize, starts: &[(u64, u32)]) -> Option<usize> {
+    fn owner_around(&self, k: usize, starts: &[(u64, u32)]) -> Option<(usize, u64)> {
         let kind = &self.kinds[k];
         if kind.members.is_empty() || kind.side_by_side {
             return None;
@@ -723,9 +723,28 @@ impl Kinds {
                 }
             }
         }
-        let ((owner, _), n) = around.into_iter().max_by_key(|&(_, n)| n)?;
-        (n * 10 >= sample.len() * 9).then_some(owner as usize)
+        let ((owner, at), n) = around.into_iter().max_by_key(|&(_, n)| n)?;
+        (n * 10 >= sample.len() * 9).then_some((owner as usize, at))
     }
+}
+
+/// Whether kind `k` is around the kind that it seems to be inside of. Where objects stand in
+/// a row, the start of one is at a fixed distance from the parts of the one before it.
+/// `inside` has for each kind the one around it and how far in it is.
+fn is_around(inside: &[Option<(usize, u64)>], k: usize) -> bool {
+    let mut farthest = (0, k);
+    let mut at = k;
+    for _ in 0..inside.len() {
+        let Some((owner, distance)) = inside[at] else {
+            return false;
+        };
+        farthest = farthest.max((distance, at));
+        at = owner;
+        if at == k {
+            return farthest.1 == k;
+        }
+    }
+    false
 }
 
 /// How a program keeps a list in an object.
@@ -1089,7 +1108,20 @@ impl Shape {
 
 #[cfg(test)]
 mod tests {
-    use super::common_step;
+    use super::{common_step, is_around};
+
+    #[test]
+    fn an_object_is_not_inside_of_its_own_part() {
+        // Kind 0 has 1 inside of it, which has 2; the next object starts 0x80 behind the part.
+        let inside = [
+            Some((2, 0x80)),
+            Some((0, 0x10)),
+            Some((1, 0x20)),
+            Some((0, 8)),
+        ];
+        let around: Vec<bool> = (0..4).map(|k| is_around(&inside, k)).collect();
+        assert_eq!(around, [true, false, false, false]);
+    }
 
     #[test]
     fn a_few_strays_do_not_change_the_size_of_an_element() {
