@@ -509,6 +509,35 @@ fn scrambled_code_does_not_cut_functions() {
     assert_eq!((f.size, f.accesses.len(), f.calls.len()), (0, 0, 0));
 }
 
+/// The size read of a function with odd bytes behind its return, among `others` ordinary ones.
+fn odd_function(others: usize) -> u32 {
+    let mut g = Game::new();
+    let odd = g.function(&[Code(&[0x90, 0xC3]), Code(&[0x57; 78])]);
+    let mut starts = vec![odd];
+    starts.extend((0..others).map(|_| g.function(&[Code(&[0; 79]), Code(&[0xC3])])));
+    let unwind = g.tables.put(&[1, 0, 0, 0]);
+    let entries: Vec<u8> = starts
+        .iter()
+        .flat_map(|&s| [s, s + 80, unwind].map(u32::to_le_bytes).concat())
+        .collect();
+    let directory = g.tables.put(&entries);
+    let file = PeBuilder::new()
+        .section(".text", SCN_CODE, g.code.bytes)
+        .section(".rdata", SCN_RDATA, g.tables.bytes)
+        .section(".data", SCN_DATA, g.data.bytes)
+        .data_directory(3, directory, entries.len() as u32)
+        .build_file();
+    let image = PeImage::from_file_bytes(&file).unwrap();
+    let facts = values::collect(&Program::new(&image), false);
+    facts.iter().find(|f| f.start == odd).unwrap().size
+}
+
+#[test]
+fn a_few_odd_functions_do_not_make_a_program_scrambled() {
+    assert_eq!(odd_function(10), 0);
+    assert_eq!(odd_function(200), 2);
+}
+
 #[test]
 fn a_bound_lambda_tells_its_function() {
     let mut g = Game::new();

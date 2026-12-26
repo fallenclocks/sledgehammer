@@ -66,6 +66,9 @@ pub(crate) struct Program<'a> {
     /// `(place, target)` of every aligned pointer to code outside code sections, sorted.
     pub code_pointers: Vec<(u32, u32)>,
     pub layout: Layout,
+    /// The file holds a real share of the code in another form. In an ordinary program the few
+    /// functions that look so have data behind their code.
+    scrambled: bool,
 }
 
 impl<'a> Program<'a> {
@@ -82,11 +85,13 @@ impl<'a> Program<'a> {
                 )
             })
             .collect();
+        let code = image.scrambled_code(0..u32::MAX);
         let mut program = Program {
             image,
             functions: Vec::new(),
             code_pointers: Vec::new(),
             layout: Layout(sections),
+            scrambled: code.scrambled * 100 >= code.functions.max(1),
         };
         program.code_pointers = program.find_code_pointers();
         program.functions = Listing::new(&program).functions();
@@ -105,10 +110,23 @@ impl<'a> Program<'a> {
         self.functions.sort_unstable_by_key(|f| f.start);
     }
 
-    /// The file holds the function's code in another form.
-    pub fn is_scrambled(&self, function: &Function) -> bool {
-        let mut ranges = function.ranges.iter();
-        ranges.any(|r| is_scrambled(self.bytes(r.0, r.1)))
+    /// The file holds these bytes of code in another form.
+    fn is_scrambled(&self, bytes: &[u8]) -> bool {
+        self.scrambled && is_scrambled(bytes)
+    }
+
+    /// The ranges of a function whose code can be read. Many ranges are too short to be judged
+    /// alone, so all of them are judged together, too.
+    pub fn readable(&self, function: &Function) -> Vec<(u32, u32)> {
+        let mut ranges = function.ranges.clone();
+        if self.scrambled {
+            let all = ranges.iter().map(|r| self.bytes(r.0, r.1));
+            if is_scrambled(&all.collect::<Vec<_>>().concat()) {
+                return Vec::new();
+            }
+            ranges.retain(|r| !is_scrambled(self.bytes(r.0, r.1)));
+        }
+        ranges
     }
 
     pub fn inside(&self, rva: i64) -> bool {
@@ -278,7 +296,7 @@ impl<'p, 'a> Listing<'p, 'a> {
         for range in 0..self.ranges.len() {
             let (from, to) = self.ranges[range];
             // Random bytes would give targets that are none, and cut real functions in two.
-            if !is_scrambled(self.program.bytes(from, to)) {
+            if !self.program.is_scrambled(self.program.bytes(from, to)) {
                 self.scan(from, to, Some(range));
             }
         }

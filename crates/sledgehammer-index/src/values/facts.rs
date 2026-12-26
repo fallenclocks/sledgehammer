@@ -609,13 +609,14 @@ impl<'p, 'a> Walker<'p, 'a> {
 
     fn function(&mut self, function: &Function) -> Facts {
         // Random bytes say nothing. The function still stands in its class tables.
-        if self.program.is_scrambled(function) {
+        self.ranges = self.program.readable(function);
+        let within = |r: &(u32, u32)| (r.0..r.1).contains(&function.start);
+        if !self.ranges.iter().any(within) {
             return Facts {
                 start: function.start,
                 ..Facts::default()
             };
         }
-        self.ranges.clone_from(&function.ranges);
         self.terms.clear();
         let start = i64::from(function.start);
         let (blocks, size) = self.blocks(start);
