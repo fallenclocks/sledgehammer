@@ -32,6 +32,9 @@
 //! * [`lifecycle`] picks the function that stands for an event the operating system
 //!   saw (a save, a load) from call paths captured at that moment, and checks the
 //!   choice on a fresh session.
+//! * [`living`] works out what a running game's world is made of while nobody plays: the
+//!   kinds of things, what each of their values does and who belongs to whom, and finds
+//!   them again after a patch.
 //! * [`watch_observation`] holds watchpoint observations: a recorded locator and a
 //!   label whose evidence grade is kept apart from it.
 //! * [`worker`] optionally asks a local loopback model to name every queued function
@@ -124,6 +127,7 @@ pub mod frozen_types;
 pub mod goal_carry;
 pub mod goals_trace;
 pub mod lifecycle;
+pub mod living;
 pub mod marks;
 pub mod narration_report;
 pub mod narration_trials;

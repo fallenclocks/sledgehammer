@@ -1,0 +1,348 @@
+//! One moment of a running game's memory, read in pieces: a scan over everything that the
+//! game can write, and small reads at many addresses. Nothing is kept beyond that, so a game
+//! that uses many gigabytes does not need as many again here.
+
+use sledgehammer_emu::frozen::{Region, Source};
+
+const PAGE: u64 = 4096;
+/// Addresses of a 64-bit Windows program end here.
+const USER_END: u64 = 1 << 47;
+const PAGES_PER_LEAF: usize = 1 << 20;
+/// Bytes that one thread scans at a time.
+const CHUNK: u64 = 4 << 20;
+/// Small reads that lie this close together become one.
+const NEAR: u64 = 4096;
+const LARGEST_READ: u64 = 1 << 20;
+/// Largest program image looked at.
+const MAX_IMAGE: u64 = 2 << 30;
+
+/// What an address points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Place {
+    /// Nothing readable, or nothing that matters here.
+    Nowhere = 0,
+    /// Memory that the game asked for.
+    Heap,
+    /// Data of the program that it can write.
+    Data,
+    /// Data of the program that never changes.
+    Fixed,
+    /// Code of the program.
+    Code,
+}
+
+const PLACES: [Place; 5] = [
+    Place::Nowhere,
+    Place::Heap,
+    Place::Data,
+    Place::Fixed,
+    Place::Code,
+];
+
+impl Place {
+    /// Any of the four that can be read.
+    #[must_use]
+    pub const fn is_somewhere(self) -> bool {
+        !matches!(self, Self::Nowhere)
+    }
+
+    /// Where a game keeps what it can change.
+    #[must_use]
+    pub const fn is_live(self) -> bool {
+        matches!(self, Self::Heap | Self::Data)
+    }
+}
+
+/// One copy of a game's memory.
+pub struct Moment<'s> {
+    source: &'s dyn Source,
+    /// Writable memory of the game, by address.
+    live: Vec<Region>,
+    /// Everything of the program and its libraries, with what it is.
+    programs: Vec<(Region, Place)>,
+    /// For each 4 GB of address space, one more than its place in `leaves`.
+    tops: Vec<u32>,
+    leaves: Vec<Vec<u8>>,
+}
+
+impl<'s> Moment<'s> {
+    /// Looks at what `source` holds. The program and its libraries are read from their
+    /// headers.
+    #[must_use]
+    pub fn new(source: &'s dyn Source) -> Self {
+        let images: Vec<(u64, u64)> = source
+            .modules()
+            .iter()
+            .filter_map(|&base| Some((base, base + image_size(source, base)?)))
+            .collect();
+        Self::with_images(source, &images)
+    }
+
+    /// The same, told where the program and its libraries are.
+    #[must_use]
+    pub fn with_images(source: &'s dyn Source, images: &[(u64, u64)]) -> Self {
+        let mut moment = Self {
+            source,
+            live: Vec::new(),
+            programs: Vec::new(),
+            tops: vec![0; (USER_END >> 32) as usize],
+            leaves: Vec::new(),
+        };
+        for r in source.regions() {
+            if r.start >= USER_END || r.start + r.len > USER_END {
+                continue;
+            }
+            let in_image = images.iter().any(|i| (i.0..i.1).contains(&r.start));
+            let place = match (r.private, in_image) {
+                (_, true) if r.executable => Place::Code,
+                (_, true) if r.writable => Place::Data,
+                (_, true) => Place::Fixed,
+                (true, false) if r.writable => Place::Heap,
+                _ => continue,
+            };
+            moment.mark(r, place);
+            if place.is_live() {
+                moment.live.push(*r);
+            }
+            if place != Place::Heap {
+                moment.programs.push((*r, place));
+            }
+        }
+        moment
+    }
+
+    fn mark(&mut self, r: &Region, place: Place) {
+        for page in r.start / PAGE..(r.start + r.len).div_ceil(PAGE) {
+            let (top, at) = (
+                page as usize / PAGES_PER_LEAF,
+                page as usize % PAGES_PER_LEAF,
+            );
+            if self.tops[top] == 0 {
+                self.leaves.push(vec![0; PAGES_PER_LEAF]);
+                self.tops[top] = self.leaves.len() as u32;
+            }
+            self.leaves[self.tops[top] as usize - 1][at] = place as u8;
+        }
+    }
+
+    /// What `address` points at.
+    #[must_use]
+    pub fn place(&self, address: u64) -> Place {
+        if address >= USER_END {
+            return Place::Nowhere;
+        }
+        match self.tops[(address >> 32) as usize] {
+            0 => Place::Nowhere,
+            leaf => {
+                let page = (address / PAGE) as usize % PAGES_PER_LEAF;
+                PLACES[usize::from(self.leaves[leaf as usize - 1][page])]
+            }
+        }
+    }
+
+    /// Whether `value` can be the address of an object that the game made.
+    #[must_use]
+    pub fn is_object(&self, value: u64) -> bool {
+        value.is_multiple_of(8) && self.place(value) == Place::Heap
+    }
+
+    /// Whether `from..to` is live memory of one piece.
+    #[must_use]
+    pub fn is_one_piece(&self, from: u64, to: u64) -> bool {
+        let i = self.live.partition_point(|r| r.start <= from);
+        let end = i.checked_sub(1).map(|i| &self.live[i]);
+        end.is_some_and(|r| from < r.start + r.len && to <= r.start + r.len)
+    }
+
+    /// Bytes of memory that a scan goes over.
+    #[must_use]
+    pub fn live_bytes(&self) -> u64 {
+        self.live.iter().map(|r| r.len).sum()
+    }
+
+    /// The regions of the program and its libraries.
+    pub(super) fn programs(&self) -> &[(Region, Place)] {
+        &self.programs
+    }
+
+    /// Runs `job` on every piece of `regions`, on all cores, and returns the results by
+    /// address. It gets the address of the piece and its words.
+    pub(super) fn scan<T: Send>(
+        &self,
+        regions: &[Region],
+        job: impl Fn(u64, &[u64]) -> T + Sync,
+    ) -> Vec<T> {
+        let pieces: Vec<(u64, u64)> = regions
+            .iter()
+            .flat_map(|r| {
+                (0..r.len.div_ceil(CHUNK))
+                    .map(|i| (r.start + i * CHUNK, CHUNK.min(r.len - i * CHUNK)))
+            })
+            .collect();
+        in_parallel(pieces.len(), |i| {
+            let (start, len) = pieces[i];
+            let mut bytes = vec![0; len as usize];
+            if !self.source.read(start, &mut bytes) {
+                for (n, page) in bytes.chunks_mut(PAGE as usize).enumerate() {
+                    if !self.source.read(start + n as u64 * PAGE, page) {
+                        page.fill(0);
+                    }
+                }
+            }
+            job(start, &words(&bytes))
+        })
+    }
+
+    /// The live regions, for [`scan`](Self::scan).
+    pub(super) fn live(&self) -> &[Region] {
+        &self.live
+    }
+
+    /// Fills `into` from `address`.
+    #[must_use]
+    pub fn read(&self, address: u64, into: &mut [u8]) -> bool {
+        self.source.read(address, into)
+    }
+
+    /// Reads `size` bytes at each address.
+    #[must_use]
+    pub fn gather(&self, addresses: &[u64], size: usize) -> Rows {
+        let mut rows = Rows {
+            size,
+            bytes: vec![0; addresses.len() * size],
+            read: vec![false; addresses.len()],
+        };
+        let mut order: Vec<usize> = (0..addresses.len()).collect();
+        if !addresses.is_sorted() {
+            order.sort_unstable_by_key(|&i| addresses[i]);
+        }
+        let mut buffer = Vec::new();
+        let mut from = 0;
+        while from < order.len() {
+            let start = addresses[order[from]];
+            let end = |i: usize| addresses[order[i]].saturating_add(size as u64);
+            let mut to = from + 1;
+            while to < order.len()
+                && addresses[order[to]] <= end(to - 1).saturating_add(NEAR)
+                && end(to).saturating_sub(start) <= LARGEST_READ
+            {
+                to += 1;
+            }
+            buffer.resize((end(to - 1).saturating_sub(start)) as usize, 0);
+            let fits = addresses[order[to - 1]].checked_add(size as u64).is_some();
+            let whole = to > from + 1 && fits && self.source.read(start, &mut buffer);
+            for &i in &order[from..to] {
+                let row = &mut rows.bytes[i * size..(i + 1) * size];
+                rows.read[i] = if whole {
+                    let at = (addresses[i] - start) as usize;
+                    row.copy_from_slice(&buffer[at..at + size]);
+                    true
+                } else {
+                    self.place(addresses[i]).is_somewhere() && self.source.read(addresses[i], row)
+                };
+            }
+            from = to;
+        }
+        rows
+    }
+
+    /// Reads one word at each address; 0 where that does not work.
+    #[must_use]
+    pub fn words_at(&self, addresses: &[u64]) -> Vec<u64> {
+        words(&self.gather(addresses, 8).bytes)
+    }
+}
+
+/// The same number of bytes from many addresses.
+#[derive(Debug)]
+pub struct Rows {
+    size: usize,
+    bytes: Vec<u8>,
+    /// Whether each row could be read. The others are zeros.
+    pub read: Vec<bool>,
+}
+
+impl Rows {
+    /// The bytes of one row.
+    #[must_use]
+    pub fn row(&self, i: usize) -> &[u8] {
+        &self.bytes[i * self.size..(i + 1) * self.size]
+    }
+
+    /// The word at `at` of row `i`.
+    #[must_use]
+    pub fn word(&self, i: usize, at: usize) -> u64 {
+        let bytes = &self.row(i)[at..at + 8];
+        u64::from_le_bytes(bytes.try_into().expect("eight bytes"))
+    }
+
+    /// The 32-bit number at `at` of row `i`.
+    #[must_use]
+    pub fn half(&self, i: usize, at: usize) -> u32 {
+        let bytes = &self.row(i)[at..at + 4];
+        u32::from_le_bytes(bytes.try_into().expect("four bytes"))
+    }
+
+    /// Bytes in a row.
+    #[must_use]
+    pub const fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Number of rows.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.read.len()
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.read.is_empty()
+    }
+}
+
+fn words(bytes: &[u8]) -> Vec<u64> {
+    let (words, _) = bytes.as_chunks::<8>();
+    words.iter().map(|b| u64::from_le_bytes(*b)).collect()
+}
+
+/// `SizeOfImage` of the program file mapped at `base`.
+fn image_size(source: &dyn Source, base: u64) -> Option<u64> {
+    let mut at = [0; 4];
+    source.read(base + 0x3C, &mut at).then_some(())?;
+    let header = base + u64::from(u32::from_le_bytes(at));
+    let mut size = [0; 4];
+    source.read(header + 0x50, &mut size).then_some(())?;
+    Some(u64::from(u32::from_le_bytes(size))).filter(|s| (PAGE..=MAX_IMAGE).contains(s))
+}
+
+/// Runs `job` for `0..count` on every core and returns the results in order.
+pub(super) fn in_parallel<T: Send>(count: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let next = AtomicUsize::new(0);
+    let mut parts: Vec<(usize, T)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers.min(count))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= count {
+                            return done;
+                        }
+                        done.push((i, job(i)));
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+    parts.sort_unstable_by_key(|p| p.0);
+    parts.into_iter().map(|p| p.1).collect()
+}

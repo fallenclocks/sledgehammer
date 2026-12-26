@@ -1,0 +1,311 @@
+//! CLI handler for `sledgehammer-discover living-world`.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use sledgehammer_discover::living::carry::carry;
+use sledgehammer_discover::living::map::{Map, LIVING_WORLD_SCHEMA};
+
+use super::frozen_cli::Game;
+
+const LIVING_USAGE: &str = "\
+Usage: sledgehammer-discover living-world (--process <game.exe> | --pid N) [options]
+       sledgehammer-discover living-world show <map.json> [--kind N]
+       sledgehammer-discover living-world carry <old.json> <new.json> [--out <carry.json>]
+
+Copies a running game's memory a few times, some seconds apart, and works out what its world
+is made of: the kinds of things, what each of their values does, and who belongs to whom.
+Nobody has to play; load a save with people around, and let time run. The game itself is only
+read, and no memory is written to disk. Windows only.
+
+`show` prints a map, or one kind of it. `carry` finds the kinds of an old map again in the map
+of another version of the game. Both read files only.
+
+Options:
+  --process <game.exe>  The running game, by the name of its program file
+  --pid <N>             The same by process ID
+  --copies <N>          How many copies, 1 to 5 (default 3)
+  --gap <seconds>       Time between two copies, 1 to 60 (default 5)
+  --copy <how>          auto (default), clone (the game plays on), or pause (the game stands
+                        still for each copy, and all of them are held in memory)
+  --no-names            Leave out class names from the program file and texts from memory
+  --counts              Print counts only, safe to share
+  --out <file.json>     Write the map (sledgehammer.living-world/1) or what was carried
+                        (sledgehammer.living-world-carry/1); keep both private";
+
+/// What the command line asked for.
+#[cfg_attr(not(windows), allow(dead_code))]
+enum Request {
+    Look {
+        game: Game,
+        copies: u32,
+        gap: u32,
+        names: bool,
+        counts: bool,
+        out: Option<PathBuf>,
+    },
+    Show {
+        map: PathBuf,
+        kind: Option<usize>,
+    },
+    Carry {
+        old: PathBuf,
+        new: PathBuf,
+        out: Option<PathBuf>,
+    },
+}
+
+fn parse(args: &[String]) -> Result<Request, String> {
+    let (command, rest) = match args.first().map(String::as_str) {
+        Some(command @ ("show" | "carry")) => (command, &args[1..]),
+        _ => ("", args),
+    };
+    let (mut game, mut files) = (Game::default(), Vec::new());
+    let (mut copies, mut gap, mut kind) = (3, 5, None);
+    let (mut names, mut counts, mut out) = (true, false, None);
+    let mut rest = rest.iter();
+    while let Some(flag) = rest.next() {
+        if !flag.starts_with("--") && !command.is_empty() {
+            files.push(PathBuf::from(flag));
+            continue;
+        }
+        match flag.as_str() {
+            "--no-names" if command.is_empty() => {
+                names = false;
+                continue;
+            }
+            "--counts" if command.is_empty() => {
+                counts = true;
+                continue;
+            }
+            _ if !flag.starts_with("--") => return Err(format!("unexpected '{flag}'")),
+            _ => {}
+        }
+        let value = rest.next().ok_or(format!("{flag} needs a value"))?;
+        if command.is_empty() && game.option(flag, value)? {
+            continue;
+        }
+        match (command, flag.as_str()) {
+            ("", "--copies") => copies = within(flag, value, 5)?,
+            ("", "--gap") => gap = within(flag, value, 60)?,
+            ("show", "--kind") => {
+                kind = Some(value.parse().map_err(|_| "--kind needs a number")?);
+            }
+            ("" | "carry", "--out") => out = Some(PathBuf::from(value)),
+            _ => return Err(format!("unknown option '{flag}'")),
+        }
+    }
+    let mut files = files.into_iter();
+    let request = match command {
+        "show" => Request::Show {
+            map: files.next().ok_or("pass the map to show")?,
+            kind,
+        },
+        "carry" => Request::Carry {
+            old: files.next().ok_or("pass the old map and the new one")?,
+            new: files.next().ok_or("pass the new map as well")?,
+            out,
+        },
+        _ => {
+            game.check()?;
+            Request::Look {
+                game,
+                copies,
+                gap,
+                names,
+                counts,
+                out,
+            }
+        }
+    };
+    match files.next() {
+        Some(more) => Err(format!("unexpected '{}'", more.display())),
+        None => Ok(request),
+    }
+}
+
+fn within(flag: &str, value: &str, most: u32) -> Result<u32, String> {
+    let number = value.parse().ok().filter(|n| (1..=most).contains(n));
+    number.ok_or(format!("{flag} needs a number from 1 to {most}"))
+}
+
+pub(crate) fn run_living(args: &[String]) -> Result<ExitCode, String> {
+    if args.is_empty() || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        println!("{LIVING_USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    parse(args)
+        .and_then(|request| run(&request))
+        .map_err(|e| format!("living-world: {e}"))
+}
+
+fn run(request: &Request) -> Result<ExitCode, String> {
+    match request {
+        Request::Look { .. } => look(request)?,
+        Request::Show { map, kind } => {
+            let map = read(map)?;
+            match kind {
+                Some(k) => print!("{}", map.card(*k)?),
+                None => print!("{}", map.summary()),
+            }
+        }
+        Request::Carry { old, new, out } => {
+            let (old, new) = (read(old)?, read(new)?);
+            let carried = carry(&old, &new);
+            print!("{}", carried.summary(&old, &new));
+            if let Some(path) = out {
+                write(path, &carried)?;
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn read(path: &Path) -> Result<Map, String> {
+    let bad = |e: String| format!("{}: {e}", path.display());
+    let bytes = std::fs::read(path).map_err(|e| bad(e.to_string()))?;
+    let map: Map = serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))?;
+    if map.schema != LIVING_WORLD_SCHEMA {
+        return Err(bad(format!("not a {LIVING_WORLD_SCHEMA} file")));
+    }
+    map.check().map_err(bad)?;
+    Ok(map)
+}
+
+fn write<T: serde::Serialize>(path: &Path, what: &T) -> Result<(), String> {
+    let text = serde_json::to_string(what).map_err(|e| e.to_string())?;
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(not(windows))]
+fn look(_: &Request) -> Result<(), String> {
+    Err("reading a running game needs Windows".into())
+}
+
+#[cfg(windows)]
+fn look(request: &Request) -> Result<(), String> {
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    use sledgehammer_discover::living::map::{map, About};
+    use sledgehammer_discover::living::Moment;
+    use sledgehammer_discover::naming::file_sha256;
+    use sledgehammer_emu::frozen::Source as _;
+    use sledgehammer_scan::{enumerate_classes, PeImage};
+
+    let Request::Look {
+        game,
+        copies,
+        gap,
+        names,
+        counts,
+        out,
+    } = request
+    else {
+        return Ok(());
+    };
+    let start = Instant::now();
+    let (mut taken, mut moments, mut copied_by) = (Vec::new(), Vec::new(), "");
+    for i in 0..*copies {
+        if i > 0 {
+            std::thread::sleep(Duration::from_secs((*gap).into()));
+        }
+        let (copy, how) = game.take()?;
+        moments.push(start.elapsed().as_secs_f64());
+        copied_by = how;
+        taken.push(copy);
+    }
+    let first = moments[0];
+    moments.iter_mut().for_each(|m| *m -= first);
+
+    let last = taken.last().ok_or("no copy")?;
+    let exe = std::fs::read(last.exe()).map_err(|e| format!("reading the program file: {e}"))?;
+    let base = last.modules().first().copied().ok_or("no program")?;
+    let mut classes: HashMap<u64, String> = HashMap::new();
+    if *names {
+        let image = PeImage::from_file_bytes(&exe).map_err(|e| e.to_string())?;
+        for class in enumerate_classes(&image, 1) {
+            for table in &class.vtables {
+                let name = match table.offset {
+                    0 => class.name.clone(),
+                    part => format!("{} +{part:#x}", class.name),
+                };
+                classes.insert(base + u64::from(table.rva.0), name);
+            }
+        }
+    }
+    let about = About {
+        build: file_sha256(&exe),
+        copied_by: copied_by.into(),
+        moments,
+        base,
+    };
+    let looks: Vec<Moment<'_>> = taken.iter().map(|copy| Moment::new(copy)).collect();
+    let say = |line: &str| eprintln!("{:.0} s: {line}", start.elapsed().as_secs_f64());
+    let mut found = map(&looks, about, &|table| classes.get(&table).cloned(), &say)?;
+    if !names {
+        found = found.without_names();
+    }
+    // Printed first: a bad path must not cost the result.
+    if *counts {
+        print!("{}", found.counts());
+    } else {
+        print!("{}", found.summary());
+    }
+    out.as_ref().map_or(Ok(()), |path| write(path, &found))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse, Request};
+
+    fn args(line: &str) -> Vec<String> {
+        line.split(' ').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_look_names_one_game_and_a_sensible_number_of_copies() {
+        let good = parse(&args("--process game.exe --copies 4 --gap 10 --counts"));
+        assert!(matches!(
+            good,
+            Ok(Request::Look {
+                copies: 4,
+                gap: 10,
+                counts: true,
+                names: true,
+                ..
+            })
+        ));
+        for bad in [
+            "--copies 3",
+            "--process game.exe --pid 4",
+            "--pid 4 --copies 0",
+            "--pid 4 --copies 6",
+            "--pid 4 --gap 61",
+            "--pid 4 --kind 3",
+            "--pid 4 map.json",
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn maps_are_shown_and_carried_from_files() {
+        assert!(matches!(
+            parse(&args("show map.json --kind 12")),
+            Ok(Request::Show { kind: Some(12), .. })
+        ));
+        assert!(matches!(
+            parse(&args("carry old.json new.json --out carry.json")),
+            Ok(Request::Carry { out: Some(_), .. })
+        ));
+        for bad in [
+            "show",
+            "carry old.json",
+            "show a.json b.json",
+            "show a.json --pid 4",
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad}");
+        }
+    }
+}

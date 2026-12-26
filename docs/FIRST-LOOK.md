@@ -44,7 +44,7 @@ Lists of types and names in widespread libraries, such as OpenSSL, are not count
 1. What the game itself keeps open: databases and scripts.
 2. What it names: Unity metadata, types, functions in tables, exported names, logs.
 3. What has to be worked out from the code: named classes, [pieces](PIECES.md), [classes and members](CLASSES.md).
-4. What needs the running game: [marked saves](MARKED-SAVES.md), [a frozen copy](FROZEN.md), a list of types in memory.
+4. What needs the running game: [marked saves](MARKED-SAVES.md), [a frozen copy](FROZEN.md), a list of types in memory, and [the world while it runs by itself](LIVING-WORLD.md).
 
 Each step says what was found that speaks for it, and gives the command. An anti-cheat in the folder comes before everything else.
 

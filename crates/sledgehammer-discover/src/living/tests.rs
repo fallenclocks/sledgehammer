@@ -1,0 +1,297 @@
+//! A made-up world with families, homes and moods, in two versions of its program.
+
+use sledgehammer_emu::frozen::{Region, Source};
+
+use super::carry::{carry, By};
+use super::map::{map, About, Map};
+use super::ties::Sort;
+use super::values::Role;
+use super::Moment;
+
+const PROGRAM: u64 = 0x1_4000_0000;
+const HEAP: u64 = 0x2_0000_0000;
+const HEAP_LEN: usize = 0x20_0000;
+const NOBODY: u32 = u32::MAX;
+const ADULTS: usize = 200;
+const PEOPLE: usize = 600;
+const HOUSES: usize = 90;
+
+/// Tables of the classes in the program.
+const HOUSE: u64 = PROGRAM + 0x100;
+const PARENT: u64 = PROGRAM + 0x180;
+const CHILD: u64 = PROGRAM + 0x200;
+
+struct World {
+    regions: Vec<Region>,
+    heap: Vec<u8>,
+    program: Vec<u8>,
+}
+
+impl Source for World {
+    fn regions(&self) -> &[Region] {
+        &self.regions
+    }
+
+    fn read(&self, address: u64, into: &mut [u8]) -> bool {
+        for (start, bytes) in [(PROGRAM, &self.program), (HEAP, &self.heap)] {
+            let from = address.checked_sub(start).map(|at| at as usize);
+            if let Some(from) = from.and_then(|at| bytes.get(at..at.checked_add(into.len())?)) {
+                into.copy_from_slice(from);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn modules(&self) -> &[u64] {
+        &[]
+    }
+
+    fn thread(&self) -> u64 {
+        0
+    }
+}
+
+/// Hands out numbers that look random and are the same in each run.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) as usize % sides
+    }
+
+    fn shuffle<T>(&mut self, all: &mut [T]) {
+        for i in (1..all.len()).rev() {
+            all.swap(i, self.roll(i + 1));
+        }
+    }
+}
+
+struct Builder {
+    heap: Vec<u8>,
+    next: usize,
+    dice: Dice,
+}
+
+impl Builder {
+    fn make(&mut self, size: usize) -> u64 {
+        self.next += 16 * self.dice.roll(3);
+        let at = self.next;
+        self.next += size.next_multiple_of(16);
+        HEAP + at as u64
+    }
+
+    fn put(&mut self, at: u64, bytes: &[u8]) {
+        let at = (at - HEAP) as usize;
+        self.heap[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// A list as a program keeps it: its elements, and where they start and end.
+    fn list(&mut self, at: u64, elements: &[u64]) {
+        if elements.is_empty() {
+            return;
+        }
+        let start = self.make(elements.len() * 8);
+        for (i, e) in elements.iter().enumerate() {
+            self.put(start + i as u64 * 8, &e.to_le_bytes());
+        }
+        let end = start + elements.len() as u64 * 8;
+        for (i, word) in [start, end, end].into_iter().enumerate() {
+            self.put(at + i as u64 * 8, &word.to_le_bytes());
+        }
+    }
+}
+
+/// The world at one moment. In the program's next version a person has 8 more bytes in
+/// front of the family, and everything was made in another order.
+fn world(next_version: bool, moment: u32) -> World {
+    let mut b = Builder {
+        heap: vec![0; HEAP_LEN],
+        next: 0x100,
+        dice: Dice(if next_version { 77 } else { 5 }),
+    };
+    let more: u64 = if next_version { 8 } else { 0 };
+    // IDs without gaps, given out in no order.
+    let mut ids: Vec<u32> = (1..=PEOPLE as u32).collect();
+    b.dice.shuffle(&mut ids);
+
+    let mut houses: Vec<u32> = Vec::new();
+    for i in 0..HOUSES as u32 {
+        let at = b.make(0x40);
+        let id = 70_000 + i * 37 + b.dice.roll(30) as u32;
+        b.put(at, &HOUSE.to_le_bytes());
+        b.put(at + 8, &id.to_le_bytes());
+        let (rent, state) = (b.dice.roll(900) as f32 * 1.5 + 1.0, b.dice.roll(4) as u32);
+        b.put(at + 0x10, &rent.to_le_bytes());
+        b.put(at + 0x18, &state.to_le_bytes());
+        houses.push(id);
+    }
+
+    let mut people = Vec::new();
+    for i in 0..PEOPLE {
+        let at = b.make(0x58 + more as usize);
+        people.push(at);
+        let family: Vec<(u64, usize)> = if i < ADULTS {
+            // Four children for each couple.
+            (0..4).map(|c| (CHILD, ADULTS + i / 2 * 4 + c)).collect()
+        } else {
+            let couple = (i - ADULTS) / 4 * 2;
+            vec![(PARENT, couple), (PARENT, couple + 1)]
+        };
+        let spouse = if i < ADULTS { ids[i ^ 1] } else { NOBODY };
+        let mood = (b.dice.roll(500) as u32 + 100) + moment * (1 + b.dice.roll(9) as u32);
+        b.put(at, &ids[i].to_le_bytes());
+        let (sex, age) = (b.dice.roll(2) as u32, b.dice.roll(80) as u32 + 1);
+        b.put(at + 4, &sex.to_le_bytes());
+        b.put(at + 8, &age.to_le_bytes());
+        if next_version {
+            let wage = b.dice.roll(3000) as f32 * 0.5 + 1.0;
+            b.put(at + 0x10, &wage.to_le_bytes());
+        }
+        let ties: Vec<u64> = family
+            .into_iter()
+            .map(|(table, other)| {
+                let tie = b.make(0x10);
+                b.put(tie, &table.to_le_bytes());
+                b.put(tie + 8, &ids[other].to_le_bytes());
+                tie
+            })
+            .collect();
+        b.list(at + 0x10 + more, &ties);
+        let home = houses[b.dice.roll(HOUSES)];
+        for (offset, value) in [(0x28, home), (0x2c, spouse), (0x30, mood)] {
+            b.put(at + offset + more, &value.to_le_bytes());
+        }
+    }
+    let all = b.make(0x20);
+    let mut in_order = people;
+    b.dice.shuffle(&mut in_order);
+    b.list(all, &in_order);
+
+    let region = |start, len: usize, writable, private| Region {
+        start,
+        len: len as u64,
+        writable,
+        executable: false,
+        private,
+    };
+    // Data that only the classes' tables of functions are in, and then the code.
+    let mut program = vec![0; 0x2000];
+    for (i, table) in [HOUSE, PARENT, CHILD].into_iter().enumerate() {
+        for slot in 0..4 {
+            let at = (table - PROGRAM) as usize + slot * 8;
+            let function = PROGRAM + 0x1000 + (i * 4 + slot) as u64 * 0x40;
+            program[at..at + 8].copy_from_slice(&function.to_le_bytes());
+        }
+    }
+    World {
+        regions: vec![
+            region(PROGRAM, 0x1000, false, false),
+            Region {
+                executable: true,
+                ..region(PROGRAM + 0x1000, 0x1000, false, false)
+            },
+            region(HEAP, HEAP_LEN, true, true),
+        ],
+        heap: b.heap,
+        program,
+    }
+}
+
+fn look(next_version: bool) -> Map {
+    let worlds: Vec<World> = (0..3).map(|m| world(next_version, m)).collect();
+    let moments: Vec<Moment<'_>> = worlds
+        .iter()
+        .map(|w| Moment::with_images(w, &[(PROGRAM, PROGRAM + 0x2000)]))
+        .collect();
+    let about = About {
+        base: PROGRAM,
+        moments: vec![0.0, 5.0, 10.0],
+        ..About::default()
+    };
+    let name = |table: u64| (table == HOUSE).then(|| "House".to_owned());
+    map(&moments, about, &name, &|_| {}).unwrap()
+}
+
+/// The sort of the ties to people that are read at `offset`, with a record's table if it is
+/// in one.
+fn sort_at(map: &Map, people: usize, offset: u32, table: Option<u64>) -> Option<Sort> {
+    let tie = map.kinds[people].ties.iter().find(|t| {
+        let record = t.path.get(1).and_then(|s| map.kinds[s.kind].table);
+        t.to == people && t.path[0].offset == offset && record == table.map(|t| t - PROGRAM)
+    });
+    tie.map(|t| t.sort)
+}
+
+#[test]
+fn a_world_that_runs_by_itself_shows_families_homes_and_moods() {
+    let map = look(false);
+    map.check().unwrap();
+    assert_eq!(
+        map.societies.len(),
+        1,
+        "only people are tied to each other\n{}",
+        map.summary()
+    );
+    let people = map.societies[0];
+    let kind = &map.kinds[people];
+    assert_eq!(kind.members, PEOPLE);
+    assert!((0x40..=0x60).contains(&kind.size), "{:#x}", kind.size);
+
+    assert_eq!(sort_at(&map, people, 0x2c, None), Some(Sort::Partner));
+    assert_eq!(sort_at(&map, people, 0x10, Some(PARENT)), Some(Sort::Up));
+    assert_eq!(sort_at(&map, people, 0x10, Some(CHILD)), Some(Sort::Down));
+    let home = kind.ties.iter().find(|t| t.path[0].offset == 0x28).unwrap();
+    assert_eq!(home.sort, Sort::BelongsTo);
+    assert_eq!(map.kinds[home.to].name.as_deref(), Some("House"));
+
+    let at = |offset| kind.fields.iter().find(|f| f.offset == offset).unwrap();
+    assert_eq!(at(0).role, Role::Id);
+    assert_eq!(
+        (at(4).role, at(4).values.as_slice()),
+        (Role::State, &[0, 1][..])
+    );
+    assert!(at(0x30).changes > 0.9 && at(8).changes == 0.0);
+
+    let counts = map.counts();
+    assert!(
+        !counts.contains("House") && counts.contains("600 members"),
+        "{counts}"
+    );
+    let bare = map.without_names();
+    assert!(bare.kinds.iter().all(|k| k.name.is_none()));
+}
+
+#[test]
+fn people_are_found_again_in_the_next_version() {
+    let (old, new) = (look(false), look(true));
+    let carried = carry(&old, &new);
+    let find = |k: usize| carried.kinds.iter().find(|m| m.from == k).unwrap();
+    let people = find(old.societies[0]);
+    assert_eq!((people.to, people.by), (new.societies[0], By::Looks));
+    assert!(people.sure, "{}", people.lead);
+    for (from, to) in [
+        (0, 0),
+        (0x10, 0x18),
+        (0x28, 0x30),
+        (0x2c, 0x34),
+        (0x30, 0x38),
+    ] {
+        let moved = people.fields.iter().find(|f| f.from == from).unwrap();
+        assert_eq!((moved.to, moved.same), (to, true), "+{from:#x}");
+    }
+    let house = |map: &Map| map.kinds.iter().position(|k| k.name.is_some()).unwrap();
+    let home = find(house(&old));
+    assert_eq!((home.to, home.by, home.sure), (house(&new), By::Name, true));
+}
+
+#[test]
+fn a_map_that_speaks_of_missing_kinds_is_refused() {
+    let mut map = look(false);
+    map.hubs.push(map.kinds.len());
+    assert!(map.check().is_err());
+}
