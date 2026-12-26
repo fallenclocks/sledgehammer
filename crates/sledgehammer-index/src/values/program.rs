@@ -105,6 +105,12 @@ impl<'a> Program<'a> {
         self.functions.sort_unstable_by_key(|f| f.start);
     }
 
+    /// The file holds the function's code in another form.
+    pub fn is_scrambled(&self, function: &Function) -> bool {
+        let mut ranges = function.ranges.iter();
+        ranges.any(|r| is_scrambled(self.bytes(r.0, r.1)))
+    }
+
     pub fn inside(&self, rva: i64) -> bool {
         self.layout.inside(rva)
     }

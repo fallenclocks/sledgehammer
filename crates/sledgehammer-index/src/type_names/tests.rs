@@ -500,8 +500,13 @@ fn scrambled_code_does_not_cut_functions() {
         .section(".data", SCN_DATA, g.data.bytes)
         .data_directory(3, directory, 12)
         .build_file();
-    let found = read(&PeImage::from_file_bytes(&file).unwrap(), &[], &|_| {});
+    let image = PeImage::from_file_bytes(&file).unwrap();
+    let found = read(&image, &[], &|_| {});
     assert_eq!(found.members.len(), 1, "{found:?}");
+    // The random function is known, and nothing is read from it.
+    let facts = values::collect(&Program::new(&image), true);
+    let f = facts.iter().find(|f| f.start == random).unwrap();
+    assert_eq!((f.size, f.accesses.len(), f.calls.len()), (0, 0, 0));
 }
 
 #[test]
