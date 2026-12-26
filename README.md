@@ -83,6 +83,8 @@ Start with the [read-only investigation workflow](docs/INVESTIGATIONS.md), inclu
 
 [`types`](docs/GAME-TYPES.md) reads the game's own list of types from such a copy, as many engines keep one for scripts and saves: the names, places and kinds of the fields of its objects. It also calls the simple functions that types offer to scripts in the copy, and tells which member each one returns. No layout is given. With a program file in place of the game, `types Game.exe` reads the [lists that lie in the file](docs/GAME-TYPES.md#from-the-program-file), as tables or as code that builds them, with no game running. It says for each field whether its place is sure or a lead.
 
+[`type-names`](docs/TYPE-NAMES.md) lists the names of types that a program built with type information holds, also those that stand only inside the names of templates. Where the engine fills a list of its own types at start-up, it reads that list from the code: short names, choices with their values, and the places and types of members.
+
 [`goals watch marked`](docs/MARKED-SAVES.md) starts from a save file that you edited to hold unmistakable numbers. It finds them in the running game, watches the objects that hold them, and names the code as soon as a number changes. The same save finds the code again after a game update.
 
 [`self-names`](docs/SELF-NAMES.md) reads the names that a program gives its own functions: assertions and logs that are still in the game often hand over the name of the function they stand in, with its source file and line. Sure names go into the name book, the others are marked as leads.

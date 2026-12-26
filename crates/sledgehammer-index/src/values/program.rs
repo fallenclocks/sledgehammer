@@ -14,6 +14,8 @@ use sledgehammer_scan::rva::Rva;
 const WRITE_OR_EXECUTE: u32 = 0xA000_0000;
 /// Longest function without unwind data.
 const MAX_LEAF: u32 = 4096;
+/// Bytes read of a function that is only known from a class table.
+const SHORT: u32 = 256;
 /// Links from a moved piece to its function that are followed.
 const MAX_LINKS: usize = 8;
 
@@ -89,6 +91,18 @@ impl<'a> Program<'a> {
         program.code_pointers = program.find_code_pointers();
         program.functions = Listing::new(&program).functions();
         program
+    }
+
+    /// Adds short functions that a class table names. One can stand inside the range that the
+    /// exception directory gives for something else.
+    pub fn add(&mut self, starts: impl IntoIterator<Item = u32>) {
+        let known: BTreeSet<u32> = self.functions.iter().map(|f| f.start).collect();
+        let new: BTreeSet<u32> = starts.into_iter().filter(|s| !known.contains(s)).collect();
+        self.functions.extend(new.into_iter().map(|start| Function {
+            start,
+            ranges: vec![(start, start.saturating_add(SHORT))],
+        }));
+        self.functions.sort_unstable_by_key(|f| f.start);
     }
 
     pub fn inside(&self, rva: i64) -> bool {

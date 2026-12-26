@@ -124,6 +124,20 @@ impl Game {
         table
     }
 
+    /// The table of functions that run first, and the code that runs them.
+    fn run_first(&mut self, functions: &[u32]) {
+        let list: Vec<u8> = functions.iter().flat_map(|f| pointer(*f)).collect();
+        let from = self.tables.put(&list);
+        let nothing = self.function(&[Code(&[0xC3])]);
+        self.function(&[
+            Code(ENTER),
+            To(LEA_RDX, from + list.len() as u32),
+            To(LEA_RCX, from),
+            To(CALL, nothing),
+            Code(LEAVE),
+        ]);
+    }
+
     fn read(self, lists: &[Values]) -> TypeNames {
         let file = PeBuilder::new()
             .section(".text", SCN_CODE, self.code.bytes)
@@ -153,7 +167,7 @@ fn engine(hash_loop: bool) -> (Game, Vec<u32>) {
     let [list, add, make, make_known, allocate, describe, add_member] =
         [1, 2, 3, 4, 5, 6, 7].map(&mut helper);
     let float = helper(8);
-    let mut builders = Vec::new();
+    let (mut builders, mut first) = (Vec::new(), Vec::new());
     for n in 0..TYPES {
         let global = g.data.put(&[0; 16]);
         let gives = g.function(&[To(LEA_RAX, global), Code(&[0xC3])]);
@@ -188,7 +202,7 @@ fn engine(hash_loop: bool) -> (Game, Vec<u32>) {
             To(CALL, add),
             Code(LEAVE),
         ]);
-        g.function(&ops);
+        first.push(g.function(&ops));
 
         let made = g.class(
             &format!(
@@ -239,7 +253,55 @@ fn engine(hash_loop: bool) -> (Game, Vec<u32>) {
             g.class(&name, &[list, list, code]);
         }
     }
+    first.extend(&builders);
+    // Choices, one of them with a negative number and one with a short name.
+    let add_value = helper_of(&mut g);
+    for n in 0..TYPES {
+        let global = g.data.put(&[0; 16]);
+        let gives = g.function(&[To(LEA_RAX, global), Code(&[0xC3])]);
+        let name = g.tables.text(&format!("Choice{n}"));
+        first.push(g.function(&[
+            Code(ENTER),
+            To(CALL, list),
+            Code(KEEP),
+            To(CALL, gives),
+            Code(&[0x4C, 0x8B, 0xC8]),
+            Code(KEPT),
+            To(LEA_RDX, name),
+            To(CALL, add),
+            Code(LEAVE),
+        ]));
+        let mut ops = vec![Code(ENTER), To(CALL, gives), Code(KEEP)];
+        for (text, number) in [
+            ("X", &[0x33, 0xD2][..]),
+            ("None", &[0xBA, 0xFF, 0xFF, 0xFF, 0xFF]),
+        ] {
+            ops.extend([
+                To(LEA_R8, g.tables.text(text)),
+                Code(number),
+                Code(KEPT),
+                To(CALL, add_value),
+            ]);
+        }
+        ops.extend([
+            To(LEA_R8, g.tables.text("Far")),
+            Code(&[0x48, 0xC7, 0xC2, 0xFE, 0xFF, 0xFF, 0xFF]), // mov rdx, -2
+            Code(KEPT),
+            To(CALL, add_value),
+            To(LEA_R8, g.tables.text("Last")),
+            Code(&[0xBA, 0xFD, 0xFF, 0xFF, 0xFF]), // mov edx, 0FFFFFFFDh
+            Code(KEPT),
+            To(CALL, add_value),
+            Code(LEAVE),
+        ]);
+        first.push(g.function(&ops));
+    }
+    g.run_first(&first);
     (g, builders)
+}
+
+fn helper_of(g: &mut Game) -> u32 {
+    g.function(&[Code(&[0xB0, 9, 0xC3])])
 }
 
 #[test]
@@ -250,18 +312,29 @@ fn the_list_of_an_engine_is_read() {
         let numbers = vec![("Easy".to_owned(), 0), ("Hard".to_owned(), 1)];
         let list = Values {
             name: None,
-            values: numbers.clone(),
+            values: numbers,
             source: Source::Code(builders[3]),
         };
         let found = g.read(&[list]);
         assert_eq!(found.nameless, 1);
-        assert_eq!(found.registered.len(), TYPES, "{hash_loop}");
-        for r in &found.registered {
+        assert_eq!(found.registered.len(), 2 * TYPES, "{hash_loop}");
+        let mine = |name: &str| name.starts_with("Thing");
+        for r in found.registered.iter().filter(|r| mine(&r.name)) {
             let number = r.name.strip_prefix("Thing").unwrap();
             assert_eq!(r.type_name, Some(format!("game::Source{number}")));
         }
-        assert_eq!(found.choices[0].name.as_deref(), Some("Thing3"));
-        assert_eq!(found.choices[0].values, numbers);
+        assert_eq!(found.choices.len(), TYPES + 1);
+        for c in &found.choices {
+            let name = c.name.as_deref().unwrap();
+            let values: Vec<(&str, i64)> = c.values.iter().map(|v| (&*v.0, v.1)).collect();
+            if mine(name) {
+                assert_eq!(name, "Thing3");
+                assert_eq!(values, [("Easy", 0), ("Hard", 1)]);
+            } else {
+                assert!(name.starts_with("Choice"));
+                assert_eq!(values, [("X", 0), ("None", -1), ("Far", -2), ("Last", -3)]);
+            }
+        }
         // Named only inside other names.
         let source = found.types.iter().find(|t| t.name == "game::Source7");
         assert!(source.is_some_and(|t| !t.record && t.tag == Tag::Class));
@@ -370,24 +443,53 @@ fn a_function_that_two_methods_share_belongs_to_none() {
 }
 
 #[test]
-fn a_few_calls_with_names_are_no_list() {
-    let mut g = Game::new();
-    let add = g.function(&[Code(&[0xB0, 1, 0xC3])]);
-    for n in 0..TYPES {
-        // The same function gives the object each time.
-        let gives = g.function(&[Code(&[0xB0, if n < 5 { n as u8 } else { 9 }, 0xC3])]);
-        let gives = if n < 5 { gives } else { add };
-        let name = g.tables.text(&short(n));
-        g.function(&[
-            Code(ENTER),
-            To(CALL, gives),
-            Code(&[0x4C, 0x8B, 0xC8]),
-            To(LEA_RDX, name),
-            To(CALL, add),
-            Code(LEAVE),
-        ]);
+fn calls_that_only_look_like_a_list_are_none() {
+    // One function gives nearly all objects; nothing runs first; there are two texts.
+    for (shared, runs_first, second) in [
+        (true, true, false),
+        (false, false, false),
+        (false, true, true),
+    ] {
+        let mut g = Game::new();
+        g.record(".?AVPlayer@@");
+        let add = g.function(&[Code(&[0xB0, 1, 0xC3])]);
+        let mut first = Vec::new();
+        for n in 0..TYPES {
+            let own = g.function(&[Code(&[0xB0, n as u8, 0xC3])]);
+            let gives = if shared && n > 4 { add } else { own };
+            let name = g.tables.text(&short(n));
+            let mut ops = vec![
+                Code(ENTER),
+                To(CALL, gives),
+                Code(&[0x4C, 0x8B, 0xC8]),
+                To(LEA_RDX, name),
+            ];
+            if second {
+                ops.push(To(LEA_RCX, g.tables.text("about")));
+            }
+            ops.extend([To(CALL, add), Code(LEAVE)]);
+            first.push(g.function(&ops));
+        }
+        if runs_first {
+            g.run_first(&first);
+        }
+        let found = g.read(&[]);
+        assert_eq!(found.types.len(), 1);
+        assert_eq!(found.registered, [], "{shared} {runs_first} {second}");
     }
+}
+
+#[test]
+fn a_bound_lambda_tells_its_function() {
+    let mut g = Game::new();
+    let nothing = g.function(&[Code(&[0xC3])]);
+    let lambda = "V<lambda_1>@?1??load@Player@game@@QEAAXXZ@";
+    g.class(
+        &format!(
+            ".?AV?$_Func_impl_no_alloc@V?$_Binder@U_Unforced@std@@AEA{lambda}@std@@X$$V@std@@"
+        ),
+        &[nothing, nothing, nothing],
+    );
     let found = g.read(&[]);
-    assert_eq!(found.registered, []);
-    assert_eq!(found, TypeNames::default());
+    assert_eq!(found.methods[0].method, "game::Player::load");
 }

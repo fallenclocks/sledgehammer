@@ -13,11 +13,13 @@ use sledgehammer_scan::pe::PeImage;
 use sledgehammer_scan::type_name::{Arg, Part, Path, Type, TypeName};
 
 use super::objects;
-use crate::initializers::read_text;
+use crate::initializers::{find_initializer_tables, read_text};
 use crate::values::{Call, Facts, Place, Target, Value, FOLLOWED};
 
 /// Calls of one function before it counts as the one that takes types.
 const FEWEST: usize = 16;
+/// Fewest different numbers that members or choices need before they count as such.
+const NUMBERS: usize = 4;
 /// Of 10 names or types handed over, how many must differ from all the others.
 const DIFFER: usize = 9;
 
@@ -26,6 +28,8 @@ pub(super) struct Code<'a> {
     pub image: &'a PeImage<'a>,
     pub facts: &'a [Facts],
     alias: HashMap<u32, u32>,
+    /// Functions that run before the program's own start.
+    first: HashSet<u32>,
 }
 
 /// A type on the list.
@@ -51,6 +55,11 @@ pub(super) struct Property {
     pub at: u32,
 }
 
+/// The number that an instruction meant when it wrote only four bytes.
+fn signed(number: i64) -> i64 {
+    u32::try_from(number).map_or(number, |n| i64::from(n as i32))
+}
+
 /// Most of `all` are there only once.
 fn differ<T: Eq + std::hash::Hash>(all: impl Iterator<Item = T>) -> bool {
     let (mut seen, mut count) = (HashSet::new(), 0);
@@ -74,6 +83,10 @@ impl<'a> Code<'a> {
             image,
             facts,
             alias,
+            first: find_initializer_tables(image)
+                .into_iter()
+                .flat_map(|t| t.initializers)
+                .collect(),
         }
     }
 
@@ -103,22 +116,22 @@ impl<'a> Code<'a> {
     pub fn registered(&self) -> BTreeMap<u32, Entry> {
         type Way = (u32, usize, usize);
         let mut ways: BTreeMap<Way, Vec<(u32, Entry)>> = BTreeMap::new();
-        for f in self.facts {
+        for f in self.facts.iter().filter(|f| self.first.contains(&f.start)) {
             for call in &f.calls {
                 let Some(to) = self.target(call) else {
                     continue;
                 };
                 let argument = |n| f.argument(call, n);
-                for n in 0..FOLLOWED {
-                    let Some(name) = self.text(f, argument(n)) else {
-                        continue;
-                    };
-                    for k in 0..FOLLOWED {
-                        if let Some(gives) = self.result(f, argument(k)) {
-                            let name = name.clone();
-                            let entry = (gives, Entry { name, at: call.at });
-                            ways.entry((to, n, k)).or_default().push(entry);
-                        }
+                // A second text would leave open which of them is the name.
+                let mut texts = (0..FOLLOWED).filter_map(|n| Some((n, self.text(f, argument(n))?)));
+                let (Some((n, name)), None) = (texts.next(), texts.next()) else {
+                    continue;
+                };
+                for k in 0..FOLLOWED {
+                    if let Some(gives) = self.result(f, argument(k)) {
+                        let name = name.clone();
+                        let entry = (gives, Entry { name, at: call.at });
+                        ways.entry((to, n, k)).or_default().push(entry);
                     }
                 }
             }
@@ -261,20 +274,17 @@ impl<'a> Code<'a> {
                     place.1.insert(number);
                 }
             }
-            // The place is what differs most, in a member that nearly all objects fill.
-            let place = places
-                .into_iter()
-                .filter(|(_, (count, _))| count * 2 >= all.len())
-                .max_by_key(|(at, (_, numbers))| (numbers.len(), std::cmp::Reverse(*at)));
-            let Some((at, (_, numbers))) = place else {
-                continue;
-            };
-            if numbers.len() * 4 < all.len() {
+            // The place is what differs most. An object can hold it twice; then both agree.
+            places.retain(|_, (count, _)| *count * 2 >= all.len());
+            let most = places.values().map(|p| p.1.len()).max().unwrap_or(0);
+            if most < NUMBERS {
                 continue;
             }
+            places.retain(|_, (_, numbers)| numbers.len() == most);
             found.extend(all.into_iter().filter_map(|made| {
-                let offset = *made.numbers.get(&at)?;
-                Some(Property {
+                let mut offsets = places.keys().map(|at| made.numbers.get(at).copied());
+                let offset = offsets.next()??;
+                offsets.all(|o| o == Some(offset)).then_some(Property {
                     offset,
                     ..made.property
                 })
@@ -282,6 +292,52 @@ impl<'a> Code<'a> {
         }
         found.sort_by_key(|p| p.at);
         found.dedup_by_key(|p| p.at);
+        found
+    }
+
+    /// Choices with their values, by the function that hands them over. The same call takes a
+    /// text and a number again and again, in functions that ask for a type on the list.
+    pub fn choices(&self, registered: &BTreeMap<u32, Entry>) -> BTreeMap<u32, Vec<(String, i64)>> {
+        type Lists = BTreeMap<u32, Vec<(String, i64)>>;
+        let mut ways: BTreeMap<(u32, usize, usize), Lists> = BTreeMap::new();
+        for f in self.facts.iter().filter(|f| self.first.contains(&f.start)) {
+            if self.asks_for(f, registered).is_none() {
+                continue;
+            }
+            for call in &f.calls {
+                let Some(to) = self.target(call) else {
+                    continue;
+                };
+                let mut texts =
+                    (0..FOLLOWED).filter_map(|n| Some((n, self.text(f, f.argument(call, n))?)));
+                let (Some((n, name)), None) = (texts.next(), texts.next()) else {
+                    continue;
+                };
+                for k in (0..FOLLOWED).filter(|k| *k != n) {
+                    if let Some(number) = f.constant(f.argument(call, k)) {
+                        let lists = ways.entry((to, n, k)).or_default();
+                        let list = lists.entry(f.start).or_default();
+                        list.push((name.clone(), signed(number)));
+                    }
+                }
+            }
+        }
+        // Every list counts through its own numbers; two names for one number are rare.
+        let numbers = |list: &[(String, i64)]| {
+            let all: HashSet<i64> = list.iter().map(|v| v.1).collect();
+            all.len()
+        };
+        ways.retain(|_, lists| {
+            let calls: usize = lists.values().map(Vec::len).sum();
+            let different: usize = lists.values().map(|l| numbers(l)).sum();
+            calls >= FEWEST && calls >= 2 * lists.len() && different * 10 >= calls * 8
+        });
+        let mut ways: Vec<Lists> = ways.into_values().collect();
+        ways.sort_by_key(|lists| std::cmp::Reverse(lists.values().map(Vec::len).sum::<usize>()));
+        let mut found = Lists::new();
+        for (code, list) in ways.into_iter().flatten() {
+            found.entry(code).or_insert(list);
+        }
         found
     }
 

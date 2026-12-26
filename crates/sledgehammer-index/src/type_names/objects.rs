@@ -263,7 +263,20 @@ pub(super) fn written_in(object: &Type) -> Option<&Path> {
     let Type::Named(object) = object else {
         return None;
     };
-    let method = method(&object.path)?;
+    // `std::bind` keeps the function among its arguments.
+    let bound = matches!(object.path.last(), Some("_Binder" | "_Front_binder"));
+    let method = method(&object.path).or_else(|| {
+        let Some(Part::Template(_, args)) = object.path.0.last().filter(|_| bound) else {
+            return None;
+        };
+        args.iter().find_map(|a| match a {
+            Arg::Type(t) => match t.target() {
+                Type::Named(n) => method(&n.path),
+                _ => None,
+            },
+            _ => None,
+        })
+    })?;
     let own = method.last()?;
     (!own.starts_with('{')).then_some(method)
 }

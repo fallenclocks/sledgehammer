@@ -69,8 +69,8 @@ pub struct RegisteredType {
 pub struct Choices {
     /// The name on the engine's list.
     pub name: Option<String>,
-    /// Name and number.
-    pub values: Vec<(String, u32)>,
+    /// Name and number. A number of four bytes is read with its sign.
+    pub values: Vec<(String, i64)>,
     /// The function that hands them over.
     pub code: u32,
 }
@@ -146,7 +146,13 @@ pub fn read(image: &PeImage<'_>, lists: &[Values], tell: &dyn Fn(String)) -> Typ
     (found.types, found.made) = types(&names, &tables);
     tell(format!("{} types with a plain name", found.types.len()));
 
-    let program = Program::new(image);
+    let mut program = Program::new(image);
+    let calls: Vec<(&TypeName, u32)> = tables
+        .iter()
+        .filter(|(_, name)| objects::signature(name).is_some())
+        .filter_map(|(table, name)| Some((*name, program.code_pointer(table + objects::CALL)?)))
+        .collect();
+    program.add(calls.iter().map(|c| c.1));
     let facts = values::collect(&program, true);
     tell(format!("{} functions", facts.len()));
     let code = registry::Code::new(image, &facts);
@@ -171,19 +177,33 @@ pub fn read(image: &PeImage<'_>, lists: &[Values], tell: &dyn Fn(String)) -> Typ
         .sort_by(|a, b| (&a.name, a.at).cmp(&(&b.name, b.at)));
 
     let by_start: HashMap<u32, &values::Facts> = facts.iter().map(|f| (f.start, f)).collect();
-    found.choices = lists
+    let mut choices = code.choices(&registered);
+    for list in lists {
+        if let Source::Code(start) = list.source {
+            choices.entry(start).or_insert_with(|| {
+                let signed = |n: u32| i64::from(n as i32);
+                let values = list.values.iter();
+                values.map(|(name, n)| (name.clone(), signed(*n))).collect()
+            });
+        }
+    }
+    let own_names: HashMap<Source, &String> = lists
         .iter()
-        .filter_map(|list| {
-            let Source::Code(start) = list.source else {
-                return None;
-            };
-            let gives = code.asks_for(by_start.get(&start)?, &registered);
-            let name = gives.map(|(gives, _)| registered[&gives].name.clone());
-            Some(Choices {
-                name: name.or_else(|| list.name.clone()),
-                values: list.values.clone(),
+        .filter_map(|list| Some((list.source, list.name.as_ref()?)))
+        .collect();
+    found.choices = choices
+        .into_iter()
+        .map(|(start, values)| {
+            let f = by_start.get(&start);
+            let gives = f.and_then(|f| code.asks_for(f, &registered));
+            let name = gives.map(|(gives, _)| &registered[&gives].name);
+            Choices {
+                name: name
+                    .or(own_names.get(&Source::Code(start)).copied())
+                    .cloned(),
+                values,
                 code: start,
-            })
+            }
         })
         .collect();
     found
@@ -193,11 +213,8 @@ pub fn read(image: &PeImage<'_>, lists: &[Values], tell: &dyn Fn(String)) -> Typ
     // What the program calls through objects that hold a function.
     let mut members: BTreeMap<(String, u32), TypedMember> = BTreeMap::new();
     let mut methods: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
-    for (&table, name) in &tables {
+    for (name, start) in calls {
         let Some((object, result, parameters)) = objects::signature(name) else {
-            continue;
-        };
-        let Some(start) = program.code_pointer(table + objects::CALL) else {
             continue;
         };
         let member = by_start
