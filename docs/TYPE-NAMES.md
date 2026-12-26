@@ -45,7 +45,7 @@ The names are the program's own. Keep the report private, like every other one.
 
 ## Measured
 
-- **A large commercial game** whose engine keeps such a list, with nearly half of its functions scrambled on disk and 39% of its type names removed: 10,208 plain names, 9,742 of them only inside others, 6,228 types on the list, 894 choices with 9,001 values, and 2,382 members with their place, 44 of them with a name. 12 seconds and 1 GB of memory. Separate scripts that were told the layout found the same. No wrong entry showed up, and 1 type, 3 choices and 15 members were missing. The rules were made on this game, so this is no test of another one.
+- **A large commercial game** whose engine keeps such a list, with nearly half of its functions scrambled on disk and 39% of its type names removed: 10,208 plain names, 9,742 of them only inside others, 6,228 types on the list, 894 choices with 9,001 values, and 2,397 members with their place, 53 of them with a name. 12 to 19 seconds and 1 GB of memory. Separate scripts that were told the layout found the same. No wrong entry showed up, and 1 type and 3 choices were missing. The rules were made on this game, so this is no test of another one.
 - **Cyberpunk 2077**: 1,093 choices with 8,315 values, and no list of types, which is right.
 - **37 free programs**, and Oblivion Remastered and Satisfactory: names from records only, and no list, which is right.
 
