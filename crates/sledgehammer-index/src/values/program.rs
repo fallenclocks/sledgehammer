@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
-use sledgehammer_scan::pe::PeImage;
+use sledgehammer_scan::pe::{is_scrambled, PeImage};
 use sledgehammer_scan::rva::Rva;
 
 /// `IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE`.
@@ -271,7 +271,10 @@ impl<'p, 'a> Listing<'p, 'a> {
         self.called.extend(exports(self.program));
         for range in 0..self.ranges.len() {
             let (from, to) = self.ranges[range];
-            self.scan(from, to, Some(range));
+            // Random bytes would give targets that are none, and cut real functions in two.
+            if !is_scrambled(self.program.bytes(from, to)) {
+                self.scan(from, to, Some(range));
+            }
         }
         let leaves = self.leaves();
         let parents = self.parents();

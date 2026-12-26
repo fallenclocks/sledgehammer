@@ -351,7 +351,7 @@ fn the_list_of_an_engine_is_read() {
                 assert_eq!(m.offset, 0x20 + 8 * number);
                 assert!(m.reads.is_empty() && m.writes.is_empty());
             } else {
-                assert_eq!((m.offset, m.of.as_str()), (0x18, "float"));
+                assert_eq!((m.offset, m.of.as_deref()), (0x18, Some("float")));
                 assert_eq!((m.reads.len(), m.writes.len()), (1, 1));
             }
         }
@@ -422,7 +422,7 @@ fn small_functions_tell_members() {
             panic!("{types}: {:?}", found.members);
         };
         assert_eq!((m.class.as_str(), m.offset), ("game::Player", 0x18));
-        assert_eq!((m.of.as_str(), !m.writes.is_empty()), (of, writes));
+        assert_eq!((m.of.as_deref(), !m.writes.is_empty()), (Some(of), writes));
         assert_eq!(found.methods, []);
     }
 }
@@ -477,6 +477,31 @@ fn calls_that_only_look_like_a_list_are_none() {
         assert_eq!(found.types.len(), 1);
         assert_eq!(found.registered, [], "{shared} {runs_first} {second}");
     }
+}
+
+#[test]
+fn scrambled_code_does_not_cut_functions() {
+    let mut g = Game::new();
+    let nothing = g.function(&[Code(&[0xC3])]);
+    // `lea rax, [rdx + 18h]; ret`, and random bytes that hold a jump to its second half.
+    let get = g.function(&[Code(&[0x48, 0x8D, 0x42, 0x18, 0xC3])]);
+    let (one, two) = ([0x57; 40], [0x5E; 60]);
+    let random = g.function(&[Code(&one), To(&[0xE9], get + 2), Code(&two)]);
+    let end = random + 105;
+    let unwind = g.tables.put(&[1, 0, 0, 0]);
+    let entry = [random, end, unwind].map(u32::to_le_bytes).concat();
+    let directory = g.tables.put(&entry);
+    let name =
+        ".?AV?$_Func_impl_no_alloc@V<lambda_1>@?1??load@Player@game@@QEAAXXZ@AEBMAEAVPlayer@4@@std@@";
+    g.class(name, &[nothing, nothing, get]);
+    let file = PeBuilder::new()
+        .section(".text", SCN_CODE, g.code.bytes)
+        .section(".rdata", SCN_RDATA, g.tables.bytes)
+        .section(".data", SCN_DATA, g.data.bytes)
+        .data_directory(3, directory, 12)
+        .build_file();
+    let found = read(&PeImage::from_file_bytes(&file).unwrap(), &[], &|_| {});
+    assert_eq!(found.members.len(), 1, "{found:?}");
 }
 
 #[test]

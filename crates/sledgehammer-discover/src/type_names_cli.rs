@@ -197,11 +197,7 @@ fn matching(names: &TypeNames, text: &str) -> [(&'static str, Vec<String>); 5] {
     let members = members.filter(|m| holds(&m.class) || held(&m.name));
     let members = members.map(|m| {
         let name = m.name.as_deref().unwrap_or("a member without a name");
-        let of = if m.of.is_empty() {
-            "of an unknown type"
-        } else {
-            &m.of
-        };
+        let of = m.of.as_deref().unwrap_or("its type is not known");
         format!("{} +0x{:X}: {name}, {of}", m.class, m.offset)
     });
     let methods = names.methods.iter().filter(|m| holds(&m.method));
@@ -249,7 +245,7 @@ mod tests {
                 class: "game::PlayerWallet".into(),
                 offset: 0x18,
                 name: None,
-                of: "int".into(),
+                of: Some("int".into()),
                 reads: vec![0x1300],
                 writes: Vec::new(),
             }],

@@ -84,8 +84,8 @@ pub struct TypedMember {
     pub offset: u32,
     /// Its name, when the program tells it.
     pub name: Option<String>,
-    /// The type of its value.
-    pub of: String,
+    /// The type of its value, when the program tells it.
+    pub of: Option<String>,
     /// Small functions that read it.
     pub reads: Vec<u32>,
     /// Small functions that write it.
@@ -228,7 +228,7 @@ pub fn read(image: &PeImage<'_>, lists: &[Values], tell: &dyn Fn(String)) -> Typ
                     class,
                     offset: m.offset,
                     name: None,
-                    of: m.of.to_string(),
+                    of: Some(m.of.to_string()),
                     reads: Vec::new(),
                     writes: Vec::new(),
                 });
@@ -242,10 +242,10 @@ pub fn read(image: &PeImage<'_>, lists: &[Values], tell: &dyn Fn(String)) -> Typ
         }
     }
     for p in code.properties() {
-        let Some(gives) = builders.get(&p.function) else {
+        let Some(class) = builders.get(&p.function) else {
             continue;
         };
-        let class = built[gives].to_string();
+        let class = class.to_string();
         let of = p.of.and_then(|of| {
             let source = built.get(&of).map(ToString::to_string);
             source.or_else(|| Some(registered.get(&of)?.name.clone()))
@@ -256,7 +256,7 @@ pub fn read(image: &PeImage<'_>, lists: &[Values], tell: &dyn Fn(String)) -> Typ
                 class,
                 offset: p.offset,
                 name: None,
-                of: of.unwrap_or_default(),
+                of,
                 reads: Vec::new(),
                 writes: Vec::new(),
             });

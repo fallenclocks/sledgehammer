@@ -40,8 +40,8 @@ pub(super) struct Entry {
     pub at: u32,
 }
 
-/// What builds a type: the function that gives it, by the function that builds it.
-pub(super) type Builders = BTreeMap<u32, u32>;
+/// The type that each function builds.
+pub(super) type Builders<'a> = BTreeMap<u32, &'a TypeName>;
 
 /// A member that is made known with its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,9 +171,10 @@ impl<'a> Code<'a> {
         &self,
         registered: &BTreeMap<u32, Entry>,
         tables: &HashMap<u32, &'a TypeName>,
-    ) -> (BTreeMap<u32, &'a TypeName>, Builders) {
+    ) -> (BTreeMap<u32, &'a TypeName>, Builders<'a>) {
         // By the template that has the type as its argument: `(builder, gives, type)`.
-        let mut templates: HashMap<String, Vec<(u32, u32, &TypeName)>> = HashMap::new();
+        type Built<'a> = (u32, Option<u32>, &'a TypeName);
+        let mut templates: HashMap<String, Vec<Built<'_>>> = HashMap::new();
         for f in self.facts {
             let mut seen = Vec::new();
             for (_, at) in &f.taken {
@@ -187,12 +188,11 @@ impl<'a> Code<'a> {
             if seen.is_empty() {
                 continue;
             }
-            let Some((gives, _)) = self.asks_for(f, registered) else {
-                continue;
-            };
+            // Without it the type is not on the list, but still known.
+            let gives = self.asks_for(f, registered);
             for (template, name) in seen {
                 let all = templates.entry(template).or_default();
-                all.push((f.start, gives, name));
+                all.push((f.start, gives.map(|g| g.0), name));
             }
         }
         let mut templates: Vec<_> = templates.into_iter().collect();
@@ -200,20 +200,23 @@ impl<'a> Code<'a> {
         let mut found: BTreeMap<u32, &TypeName> = BTreeMap::new();
         let mut builders = Builders::new();
         for (_, all) in templates {
-            let known = all.iter().filter(|e| found.contains_key(&e.1));
-            let (known, same) = known.fold((0, 0), |(known, same), e| {
-                (known + 1, same + usize::from(found[&e.1] == e.2))
+            let listed: Vec<(u32, &TypeName)> =
+                all.iter().filter_map(|e| Some((e.1?, e.2))).collect();
+            let known = listed.iter().filter_map(|e| Some((found.get(&e.0)?, e.1)));
+            let (known, same) = known.fold((0, 0), |(known, same), (a, b)| {
+                (known + 1, same + usize::from(*a == b))
             });
-            if all.len() < FEWEST
+            if listed.len() < FEWEST
                 || same * 10 < known * DIFFER
-                || !differ(all.iter().map(|e| e.1))
-                || !differ(all.iter().map(|e| e.2))
+                || !differ(listed.iter().map(|e| e.0))
+                || !differ(listed.iter().map(|e| e.1))
             {
                 continue;
             }
             for (builder, gives, name) in all {
-                if *found.entry(gives).or_insert(name) == name {
-                    builders.entry(builder).or_insert(gives);
+                let is = gives.map_or(name, |gives| *found.entry(gives).or_insert(name));
+                if is == name {
+                    builders.entry(builder).or_insert(name);
                 }
             }
         }

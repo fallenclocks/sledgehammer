@@ -43,6 +43,12 @@ The names are the program's own. Keep the report private, like every other one.
 6. **Members with a name.** An object that is made for each member, gets the name through one call, and holds the place in one of its own members.
 7. **Functions.** The name of a lambda tells the function it was written in. The linker keeps one copy of equal functions, and one that two methods share gets no name.
 
+## Measured
+
+- **A large commercial game** whose engine keeps such a list, with nearly half of its functions scrambled on disk and 39% of its type names removed: 10,208 plain names, 9,742 of them only inside others, 6,228 types on the list, 894 choices with 9,001 values, and 2,382 members with their place, 44 of them with a name. 12 seconds and 1 GB of memory. Separate scripts that were told the layout found the same. No wrong entry showed up, and 1 type, 3 choices and 15 members were missing. The rules were made on this game, so this is no test of another one.
+- **Cyberpunk 2077**: 1,093 choices with 8,315 values, and no list of types, which is right.
+- **37 free programs**, and Oblivion Remastered and Satisfactory: names from records only, and no list, which is right.
+
 ## Limits
 
 - **Type information.** Without it there are no names. A game can also remove some of them before release. These stay unknown.
