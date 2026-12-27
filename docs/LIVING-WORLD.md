@@ -79,6 +79,8 @@ Ties are only worked out for the kinds in these lists.
 4. Each value is judged over up to 1,500 members and all looks. For a game with very many kinds, `live` sees change in fewer of them, 100 or more.
 5. An ID is a number that tells all members apart. A number elsewhere is the ID of something when nearly all of its values are IDs of one kind and chance does not explain that.
 6. A game that numbers its people 1, 2, 3 makes every small number look like somebody's ID. So a tie by number within one kind only counts when the other side says the same.
+7. Some things have loose parts, such as an owner or a lock, that hang on each other in a row. The ties of the parts are ties of the thing. Only rows with parts of several classes, each used by one thing alone, are read.
+8. When a tie stands in a record of its own, the other numbers of the record are told with it: a rank, or how strong the tie is.
 
 `carry` uses class names when both versions have them. Otherwise it compares the order of the values, the size, the number of members, the kinds it is tied to and the order of the tables in the program. A match is `sure` when each side fits the other clearly better than anything else. Check the others by hand.
 
@@ -112,7 +114,7 @@ People were found again, as sure, both times.
 
 ## Limits
 
-- **One commercial game has been tried.** Oblivion Remastered, 6 to 9 GB in use: about a minute and 1.3 to 2 GB for the tool, in `live`, as Windows made no copy. The records of people are in the first quarter of the list of the world, with all their factions, schedules and spells, their race and class. The list was made with a map of this game at hand. Who owns what was not told, and neither was the number beside a tie, such as an opinion.
+- **One commercial game has been tried.** Oblivion Remastered, 6 to 9 GB in use: about a minute and 1.3 to 2 GB for the tool, in `live`, as Windows made no copy. The records of people are in the first quarter of the list of the world, with all their factions, schedules and spells, their race and class. The list was made with a map of this game at hand. All but 3 of 2,237 owners of houses and things were told, and the opinions of factions on each other. Ranks in a faction and what people carry were missing; the rules for those were made after that and have not been tried on this game.
 - **Matching between two starts of that game,** without names: about 98 to 99 of 100 sure matches that could be checked were right. A third of the classes were not matched. No patch has been tried.
 - **Linked lists** are read as lists when each entry is a pointer to the thing and one to the next entry. Chains that run through the things themselves are not followed.
 - **It finds structure, not meaning.** "Married" is a guess that a person makes from "one each, and it points back".

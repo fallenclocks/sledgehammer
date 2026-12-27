@@ -158,6 +158,19 @@ pub fn map(
         seen[k].ties = ties;
     }
     societies.retain(|&k| is_someone(&seen[k]) && is_society(k, &seen[k].ties));
+    // A home tells who owns it, and a person does not always.
+    let mut more: Vec<usize> = (societies.iter())
+        .flat_map(|&k| seen[k].ties.iter().map(|t| t.to))
+        .filter(|k| told.binary_search(k).is_err())
+        .collect();
+    more.sort_unstable();
+    more.dedup();
+    more.truncate(TOLD);
+    let found = in_parallel(more.len(), |i| ties.of(more[i]));
+    for (&k, ties) in more.iter().zip(found) {
+        seen[k].ties = ties;
+    }
+    told.append(&mut more);
     say(&format!("ties of {} kinds", told.len()));
 
     Ok(Map {
@@ -421,15 +434,26 @@ impl Map {
                 format!("+{:#x}{list}{of}", s.offset)
             })
             .collect();
+        let beside: Vec<String> = tie
+            .beside
+            .iter()
+            .map(|b| {
+                format!(
+                    ", beside it at +{:#x} {} to {}",
+                    b.offset, b.range.0, b.range.1
+                )
+            })
+            .collect();
         format!(
-            "{} {}: {} of them, {:.0}% have {:.1}, {:.1} share one ({})",
+            "{} {}: {} of them, {:.0}% have {:.1}, {:.1} share one ({}{})",
             sort(tie.sort),
             self.call(tie.to),
             tie.links,
             tie.have * 100.0,
             tie.each,
             tie.sharing,
-            way.join(" > ")
+            way.join(" > "),
+            beside.concat()
         )
     }
 
@@ -441,6 +465,25 @@ impl Map {
         let kind = self.kinds.get(k).ok_or("the map has no such kind")?;
         let mut out = String::new();
         self.describe(k, false, &mut out);
+        // A person's home can be told by the house alone.
+        let mut from = (self.kinds.iter().enumerate())
+            .filter(|(other, _)| *other != k)
+            .flat_map(|(other, seen)| seen.ties.iter().map(move |t| (other, t)))
+            .filter(|(_, t)| t.to == k)
+            .peekable();
+        if from.peek().is_some() {
+            out.push_str("  Tied to it:\n");
+        }
+        for (other, tie) in from {
+            let _ = writeln!(out, "    {}: {}", self.call(other), self.tie(tie));
+        }
+        if !kind.ties.is_empty() {
+            out.push_str("  Ties:\n");
+            for tie in &kind.ties {
+                let _ = writeln!(out, "    {}", self.tie(tie));
+            }
+        }
+        out.push_str("  Values:\n");
         for f in &kind.fields {
             let _ = write!(out, "  +{:#05x} {}", f.offset, role(f.role));
             if let Some(to) = f.to {
@@ -467,12 +510,6 @@ impl Map {
                 let _ = write!(out, ", {:?}", f.texts);
             }
             out.push('\n');
-        }
-        if !kind.ties.is_empty() {
-            out.push_str("  Ties:\n");
-            for tie in &kind.ties {
-                let _ = writeln!(out, "    {}", self.tie(tie));
-            }
         }
         Ok(out)
     }

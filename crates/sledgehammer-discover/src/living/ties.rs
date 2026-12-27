@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::kinds::{Kinds, List, FITS};
 use super::memory::{in_parallel, Moment};
+use super::parts::Beside;
 use super::values::{Field, IdField, Index, Role, Values};
 
 /// Members of a kind whose ties are read. Whether a tie goes both ways can only be told when
@@ -19,11 +20,11 @@ const MOST: usize = 500_000;
 /// Ties of one sort that are read.
 const MOST_LINKS: usize = 4_000_000;
 /// Fewest ties of one sort.
-const FEWEST: usize = 8;
+pub(super) const FEWEST: usize = 8;
 /// Fewer members than this part with a tie are strays.
 const RARE: f64 = 0.002;
 /// Largest record that is looked at as a tie, in bytes.
-const LINK_SIZE: usize = 256;
+pub(super) const LINK_SIZE: usize = 256;
 
 /// What sort of tie it is, by its numbers alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +62,9 @@ pub struct Step {
     /// There is a list there, and the tie is in one of its elements.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub list: bool,
+    /// The list is a row of loose parts, and each has the address of the next one here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<u32>,
 }
 
 /// Ties of one sort from the members of a kind.
@@ -87,24 +91,27 @@ pub struct Tie {
     /// Another tie in the list that is this one seen from the other side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverse_of: Option<usize>,
+    /// Numbers that stand beside it in its record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beside: Vec<Beside>,
 }
 
 /// From, to.
-type Links = Vec<(u64, u64)>;
+pub(super) type Links = Vec<(u64, u64)>;
 
 /// Ties as they are found.
-struct Found {
-    path: Vec<Step>,
+pub(super) struct Found {
+    pub(super) path: Vec<Step>,
     to: usize,
     links: Links,
 }
 
 /// Finds the ties of kinds.
 pub struct Ties<'a, 's> {
-    moment: &'a Moment<'s>,
-    kinds: &'a Kinds,
-    values: &'a Values,
-    index: Index,
+    pub(super) moment: &'a Moment<'s>,
+    pub(super) kinds: &'a Kinds,
+    pub(super) values: &'a Values,
+    pub(super) index: Index,
     /// For each kind and ID field asked about, the member with each ID.
     members: std::sync::Mutex<HashMap<usize, std::sync::Arc<HashMap<u64, u64>>>>,
 }
@@ -202,17 +209,23 @@ impl<'a, 's> Ties<'a, 's> {
                     kind: k,
                     offset: field.offset,
                     list: false,
+                    next: None,
                 };
                 self.ends(part, &links, &[step], &mut found);
                 self.lists(part, &links, &[step], &mut found);
             }
         }
+        self.loose(k, &self.all(k), &[], &mut found);
         found.extend(self.both_ways(k));
-        self.sort_out(k, found)
+        let mut ties = self.sort_out(k, found);
+        for tie in &mut ties {
+            tie.beside = self.beside(k, tie);
+        }
+        ties
     }
 
     /// Each member, as the owner of itself.
-    fn all(&self, k: usize) -> Links {
+    pub(super) fn all(&self, k: usize) -> Links {
         let members = &self.kinds.kinds[k].members;
         members.iter().take(MOST).map(|&m| (m, m)).collect()
     }
@@ -223,7 +236,7 @@ impl<'a, 's> Ties<'a, 's> {
         self.lists(k, &all, &[], out);
     }
 
-    fn pointers(&self, records: &Links, field: &Field) -> Links {
+    pub(super) fn pointers(&self, records: &Links, field: &Field) -> Links {
         let at: Vec<u64> = records
             .iter()
             .map(|r| r.1 + u64::from(field.offset))
@@ -281,7 +294,7 @@ impl<'a, 's> Ties<'a, 's> {
 
     /// The ties that records of kind `k` hold themselves. `records` has the owner and the
     /// address of each.
-    fn ends(&self, k: usize, records: &Links, path: &[Step], out: &mut Vec<Found>) {
+    pub(super) fn ends(&self, k: usize, records: &Links, path: &[Step], out: &mut Vec<Found>) {
         for field in &self.values.fields[k] {
             let Some(to) = field.to else { continue };
             let mut to = to;
@@ -328,6 +341,7 @@ impl<'a, 's> Ties<'a, 's> {
                 kind: k,
                 offset: field.offset,
                 list: false,
+                next: None,
             });
             keep(out, path, to, links);
         }
@@ -341,7 +355,7 @@ impl<'a, 's> Ties<'a, 's> {
 
     /// The elements of the list that records of kind `k` have at `at`: the owner of each and
     /// its address or, for a list of pointers, what it points at.
-    fn elements(&self, k: usize, at: u32, records: &Links) -> (Option<List>, Links) {
+    pub(super) fn elements(&self, k: usize, at: u32, records: &Links) -> (Option<List>, Links) {
         let rows = self.kinds.kinds[k].size.min(at as usize + 24);
         if rows < at as usize + 16 {
             return (None, Vec::new());
@@ -378,11 +392,17 @@ impl<'a, 's> Ties<'a, 's> {
                 kind: k,
                 offset: field.offset,
                 list: true,
+                next: None,
             });
             if list.pointers || list.step >= 16 {
                 for (to, links) in self.by_kind(&elements) {
                     if links.len() >= FEWEST {
                         self.ends(to, &links, &path, out);
+                        // Something with an ID is no record of a tie.
+                        let is_record = self.values.ids[to].is_empty();
+                        if is_record && self.kinds.kinds[to].size <= LINK_SIZE {
+                            self.mixed(to, &links, &path, out);
+                        }
                         keep(out, path.clone(), to, links);
                     }
                 }
@@ -404,7 +424,7 @@ impl<'a, 's> Ties<'a, 's> {
         }
     }
 
-    fn by_kind(&self, links: &Links) -> Vec<(usize, Links)> {
+    pub(super) fn by_kind(&self, links: &Links) -> Vec<(usize, Links)> {
         let mut out: std::collections::BTreeMap<usize, Links> = std::collections::BTreeMap::new();
         for &(from, to) in links {
             if let Some(k) = self.kinds.of(to) {
@@ -456,7 +476,12 @@ impl<'a, 's> Ties<'a, 's> {
                 found.push((path, sorted(&links)));
             }
         };
-        let step = |kind, offset, list| Step { kind, offset, list };
+        let step = |kind, offset, list| Step {
+            kind,
+            offset,
+            list,
+            next: None,
+        };
         for field in &self.values.fields[k] {
             match field.role {
                 Role::Number | Role::IdOf | Role::State if field.width == id.1 => {
@@ -550,6 +575,7 @@ impl<'a, 's> Ties<'a, 's> {
                 sharing: all.len() as f64 / to as f64,
                 mutual: None,
                 reverse_of: None,
+                beside: Vec::new(),
             });
             links.push(all);
         }
@@ -619,7 +645,7 @@ fn sort(tie: &Tie, back: f64) -> Sort {
     }
 }
 
-fn keep(out: &mut Vec<Found>, path: Vec<Step>, to: usize, links: Links) {
+pub(super) fn keep(out: &mut Vec<Found>, path: Vec<Step>, to: usize, links: Links) {
     if links.len() >= FEWEST {
         out.push(Found { path, to, links });
     }
@@ -668,7 +694,7 @@ fn is_chain(links: &Links) -> bool {
     links.len() as f64 > 1.8 * from as f64 && (links.len() as f64) < 2.2 * from as f64
 }
 
-fn different(all: impl Iterator<Item = u64>) -> usize {
+pub(super) fn different(all: impl Iterator<Item = u64>) -> usize {
     let mut all: Vec<u64> = all.collect();
     all.sort_unstable();
     all.dedup();
@@ -684,6 +710,7 @@ mod tests {
             kind: 0,
             offset: 8,
             list: false,
+            next: None,
         };
         Tie {
             path: vec![step],
@@ -695,6 +722,7 @@ mod tests {
             sharing: 1.0,
             mutual: None,
             reverse_of,
+            beside: Vec::new(),
         }
     }
 
