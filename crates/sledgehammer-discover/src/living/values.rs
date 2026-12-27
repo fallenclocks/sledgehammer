@@ -356,16 +356,16 @@ fn ids(
             if distinct < enough * n as f64 {
                 continue;
             }
-            // Not a part of a pointer. A small number can be the address of something by
-            // chance, but seldom one where an object can start.
+            // Not a part of a pointer. A small number and what is left over behind it can
+            // be an address by chance, but seldom one where an object can start.
             let whole = at / 8 * 8;
             let pointers = (0..n)
                 .filter(|&i| {
                     let word = sample.now.word(sample.lasting[i], whole);
-                    moment.place(word).is_somewhere() && (word >= 1 << 32 || word.is_multiple_of(8))
+                    moment.place(word).is_somewhere() && (hashes || word.is_multiple_of(8))
                 })
                 .count();
-            if 10 * pointers > 3 * n || at % 8 == 4 && pointers > 0 {
+            if 10 * pointers > 3 * n || at % 8 == 4 && 50 * pointers > n {
                 continue;
             }
             let (watched, last) = (sample.steady.len(), sample.watched.len() - 1);

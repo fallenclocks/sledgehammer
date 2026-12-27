@@ -90,7 +90,7 @@ The core ran on memory copies of free games, on Linux with 4 cores. The right an
 | --- | --- | --- | --- |
 | Dwarf Fortress 0.47.04 (C++) | 636 MB | 20 to 26 s | All 39,268 people in one kind of 39,422. All 11 sorts of family tie that it holds, and no other society. All 66 creatures on the map, and all 13,296 character records. |
 | Dwarf Fortress 0.47.05 | 620 MB | 15 s | 37,655 people in a kind of 37,761, the same 11 sorts of tie |
-| Dwarf Fortress 0.44.12 | 692 MB | 23 s | 27,736 people, 8 sorts of tie |
+| Dwarf Fortress 0.44.12 | 692 MB | 23 s | 27,736 people, 8 sorts of tie; and 4,656 groups such as peoples and towns that have relations with each other |
 | Widelands (C++) | 312 MB | 3 s | Where workers, carriers and soldiers are, which ware is carried, who builds a site, and both ends of each road. Workers are first in the list of the world. |
 | MegaGlest (C++) | 557 MB | 5 s | 40 pointers between classes, 38 of them to the declared class or one derived from it; 27 others that the answer key has were missed |
 | Freeciv (C, no classes) | 44 MB | 3 s | 3,636 of 3,872 map tiles. 116 of 135 cities, mixed with other things. Fewer than half of the units in one kind. |
@@ -105,14 +105,15 @@ The rules were made while looking at these games, so expect less on others. An e
 
 | Versions | Could be found | Said | Right | Of the sure ones |
 | --- | --- | --- | --- | --- |
-| 0.47.04 to 0.47.05, a small update | 279 | 216 | 204 | 172 of 174 |
+| 0.47.04 to 0.47.05, a small update | 279 | 213 | 201 | 172 of 174 |
 | 0.44.12 to 0.47.04, about two years | 246 | 145 | 126 | 90 of 94 |
 
 People were found again, as sure, both times.
 
 ## Limits
 
-- **One commercial game has been tried.** Oblivion Remastered, 9 GB in use: 77 s and 2 GB for the tool, in `live`, as Windows made no copy. The records of people, creatures, places, factions, schedules and quests were in the map, but the first version of the tool did not point them out. The list of the world was made with that map at hand.
+- **One commercial game has been tried.** Oblivion Remastered, 6 to 9 GB in use: about a minute and 1.3 to 2 GB for the tool, in `live`, as Windows made no copy. The records of people come second in the list of the world, with their faction, schedule, race and class as ties. The list was made with a map of this game at hand. Who owns what was not told.
+- **Matching between two starts of that game,** without names: about 94 of 100 sure matches were right. The rules were made stricter since.
 - **Linked lists** are read as lists when each entry is a pointer to the thing and one to the next entry. Chains that run through the things themselves are not followed.
 - **It finds structure, not meaning.** "Married" is a guess that a person makes from "one each, and it points back".
 - **Numbers that look like IDs.** Of 18 values that the tool took for IDs in Widelands, 10 were small numbers that fit by chance.

@@ -701,8 +701,11 @@ impl Kinds {
             .collect();
         starts.sort_unstable();
         let inside = in_parallel(self.kinds.len(), |k| self.owner_around(k, &starts));
+        let sizes: Vec<usize> = self.kinds.iter().map(|k| k.size).collect();
         for (k, kind) in self.kinds.iter_mut().enumerate() {
-            kind.inside = inside[k].map(|i| i.0).filter(|_| !is_around(&inside, k));
+            let owner = inside[k].map(|i| i.0).filter(|_| !is_around(&inside, k));
+            // Nothing is inside of something smaller.
+            kind.inside = owner.filter(|&o| sizes[o] >= kind.size);
         }
     }
 
