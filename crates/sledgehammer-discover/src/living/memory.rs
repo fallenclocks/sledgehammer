@@ -209,6 +209,7 @@ impl<'s> Moment<'s> {
     #[must_use]
     pub fn gather(&self, addresses: &[u64], size: usize) -> Rows {
         let mut rows = Rows {
+            starts: addresses.to_vec(),
             size,
             bytes: vec![0; addresses.len() * size],
             read: vec![false; addresses.len()],
@@ -257,6 +258,8 @@ impl<'s> Moment<'s> {
 /// The same number of bytes from many addresses.
 #[derive(Debug, Clone)]
 pub struct Rows {
+    /// Address of each row.
+    pub starts: Vec<u64>,
     size: usize,
     bytes: Vec<u8>,
     /// Whether each row could be read. The others are zeros.

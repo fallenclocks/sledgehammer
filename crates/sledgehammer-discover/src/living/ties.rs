@@ -286,7 +286,15 @@ impl<'a, 's> Ties<'a, 's> {
             let Some(to) = field.to else { continue };
             let mut to = to;
             let links = match field.role {
-                Role::Pointer if field.share > 0.5 => self.pointers(records, field),
+                Role::Pointer if field.share > 0.5 => {
+                    let mut links = self.pointers(records, field);
+                    // Those that lead to another kind are another sort of tie. A tie to
+                    // the own kind has to be one for everybody, or it says little.
+                    if to != path.first().map_or(k, |s| s.kind) {
+                        links.retain(|l| self.kinds.of(l.1).is_none_or(|k| k == to));
+                    }
+                    links
+                }
                 // Small records of several sorts can look like one kind. Those that are
                 // reached on one way are of one sort.
                 Role::Pointer if !path.is_empty() => {

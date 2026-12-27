@@ -756,6 +756,8 @@ pub enum ListForm {
     Count,
     /// First, room, number.
     RoomCount,
+    /// The first element, and where the next pair of these two is: a chain.
+    Chain,
 }
 
 /// A list that every member of a kind has at the same place.
@@ -882,7 +884,63 @@ impl List {
             }
             return Some(list);
         }
-        None
+        Self::chain(moment, rows, at)
+    }
+
+    /// A chain at `at`: a pointer to an element, and one to the next such pair.
+    fn chain(moment: &Moment<'_>, rows: &Rows, at: usize) -> Option<Self> {
+        if !at.is_multiple_of(8) || at + 16 > rows.size() {
+            return None;
+        }
+        let object = |w: u64| w == 0 || moment.is_object(w);
+        let fits = |i: usize| {
+            let (one, next) = (rows.word(i, at), rows.word(i, at + 8));
+            object(one) && object(next) && (one != 0 || next == 0)
+        };
+        let all: Vec<usize> = (0..rows.len()).filter(|&i| rows.read[i]).collect();
+        let part =
+            |of: &[usize]| of.iter().filter(|&&i| fits(i)).count() as f64 / of.len().max(1) as f64;
+        if part(&spread(&all, 60)) < 0.5 || part(&all) < FITS {
+            return None;
+        }
+        let good = || all.iter().copied().filter(|&i| fits(i));
+        let filled = good().filter(|&i| rows.word(i, at) != 0).count();
+        let heads: Vec<usize> = good().filter(|&i| rows.word(i, at + 8) != 0).collect();
+        // Every chain has pairs of its own.
+        let mut next: Vec<u64> = heads.iter().map(|&i| rows.word(i, at + 8)).collect();
+        next.sort_unstable();
+        next.dedup();
+        if heads.len() < 3 || next.len() * 10 < heads.len() * 9 {
+            return None;
+        }
+        let some = spread(&heads, 200);
+        let pairs = Pairs::walk(moment, rows, &some, at, 256);
+        let long = pairs.found.iter().filter(|p| p.2 > 1).count();
+        if long < 3 || pairs.broken * 20 > some.len() {
+            return None;
+        }
+        // The first elements and the later ones are the same sort of thing.
+        let first: Vec<u64> = some.iter().map(|&i| rows.word(i, at)).collect();
+        let places: Vec<u64> = pairs.found.iter().map(|p| p.1).collect();
+        let later = spread(&moment.words_at(&places), 400);
+        let tables = |things: &[u64]| -> Vec<u64> {
+            let mut tables = moment.words_at(things);
+            tables.retain(|&t| matches!(moment.place(t), Place::Fixed | Place::Data));
+            tables
+        };
+        let (one, other) = (tables(&first), tables(&later));
+        let known = other.iter().filter(|t| one.contains(t)).count();
+        let look = |things: &[u64]| Outline::new(moment, &moment.gather(things, 32), 0.9);
+        let alike = known * 2 >= other.len()
+            && (one.len() * 2 > first.len()) == (other.len() * 2 > later.len())
+            && !look(&first).is_unlike(&look(&later));
+        alike.then_some(Self {
+            at,
+            form: ListForm::Chain,
+            pointers: true,
+            step: 8,
+            filled,
+        })
     }
 
     fn holds_pointers(&self, moment: &Moment<'_>, spans: &[(u64, u64)]) -> bool {
@@ -916,6 +974,16 @@ impl List {
         if self.step == 0 {
             return out;
         }
+        if self.form == ListForm::Chain {
+            let filled = |&i: &usize| rows.read[i] && rows.word(i, self.at) != 0;
+            let all: Vec<usize> = (0..rows.len()).filter(filled).collect();
+            let start = |&i: &usize| (i, rows.starts[i] + self.at as u64);
+            out.extend(all.iter().map(start));
+            let pairs = Pairs::walk(moment, rows, &all, self.at, ELEMENTS);
+            out.extend(pairs.found.into_iter().map(|p| (p.0, p.1)));
+            out.sort_by_key(|e| e.0);
+            return out;
+        }
         for i in (0..rows.len()).filter(|&i| rows.read[i]) {
             if let Ok(Some((first, n))) = Self::span(moment, rows, i, self.at, self.form) {
                 let count = if self.form == ListForm::Ends {
@@ -945,6 +1013,57 @@ impl List {
         at.sort_unstable();
         at.dedup();
         (at, !self.pointers)
+    }
+}
+
+/// The pairs of chains, behind the first one of each.
+struct Pairs {
+    /// Row, address and how far from the first, which counts from 1.
+    found: Vec<(usize, u64, usize)>,
+    /// Chains with something else in them, or without an end.
+    broken: usize,
+}
+
+impl Pairs {
+    /// Goes along the chains that `chosen` rows have at `at`, up to `most` pairs each.
+    fn walk(moment: &Moment<'_>, rows: &Rows, chosen: &[usize], at: usize, most: usize) -> Self {
+        let mut pairs = Self {
+            found: Vec::new(),
+            broken: 0,
+        };
+        // Row, the pair before, this one.
+        let mut now: Vec<(usize, u64, u64)> = chosen
+            .iter()
+            .map(|&i| (i, rows.starts[i] + at as u64, rows.word(i, at + 8)))
+            .filter(|p| moment.is_object(p.2))
+            .collect();
+        for far in 1..=most {
+            if now.is_empty() {
+                return pairs;
+            }
+            let places: Vec<u64> = now.iter().map(|p| p.2).collect();
+            let read = moment.gather(&places, 16);
+            let mut next = Vec::new();
+            for (n, &(row, before, this)) in now.iter().enumerate() {
+                let (one, other) = (read.word(n, 0), read.word(n, 8));
+                let first = rows.starts[row] + at as u64;
+                let good = moment.is_object(one)
+                    && one != before
+                    && (other == 0 || moment.is_object(other))
+                    && ![this, before, first].contains(&other);
+                if !good {
+                    pairs.broken += 1;
+                    continue;
+                }
+                pairs.found.push((row, this, far));
+                if other != 0 {
+                    next.push((row, this, other));
+                }
+            }
+            now = next;
+        }
+        pairs.broken += now.len();
+        pairs
     }
 }
 

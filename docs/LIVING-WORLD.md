@@ -113,7 +113,7 @@ People were found again, as sure, both times.
 ## Limits
 
 - **One commercial game has been tried.** Oblivion Remastered, 9 GB in use: 77 s and 2 GB for the tool, in `live`, as Windows made no copy. The records of people, creatures, places, factions, schedules and quests were in the map, but the first version of the tool did not point them out. The list of the world was made with that map at hand.
-- **Linked lists are not read as lists.** Only the first entry is seen, as a pointer.
+- **Linked lists** are read as lists when each entry is a pointer to the thing and one to the next entry. Chains that run through the things themselves are not followed.
 - **It finds structure, not meaning.** "Married" is a guess that a person makes from "one each, and it points back".
 - **Numbers that look like IDs.** Of 18 values that the tool took for IDs in Widelands, 10 were small numbers that fit by chance.
 - **Without classes it is weaker.** Kinds can be split or mixed, and sizes can be too small, as in Freeciv.

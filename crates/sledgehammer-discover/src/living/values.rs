@@ -356,12 +356,13 @@ fn ids(
             if distinct < enough * n as f64 {
                 continue;
             }
-            // Not a part of a pointer.
+            // Not a part of a pointer. A small number can be the address of something by
+            // chance, but seldom one where an object can start.
             let whole = at / 8 * 8;
             let pointers = (0..n)
                 .filter(|&i| {
                     let word = sample.now.word(sample.lasting[i], whole);
-                    moment.place(word).is_somewhere()
+                    moment.place(word).is_somewhere() && (word >= 1 << 32 || word.is_multiple_of(8))
                 })
                 .count();
             if 10 * pointers > 3 * n || at % 8 == 4 && pointers > 0 {
@@ -688,12 +689,11 @@ impl Reader<'_, '_> {
                 };
                 return Some(field);
             }
-            let starts = spread(&self.kinds.kinds[self.k].members, rows.len());
             let own = sample
                 .lasting
                 .iter()
                 .filter(|&&i| {
-                    let start = starts[i];
+                    let start = rows.starts[i];
                     (start..start + rows.size() as u64).contains(&rows.word(i, at))
                 })
                 .count();
@@ -909,6 +909,7 @@ impl std::fmt::Display for ListForm {
             Self::Ends => "ends",
             Self::Count => "count_room",
             Self::RoomCount => "room_count",
+            Self::Chain => "chain",
         })
     }
 }

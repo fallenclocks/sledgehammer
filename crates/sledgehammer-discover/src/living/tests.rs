@@ -121,7 +121,7 @@ fn world(next_version: bool, moment: u32) -> World {
     let mut ids: Vec<u32> = (1..=PEOPLE as u32).collect();
     b.dice.shuffle(&mut ids);
 
-    let mut houses: Vec<u32> = Vec::new();
+    let (mut houses, mut walls) = (Vec::new(), Vec::new());
     for i in 0..HOUSES as u32 {
         let at = b.make(0x40);
         let id = 70_000 + i * 37 + b.dice.roll(30) as u32;
@@ -134,6 +134,7 @@ fn world(next_version: bool, moment: u32) -> World {
         b.put(at + 0x10, &rent.to_le_bytes());
         b.put(at + 0x18, &state.to_le_bytes());
         houses.push(id);
+        walls.push(at);
     }
 
     let mut people = Vec::new();
@@ -167,6 +168,17 @@ fn world(next_version: bool, moment: u32) -> World {
             })
             .collect();
         b.list(at + 0x10 + more, &ties);
+        // Houses the person visits, one after the other: a house and where the next one is.
+        let mut pair = at + 0x38 + more;
+        for visit in 0..b.dice.roll(4) {
+            if visit > 0 {
+                let next = b.make(0x10);
+                b.put(pair + 8, &next.to_le_bytes());
+                pair = next;
+            }
+            let house = walls[b.dice.roll(HOUSES)];
+            b.put(pair, &house.to_le_bytes());
+        }
         let home = houses[b.dice.roll(HOUSES)];
         for (offset, value) in [(0x28, home), (0x2c, spouse), (0x30, mood)] {
             b.put(at + offset + more, &value.to_le_bytes());
@@ -253,6 +265,9 @@ fn a_world_that_runs_by_itself_shows_families_homes_and_moods() {
     let home = kind.ties.iter().find(|t| t.path[0].offset == 0x28).unwrap();
     assert_eq!(home.sort, Sort::BelongsTo);
     assert_eq!(map.kinds[home.to].name.as_deref(), Some("House"));
+    let visits = kind.ties.iter().find(|t| t.path[0].offset == 0x38).unwrap();
+    assert_eq!((visits.to, visits.sort), (home.to, Sort::Several));
+    assert!((1.8..2.1).contains(&visits.each), "{visits:?}");
 
     let at = |offset| kind.fields.iter().find(|f| f.offset == offset).unwrap();
     assert_eq!(at(0).role, Role::Id);
