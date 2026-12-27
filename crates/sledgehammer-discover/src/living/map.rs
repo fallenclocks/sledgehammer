@@ -1,6 +1,6 @@
 //! The report (`sledgehammer.living-world/1`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -159,13 +159,19 @@ pub fn map(
         seen[k].ties = ties;
     }
     societies.retain(|&k| is_someone(&seen[k]) && is_society(k, &seen[k].ties));
-    // A home tells who owns it, and a person does not always.
-    let mut more: Vec<usize> = (societies.iter())
-        .flat_map(|&k| seen[k].ties.iter().map(|t| t.to))
-        .filter(|k| told.binary_search(k).is_err())
-        .collect();
-    more.sort_unstable();
-    more.dedup();
+    // A home tells who owns it, and a person does not always. What many of the world are
+    // tied to is a part of it, such as the factions.
+    let mut led: BTreeMap<usize, usize> = BTreeMap::new();
+    for (from, weight) in [(&societies, 1000), (&world, 1), (&world_objects, 1)] {
+        for &k in from {
+            let to: BTreeSet<usize> = seen[k].ties.iter().map(|t| t.to).collect();
+            for to in to.into_iter().filter(|k| told.binary_search(k).is_err()) {
+                *led.entry(to).or_default() += weight;
+            }
+        }
+    }
+    let mut more: Vec<usize> = led.keys().copied().filter(|&k| led[&k] >= 2).collect();
+    more.sort_by_key(|&k| (!is_someone(&seen[k]), std::cmp::Reverse(led[&k])));
     more.truncate(TOLD);
     let found = in_parallel(more.len(), |i| ties.of(more[i]));
     for (&k, ties) in more.iter().zip(found) {

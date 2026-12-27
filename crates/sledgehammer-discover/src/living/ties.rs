@@ -236,6 +236,9 @@ impl<'a, 's> Ties<'a, 's> {
                     next: None,
                 };
                 self.ends(part, &links, &[step], &mut found);
+                if self.is_loose(part) {
+                    self.mixed(part, &links, &[step], &mut found);
+                }
                 self.lists(part, &links, &[step], &mut found);
             }
         }
@@ -423,7 +426,8 @@ impl<'a, 's> Ties<'a, 's> {
                         self.ends(to, &links, &path, out);
                         // Something with an ID is no record of a tie.
                         let is_record = self.values.ids[to].is_empty();
-                        if is_record && self.kinds.kinds[to].size <= LINK_SIZE {
+                        let kind = &self.kinds.kinds[to];
+                        if is_record && (kind.table.is_none() || kind.size <= LINK_SIZE) {
                             self.mixed(to, &links, &path, out);
                         }
                         keep(out, path.clone(), to, links);
