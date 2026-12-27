@@ -68,7 +68,7 @@ pub(super) fn world(kinds: &[KindSeen], most: usize) -> [Vec<usize>; 2] {
         let mut found: Vec<(usize, f64)> = (0..kinds.len())
             .filter(|&k| {
                 let kind = &kinds[k];
-                kind.members >= FEWEST && kind.inside.is_none() && (has_id(kind) || has_name(kind))
+                kind.members >= FEWEST && kind.inside.is_none() && is_someone(kind)
             })
             .map(|k| (k, score[k] * weight(k)))
             .filter(|f| f.1 > 0.0)
@@ -131,6 +131,12 @@ fn has_id(kind: &KindSeen) -> bool {
     kind.fields.iter().any(|f| f.role == Role::Id)
 }
 
+/// Whether the members can be told apart by an ID or a name, as people can. The points of a
+/// path are tied to each other as well.
+pub(super) fn is_someone(kind: &KindSeen) -> bool {
+    has_id(kind) || has_name(kind)
+}
+
 /// A text that differs for most members.
 fn has_name(kind: &KindSeen) -> bool {
     let texts = |f: &&Field| matches!(f.role, Role::Text | Role::Letters);
@@ -170,7 +176,7 @@ fn has_position(kind: &KindSeen) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::map::KindSeen;
-    use super::world;
+    use super::{is_someone, world};
 
     fn kind(members: usize, fields: &str) -> KindSeen {
         let json = format!(
@@ -204,6 +210,7 @@ mod tests {
         ];
         assert_eq!(world(&kinds, 10), [vec![1, 2, 3], vec![]]);
         assert_eq!(world(&kinds, 1), [vec![1], vec![]]);
+        assert!(is_someone(&kinds[0]) && !is_someone(&kinds[5]));
     }
 
     #[test]

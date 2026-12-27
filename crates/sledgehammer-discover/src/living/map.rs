@@ -9,7 +9,7 @@ use super::memory::in_parallel;
 use super::ties::{is_society, Sort, Tie, Ties};
 use super::values::{Change, Field, Role, Values};
 use super::watch::Looks;
-use super::world::world;
+use super::world::{is_someone, world};
 
 /// Schema of [`Map`].
 pub const LIVING_WORLD_SCHEMA: &str = "sledgehammer.living-world/1";
@@ -157,7 +157,7 @@ pub fn map(
     for (&k, ties) in told.iter().zip(found) {
         seen[k].ties = ties;
     }
-    societies.retain(|&k| is_society(k, &seen[k].ties));
+    societies.retain(|&k| is_someone(&seen[k]) && is_society(k, &seen[k].ties));
     say(&format!("ties of {} kinds", told.len()));
 
     Ok(Map {
@@ -251,7 +251,8 @@ impl Map {
     /// world if they are not told, and drops societies that are none.
     pub fn bring_up_to_date(&mut self) {
         let kinds = &self.kinds;
-        self.societies.retain(|&k| is_society(k, &kinds[k].ties));
+        self.societies
+            .retain(|&k| is_someone(&kinds[k]) && is_society(k, &kinds[k].ties));
         if self.world.is_empty() && self.world_objects.is_empty() {
             [self.world, self.world_objects] = world(&self.kinds, WORLD);
         }

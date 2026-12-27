@@ -63,7 +63,7 @@ A map holds places of one build and texts from the game's memory. Keep it privat
 
 The page has these lists:
 
-1. **Tied to each other both ways,** as people with families are. A tree with one parent each, a ring and a row are left out: the parts of an engine look like that.
+1. **Tied to each other both ways,** as people with families are. A tree with one parent each, a ring and a row are left out, and so are things without an ID or a name, such as the points of a path.
 2. **The world:** kinds whose members have an ID and stand somewhere, and what those lead to in two steps, such as the record of a person, a race, a schedule or a room. Things with an ID and a name of their own come after those. This list does not need families. When hundreds of kinds are objects of one system, as in Unreal, those get a second list: they are parts of the engine, or the world of a game that is made in it.
 3. **Tied to many other kinds and alive.** In a large engine these are mostly parts of the engine.
 
@@ -112,8 +112,8 @@ People were found again, as sure, both times.
 
 ## Limits
 
-- **One commercial game has been tried.** Oblivion Remastered, 6 to 9 GB in use: about a minute and 1.3 to 2 GB for the tool, in `live`, as Windows made no copy. The records of people come second in the list of the world, with their faction, schedule, race and class as ties. The list was made with a map of this game at hand. Who owns what was not told.
-- **Matching between two starts of that game,** without names: about 94 of 100 sure matches were right. The rules were made stricter since.
+- **One commercial game has been tried.** Oblivion Remastered, 6 to 9 GB in use: about a minute and 1.3 to 2 GB for the tool, in `live`, as Windows made no copy. The records of people are in the first quarter of the list of the world, with all their factions, schedules and spells, their race and class. The list was made with a map of this game at hand. Who owns what was not told, and neither was the number beside a tie, such as an opinion.
+- **Matching between two starts of that game,** without names: about 98 to 99 of 100 sure matches that could be checked were right. A third of the classes were not matched. No patch has been tried.
 - **Linked lists** are read as lists when each entry is a pointer to the thing and one to the next entry. Chains that run through the things themselves are not followed.
 - **It finds structure, not meaning.** "Married" is a guess that a person makes from "one each, and it points back".
 - **Numbers that look like IDs.** Of 18 values that the tool took for IDs in Widelands, 10 were small numbers that fit by chance.
