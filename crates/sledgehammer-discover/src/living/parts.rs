@@ -116,12 +116,21 @@ impl Ties<'_, '_> {
     }
 
     /// The ties of the loose parts of `records`.
-    pub(super) fn loose(&self, k: usize, records: &Links, path: &[Step], out: &mut Vec<Found>) {
+    /// Returns where the first part of each row is.
+    pub(super) fn loose(
+        &self,
+        k: usize,
+        records: &Links,
+        path: &[Step],
+        out: &mut Vec<Found>,
+    ) -> Vec<u32> {
+        let mut heads = Vec::new();
         let is_pointer = |f: &&Field| f.role == Role::Pointer;
         for field in self.values.fields[k].iter().filter(is_pointer) {
             let Some((next, parts)) = self.parts(records, field.offset) else {
                 continue;
             };
+            heads.push(field.offset);
             // These are parts themselves, and this is where the next one is.
             if next == field.offset {
                 continue;
@@ -147,6 +156,7 @@ impl Ties<'_, '_> {
                 keep(out, path.clone(), part, links);
             }
         }
+        heads
     }
 
     /// The ties of records whose pointers lead to things of several kinds: one owner is a
@@ -190,7 +200,15 @@ impl Ties<'_, '_> {
         let Some((last, way)) = tie.path.split_last() else {
             return Vec::new();
         };
-        if !tie.path.iter().any(|s| s.list) {
+        let record = &self.kinds.kinds[last.kind];
+        let is_listed = tie.path.iter().any(|s| s.list);
+        // Something without a class and an ID that leads to another thing can be the only
+        // entry of a list.
+        let is_record = !way.is_empty()
+            && record.table.is_none()
+            && self.values.ids[last.kind].is_empty()
+            && record.members.len() >= FEWEST;
+        if !is_listed && !is_record {
             return Vec::new();
         }
         // A large record is a thing in its own right, and its numbers are its own.
@@ -222,7 +240,13 @@ impl Ties<'_, '_> {
             8
         };
         let at: Vec<u64> = spread(&records, READ).iter().map(|r| r.1).collect();
-        let size = size.min(RECORD) / 4 * 4;
+        // How large a record is that is in no list is not sure.
+        let near = if is_listed {
+            RECORD
+        } else {
+            (last.offset as usize + 8).next_multiple_of(16)
+        };
+        let size = size.min(RECORD).min(near) / 4 * 4;
         let rows = self.moment.gather(&at, size.next_multiple_of(8));
         let next = way.last().and_then(|s| s.next);
         let beside: Vec<Beside> = (from..size)

@@ -195,16 +195,40 @@ impl<'a, 's> Ties<'a, 's> {
     pub fn of(&self, k: usize) -> Vec<Tie> {
         let mut found = Vec::new();
         self.direct(k, &mut found);
-        // One step into a part of its own that each member has.
+        let heads = self.loose(k, &self.all(k), &[], &mut found);
+        // One step into a part of its own that each member has. It can be of several classes,
+        // such as what those near the player and those far away have.
         for field in &self.values.fields[k] {
-            let part = field.to.filter(|&to| {
-                field.role == Role::Pointer
-                    && to != k
-                    && field.share > 0.9
-                    && field.distinct as f64 >= 0.95 * field.filled.unwrap_or(0) as f64
-            });
-            if let Some(part) = part {
+            // Some lead to one of a kind, such as the player.
+            if field.role == Role::Pointer && field.share <= 0.5 {
                 let links = self.pointers(&self.all(k), field);
+                let count = links.len();
+                for (to, links) in self.by_kind(&links) {
+                    if to >= self.kinds.few_from && links.len() * 50 >= count {
+                        let step = Step {
+                            kind: k,
+                            offset: field.offset,
+                            list: false,
+                            next: None,
+                        };
+                        keep(&mut found, vec![step], to, links);
+                    }
+                }
+            }
+            let is_part = field.role == Role::Pointer
+                && field.distinct as f64 >= 0.95 * field.filled.unwrap_or(0) as f64
+                && !heads.contains(&field.offset);
+            if !is_part {
+                continue;
+            }
+            let links = self.pointers(&self.all(k), field);
+            let count = links.len();
+            for (part, links) in self.by_kind(&links) {
+                let is_most = field.to == Some(part) && field.share > 0.9;
+                let is_class = self.kinds.kinds[part].table.is_some() && links.len() * 50 >= count;
+                if part == k || links.len() < FEWEST || !(is_most || is_class) {
+                    continue;
+                }
                 let step = Step {
                     kind: k,
                     offset: field.offset,
@@ -215,7 +239,6 @@ impl<'a, 's> Ties<'a, 's> {
                 self.lists(part, &links, &[step], &mut found);
             }
         }
-        self.loose(k, &self.all(k), &[], &mut found);
         found.extend(self.both_ways(k));
         let mut ties = self.sort_out(k, found);
         for tie in &mut ties {

@@ -1,5 +1,6 @@
 //! The report (`sledgehammer.living-world/1`).
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -171,6 +172,7 @@ pub fn map(
         seen[k].ties = ties;
     }
     told.append(&mut more);
+    drop_unused(&mut seen, kinds.few_from);
     say(&format!("ties of {} kinds", told.len()));
 
     Ok(Map {
@@ -189,6 +191,32 @@ pub fn map(
         world_objects,
         kinds: seen,
     })
+}
+
+/// Drops the kinds from `few` on that nothing leads to.
+fn drop_unused(seen: &mut Vec<KindSeen>, few: usize) {
+    let mut now: BTreeMap<usize, usize> = BTreeMap::new();
+    let each = |seen: &mut Vec<KindSeen>, tell: &mut dyn FnMut(&mut usize)| {
+        for kind in seen {
+            let ties = kind.ties.iter_mut().map(|t| &mut t.to);
+            let fields = kind.fields.iter_mut().filter_map(|f| f.to.as_mut());
+            ties.chain(fields)
+                .filter(|to| **to >= few)
+                .for_each(&mut *tell);
+        }
+    };
+    each(seen, &mut |to| {
+        now.insert(*to, 0);
+    });
+    for (new, place) in (few..).zip(now.values_mut()) {
+        *place = new;
+    }
+    each(seen, &mut |to| *to = now[to]);
+    let mut k = 0;
+    seen.retain(|_| {
+        k += 1;
+        k <= few || now.contains_key(&(k - 1))
+    });
 }
 
 /// Kinds that many others are tied to or that are tied to many others, and whose members

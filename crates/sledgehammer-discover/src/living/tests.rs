@@ -26,6 +26,8 @@ const CHILD: u64 = PROGRAM + 0x200;
 const OWNER: u64 = PROGRAM + 0x280;
 const LOCK: u64 = PROGRAM + 0x300;
 const SIGN: u64 = PROGRAM + 0x380;
+/// The class of the player, who is one of a kind.
+const PLAYER: u64 = PROGRAM + 0x400;
 
 struct World {
     regions: Vec<Region>,
@@ -141,9 +143,12 @@ fn world(next_version: bool, moment: u32) -> World {
         walls.push(at);
     }
 
+    let player = b.make(0x40);
+    b.put(player, &PLAYER.to_le_bytes());
+
     let mut people = Vec::new();
     for i in 0..PEOPLE {
-        let at = b.make(0x60 + more as usize);
+        let at = b.make(0x68 + more as usize);
         people.push(at);
         let family: Vec<(u64, usize)> = if i < ADULTS {
             // Four children for each couple.
@@ -199,6 +204,19 @@ fn world(next_version: bool, moment: u32) -> World {
             })
             .collect();
         b.list(at + 0x48 + more, &things);
+        // Few feel something about somebody, and most of those about the player.
+        if b.dice.roll(8) == 0 {
+            let whom = if b.dice.roll(8) == 0 {
+                people[0]
+            } else {
+                player
+            };
+            let feeling = b.make(0x10);
+            let how = b.dice.roll(200) as i32 - 100;
+            b.put(feeling, &how.to_le_bytes());
+            b.put(feeling + 8, &whom.to_le_bytes());
+            b.put(at + 0x60 + more, &feeling.to_le_bytes());
+        }
         let home = houses[b.dice.roll(HOUSES)];
         for (offset, value) in [(0x28, home), (0x2c, spouse), (0x30, mood)] {
             b.put(at + offset + more, &value.to_le_bytes());
@@ -239,7 +257,7 @@ fn world(next_version: bool, moment: u32) -> World {
     };
     // Data that only the classes' tables of functions are in, and then the code.
     let mut program = vec![0; 0x2000];
-    let tables = [HOUSE, PARENT, CHILD, OWNER, LOCK, SIGN];
+    let tables = [HOUSE, PARENT, CHILD, OWNER, LOCK, SIGN, PLAYER];
     for (i, table) in tables.into_iter().enumerate() {
         for slot in 0..4 {
             let at = (table - PROGRAM) as usize + slot * 8;
@@ -272,7 +290,11 @@ fn look(next_version: bool) -> Map {
         moments: vec![0.0, 5.0, 10.0],
         ..About::default()
     };
-    let name = |table: u64| (table == HOUSE).then(|| "House".to_owned());
+    let name = |table: u64| match table {
+        HOUSE => Some("House".to_owned()),
+        PLAYER => Some("Player".to_owned()),
+        _ => None,
+    };
     map(&Looks::Copies(&moments), about, &name, &|_| {}).unwrap()
 }
 
@@ -299,7 +321,7 @@ fn a_world_that_runs_by_itself_shows_families_homes_and_moods() {
     let people = map.societies[0];
     let kind = &map.kinds[people];
     assert_eq!(kind.members, PEOPLE);
-    assert!((0x40..=0x68).contains(&kind.size), "{:#x}", kind.size);
+    assert!((0x40..=0x70).contains(&kind.size), "{:#x}", kind.size);
 
     assert_eq!(sort_at(&map, people, 0x2c, None), Some(Sort::Partner));
     assert_eq!(sort_at(&map, people, 0x10, Some(PARENT)), Some(Sort::Up));
@@ -327,6 +349,12 @@ fn a_world_that_runs_by_itself_shows_families_homes_and_moods() {
         };
         assert_eq!((rank.offset, rank.width, rank.range), (8, 1, (0.0, 3.0)));
     }
+    let is_player = |k: usize| map.kinds[k].name.as_deref() == Some("Player");
+    let feeling = kind.ties.iter().find(|t| is_player(t.to));
+    let feeling = feeling.expect("how people feel about the player");
+    assert_eq!((feeling.path[0].offset, feeling.path[1].offset), (0x60, 8));
+    assert_eq!((feeling.beside.len(), feeling.beside[0].offset), (1, 0));
+    assert!(feeling.beside[0].range.0 < -80.0, "{feeling:?}");
     let owner = map.kinds[home.to].ties.iter().find(|t| t.to == people);
     let owner = owner.expect("a house and who owns it");
     assert_eq!(
@@ -398,7 +426,11 @@ fn a_running_world_gives_the_same_map_as_copies_of_it() {
         base: PROGRAM,
         ..About::default()
     };
-    let name = |table: u64| (table == HOUSE).then(|| "House".to_owned());
+    let name = |table: u64| match table {
+        HOUSE => Some("House".to_owned()),
+        PLAYER => Some("Player".to_owned()),
+        _ => None,
+    };
     let mut live = map(&looks, about, &name, &|_| {}).unwrap();
     assert_eq!(live.moments.len(), 3);
     let copies = look(false);
@@ -424,7 +456,12 @@ fn people_are_found_again_in_the_next_version() {
         let moved = people.fields.iter().find(|f| f.from == from).unwrap();
         assert_eq!((moved.to, moved.same), (to, true), "+{from:#x}");
     }
-    let house = |map: &Map| map.kinds.iter().position(|k| k.name.is_some()).unwrap();
+    let house = |map: &Map| {
+        map.kinds
+            .iter()
+            .position(|k| k.name.as_deref() == Some("House"))
+            .unwrap()
+    };
     let home = find(house(&old));
     assert_eq!((home.to, home.by, home.sure), (house(&new), By::Name, true));
 }
@@ -432,7 +469,11 @@ fn people_are_found_again_in_the_next_version() {
 #[test]
 fn a_map_is_the_same_when_it_is_read_from_its_file() {
     let map = look(false);
-    let house = map.kinds.iter().find(|k| k.name.is_some()).unwrap();
+    let house = map
+        .kinds
+        .iter()
+        .find(|k| k.name.as_deref() == Some("House"))
+        .unwrap();
     let rent = house.fields.iter().find(|f| f.offset == 0x10).unwrap();
     assert_eq!(rent.role, Role::Decimal);
     let text = serde_json::to_string(&map).unwrap();
