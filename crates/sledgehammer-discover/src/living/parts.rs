@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::kinds::spread;
+use super::kinds::{percentile, spread};
 use super::memory::{Place, Rows};
 use super::ties::{different, keep, Found, Links, Step, Tie, Ties, FEWEST, LINK_SIZE};
 use super::values::{Field, Role};
@@ -19,6 +19,8 @@ const MOST_PARTS: usize = 64;
 const READ: usize = 20_000;
 /// Bytes of a record that are looked at for them.
 const RECORD: usize = 64;
+/// Bytes of a loose record that are looked at for somebody.
+const ROOM: u32 = 32;
 /// Numbers beside a tie.
 const MOST_BESIDE: usize = 8;
 
@@ -116,12 +118,21 @@ impl Ties<'_, '_> {
     }
 
     /// The ties of the loose parts of `records`.
-    pub(super) fn loose(&self, k: usize, records: &Links, path: &[Step], out: &mut Vec<Found>) {
+    /// Returns where the first part of each row is.
+    pub(super) fn loose(
+        &self,
+        k: usize,
+        records: &Links,
+        path: &[Step],
+        out: &mut Vec<Found>,
+    ) -> Vec<u32> {
+        let mut heads = Vec::new();
         let is_pointer = |f: &&Field| f.role == Role::Pointer;
         for field in self.values.fields[k].iter().filter(is_pointer) {
             let Some((next, parts)) = self.parts(records, field.offset) else {
                 continue;
             };
+            heads.push(field.offset);
             // These are parts themselves, and this is where the next one is.
             if next == field.offset {
                 continue;
@@ -147,33 +158,39 @@ impl Ties<'_, '_> {
                 keep(out, path.clone(), part, links);
             }
         }
+        heads
     }
 
     /// The ties of records whose pointers lead to things of several kinds: one owner is a
     /// person and the next one a guild, and people carry all sorts of things.
     pub(super) fn mixed(&self, k: usize, records: &Links, path: &[Step], out: &mut Vec<Found>) {
-        for field in &self.values.fields[k] {
-            if field.role != Role::Pointer {
-                continue;
-            }
-            // A small number with what is left of an address behind it leads somewhere at
-            // times.
-            let at = |r: &(u64, u64)| r.1 + u64::from(field.offset);
-            let mut words = self
-                .moment
-                .words_at(&records.iter().map(at).collect::<Vec<_>>());
-            words.retain(|&w| w != 0);
-            let live = words
-                .iter()
-                .filter(|&&w| self.moment.place(w).is_live() && w % 8 == 0);
-            if live.count() * 10 < words.len() * 9 {
-                continue;
-            }
-            let to = self.pointers(records, field);
+        let pointers = self.values.fields[k].iter();
+        let pointers = pointers.filter(|f| f.role == Role::Pointer);
+        let mut places: Vec<u32> = pointers.map(|f| f.offset).collect();
+        let kind = &self.kinds.kinds[k];
+        if kind.table.is_none() && kind.size > LINK_SIZE {
+            places.clear(); // a thing in its own right, or no size that is of use
+        }
+        // Small records of many sorts can look like one kind, and what they hold is only told
+        // by those that are reached on one way. Without an ID, whose they are says little.
+        let of_someone = path
+            .first()
+            .is_some_and(|s| !self.values.ids[s.kind].is_empty());
+        if of_someone && self.is_lost(k, records) {
+            places.extend((0..self.room(records)).step_by(8));
+            places.sort_unstable();
+            places.dedup();
+        }
+        // Without a list, all that is sure is that there is a small record.
+        if self.is_loose(k) && !path.iter().any(|s| s.list) {
+            places.retain(|&p| p < 16);
+        }
+        for offset in places {
+            let to = self.led_to(records, offset);
             let mut path = path.to_vec();
             path.push(Step {
                 kind: k,
-                offset: field.offset,
+                offset,
                 list: false,
                 next: None,
             });
@@ -185,16 +202,66 @@ impl Ties<'_, '_> {
         }
     }
 
+    /// Whether the members of a kind have neither a class nor an ID.
+    pub(super) fn is_loose(&self, k: usize) -> bool {
+        self.kinds.kinds[k].table.is_none() && self.values.ids[k].is_empty()
+    }
+
+    /// Whether loose records are lost among others of the same kind.
+    fn is_lost(&self, k: usize, records: &Links) -> bool {
+        let count = different(records.iter().map(|r| r.1));
+        self.is_loose(k) && count * 2 < self.kinds.kinds[k].members.len()
+    }
+
+    /// Bytes from the start of loose records that are their own for sure, by how close they
+    /// stand to each other.
+    fn room(&self, records: &Links) -> u32 {
+        let mut at: Vec<u64> = records.iter().map(|r| r.1).collect();
+        at.sort_unstable();
+        at.dedup();
+        let mut gaps: Vec<u64> = at.windows(2).map(|w| w[1] - w[0]).collect();
+        let gap = percentile(&mut gaps, 0.05).unwrap_or(16);
+        gap.clamp(8, u64::from(ROOM)) as u32
+    }
+
+    /// Where the pointers at `offset` of the records lead to, if that is what stands there.
+    fn led_to(&self, records: &Links, offset: u32) -> Links {
+        let at: Vec<u64> = records.iter().map(|r| r.1 + u64::from(offset)).collect();
+        let words = self.moment.words_at(&at);
+        let mut links: Links = records.iter().map(|r| r.0).zip(words).collect();
+        links.retain(|l| l.1 != 0);
+        let all = links.len();
+        // A small number with what is left of an address behind it leads somewhere at times.
+        links.retain(|l| self.moment.place(l.1).is_live() && l.1.is_multiple_of(8));
+        let known = links
+            .iter()
+            .filter(|l| self.kinds.of(l.1).is_some())
+            .count();
+        let ranks = links.iter().filter(|l| l.1 & 0xFF < 16).count();
+        let is_number =
+            different(links.iter().map(|l| l.1)) >= FEWEST && ranks * 10 >= links.len() * 9;
+        if links.len() * 10 < all * 9 || known * 2 < all || is_number {
+            links.clear();
+        }
+        links
+    }
+
     /// The numbers beside a tie, when it is told in records of its own.
     pub(super) fn beside(&self, k: usize, tie: &Tie) -> Vec<Beside> {
         let Some((last, way)) = tie.path.split_last() else {
             return Vec::new();
         };
-        if !tie.path.iter().any(|s| s.list) {
+        let is_listed = tie.path.iter().any(|s| s.list);
+        // Something without a class and an ID that leads to another thing can be the only
+        // entry of a list.
+        let is_loose = self.is_loose(last.kind);
+        let is_record = !way.is_empty() && is_loose;
+        if !is_listed && !is_record {
             return Vec::new();
         }
         // A large record is a thing in its own right, and its numbers are its own.
-        if !last.list && self.kinds.kinds[last.kind].size > LINK_SIZE {
+        let is_large = !last.list && self.kinds.kinds[last.kind].size > LINK_SIZE;
+        if is_large && !is_loose {
             return Vec::new();
         }
         let mut records = self.all(k);
@@ -214,7 +281,27 @@ impl Ties<'_, '_> {
                 None => return Vec::new(),
             }
         } else {
-            (self.kinds.kinds[last.kind].size, Some(last.offset))
+            if is_large && !self.is_lost(last.kind, &records) {
+                return Vec::new();
+            }
+            // Those that lead there: a sword has another count than an arrow.
+            let to = self.led_to(&records, last.offset);
+            let there: HashSet<u64> = (to.iter())
+                .filter(|l| self.kinds.of(l.1) == Some(tie.to))
+                .map(|l| l.1)
+                .collect();
+            if !there.is_empty() {
+                let at = |r: &(u64, u64)| r.1 + u64::from(last.offset);
+                let words = (self.moment).words_at(&records.iter().map(at).collect::<Vec<_>>());
+                let mut leads = words.iter().map(|w| there.contains(w));
+                records.retain(|_| leads.next() == Some(true));
+            }
+            let size = if is_loose {
+                self.room(&records).max(last.offset + 8) as usize
+            } else {
+                self.kinds.kinds[last.kind].size
+            };
+            (size, Some(last.offset))
         };
         let from = if last.list || self.kinds.kinds[last.kind].table.is_none() {
             0
@@ -222,7 +309,13 @@ impl Ties<'_, '_> {
             8
         };
         let at: Vec<u64> = spread(&records, READ).iter().map(|r| r.1).collect();
-        let size = size.min(RECORD) / 4 * 4;
+        // How large a record is that is in no list is not sure.
+        let near = if is_listed {
+            RECORD
+        } else {
+            (last.offset as usize + 8).next_multiple_of(16)
+        };
+        let size = size.min(RECORD).min(near) / 4 * 4;
         let rows = self.moment.gather(&at, size.next_multiple_of(8));
         let next = way.last().and_then(|s| s.next);
         let beside: Vec<Beside> = (from..size)
@@ -291,7 +384,9 @@ impl Ties<'_, '_> {
             let high = all.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             part(all.len(), 0.98).then_some((different, (low, high)))
         };
-        if self.is_upper_half(rows, &good, at) {
+        // Bytes that nobody set are mostly 0 behind a number of 4 bytes.
+        let filled = good.iter().filter(|&&i| rows.half(i, at) != 0).count();
+        if self.is_upper_half(rows, &good, at) || at % 8 == 4 && !part(filled, 0.05) {
             return None;
         }
         let (width, is_decimal, (distinct, range)) = if is_number {

@@ -3,7 +3,7 @@
 //
 // Where it looks: the folder `fake-claude` in its working directory (the run folder), or
 // the folder `FAKE_CLAUDE_DIR` names.
-// Invocation number N (counted by the `N.args` files already there) does this:
+// Invocation number N (from 0, the first without an `N.args` file) does this:
 //   * writes its arguments, one per line, to `N.args` and its stdin to `N.stdin`;
 //   * with `N.linger_ms`, starts a copy of itself that writes `N.lingerer_started`, waits
 //     that many milliseconds and then writes `N.lingered` (as node or an MCP server
@@ -63,13 +63,29 @@ pub fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| cwd.join("fake-claude"));
     fs::create_dir_all(&dir).expect("script folder");
-    let n = fs::read_dir(&dir)
+    let mut n = fs::read_dir(&dir)
         .expect("read script folder")
         .filter_map(Result::ok)
         .filter(|e| e.file_name().to_string_lossy().ends_with(".args"))
         .count();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    fs::write(dir.join(format!("{n}.args")), args.join("\n")).expect("write args");
+    // Two that start at the same time count the same. The one that makes the file first
+    // has the number, and the other takes the next.
+    let mut own = loop {
+        let path = dir.join(format!("{n}.args"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(file) => break file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => panic!("write args: {e}"),
+        }
+    };
+    own.write_all(args.join("\n").as_bytes())
+        .expect("write args");
+    drop(own);
     let mut stdin = String::new();
     let _ = std::io::stdin().read_to_string(&mut stdin);
     fs::write(dir.join(format!("{n}.stdin")), &stdin).expect("write stdin");

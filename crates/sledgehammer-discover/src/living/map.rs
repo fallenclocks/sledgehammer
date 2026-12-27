@@ -1,5 +1,6 @@
 //! The report (`sledgehammer.living-world/1`).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -158,19 +159,26 @@ pub fn map(
         seen[k].ties = ties;
     }
     societies.retain(|&k| is_someone(&seen[k]) && is_society(k, &seen[k].ties));
-    // A home tells who owns it, and a person does not always.
-    let mut more: Vec<usize> = (societies.iter())
-        .flat_map(|&k| seen[k].ties.iter().map(|t| t.to))
-        .filter(|k| told.binary_search(k).is_err())
-        .collect();
-    more.sort_unstable();
-    more.dedup();
+    // A home tells who owns it, and a person does not always. What many of the world are
+    // tied to is a part of it, such as the factions.
+    let mut led: BTreeMap<usize, usize> = BTreeMap::new();
+    for (from, weight) in [(&societies, 1000), (&world, 1), (&world_objects, 1)] {
+        for &k in from {
+            let to: BTreeSet<usize> = seen[k].ties.iter().map(|t| t.to).collect();
+            for to in to.into_iter().filter(|k| told.binary_search(k).is_err()) {
+                *led.entry(to).or_default() += weight;
+            }
+        }
+    }
+    let mut more: Vec<usize> = led.keys().copied().filter(|&k| led[&k] >= 2).collect();
+    more.sort_by_key(|&k| (!is_someone(&seen[k]), std::cmp::Reverse(led[&k])));
     more.truncate(TOLD);
     let found = in_parallel(more.len(), |i| ties.of(more[i]));
     for (&k, ties) in more.iter().zip(found) {
         seen[k].ties = ties;
     }
     told.append(&mut more);
+    drop_unused(&mut seen, kinds.few_from);
     say(&format!("ties of {} kinds", told.len()));
 
     Ok(Map {
@@ -189,6 +197,32 @@ pub fn map(
         world_objects,
         kinds: seen,
     })
+}
+
+/// Drops the kinds from `few` on that nothing leads to.
+fn drop_unused(seen: &mut Vec<KindSeen>, few: usize) {
+    let mut now: BTreeMap<usize, usize> = BTreeMap::new();
+    let each = |seen: &mut Vec<KindSeen>, tell: &mut dyn FnMut(&mut usize)| {
+        for kind in seen {
+            let ties = kind.ties.iter_mut().map(|t| &mut t.to);
+            let fields = kind.fields.iter_mut().filter_map(|f| f.to.as_mut());
+            ties.chain(fields)
+                .filter(|to| **to >= few)
+                .for_each(&mut *tell);
+        }
+    };
+    each(seen, &mut |to| {
+        now.insert(*to, 0);
+    });
+    for (new, place) in (few..).zip(now.values_mut()) {
+        *place = new;
+    }
+    each(seen, &mut |to| *to = now[to]);
+    let mut k = 0;
+    seen.retain(|_| {
+        k += 1;
+        k <= few || now.contains_key(&(k - 1))
+    });
 }
 
 /// Kinds that many others are tied to or that are tied to many others, and whose members

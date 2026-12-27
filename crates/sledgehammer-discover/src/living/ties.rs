@@ -120,7 +120,9 @@ pub struct Ties<'a, 's> {
 /// are too: a tree in which each has one parent and nothing else, a ring in which everyone
 /// has a next one, or a row in which each points at the next and at the previous one.
 pub(super) fn is_society(k: usize, ties: &[Tie]) -> bool {
-    let own = || ties.iter().filter(|t| t.to == k);
+    // The points of a path have the way to the next one and how far it is.
+    let is_way = |t: &Tie| t.beside.iter().filter(|b| b.decimal).count() >= 3;
+    let own = || ties.iter().filter(|t| t.to == k && !is_way(t));
     let up: Vec<&Tie> = own().filter(|t| t.sort == Sort::Up).collect();
     let in_row = |tie: &Tie| {
         let back = tie.reverse_of.and_then(|b| ties.get(b));
@@ -195,16 +197,43 @@ impl<'a, 's> Ties<'a, 's> {
     pub fn of(&self, k: usize) -> Vec<Tie> {
         let mut found = Vec::new();
         self.direct(k, &mut found);
-        // One step into a part of its own that each member has.
+        let heads = self.loose(k, &self.all(k), &[], &mut found);
+        // One step into a part of its own that each member has. It can be of several classes,
+        // such as what those near the player and those far away have.
         for field in &self.values.fields[k] {
-            let part = field.to.filter(|&to| {
-                field.role == Role::Pointer
-                    && to != k
-                    && field.share > 0.9
-                    && field.distinct as f64 >= 0.95 * field.filled.unwrap_or(0) as f64
-            });
-            if let Some(part) = part {
+            // Some lead to one of a kind, such as the player.
+            if field.role == Role::Pointer && field.share <= 0.5 {
                 let links = self.pointers(&self.all(k), field);
+                let count = links.len();
+                for (to, links) in self.by_kind(&links) {
+                    if to >= self.kinds.few_from && links.len() * 50 >= count {
+                        let step = Step {
+                            kind: k,
+                            offset: field.offset,
+                            list: false,
+                            next: None,
+                        };
+                        keep(&mut found, vec![step], to, links);
+                    }
+                }
+            }
+            let is_part = field.role == Role::Pointer
+                && field.distinct as f64 >= 0.95 * field.filled.unwrap_or(0) as f64
+                && !heads.contains(&field.offset);
+            if !is_part {
+                continue;
+            }
+            let links = self.pointers(&self.all(k), field);
+            let count = links.len();
+            for (part, links) in self.by_kind(&links) {
+                let is_most = field.to == Some(part) && field.share > 0.9;
+                // Something with an ID is a thing of its own.
+                let is_class = self.kinds.kinds[part].table.is_some()
+                    && self.values.ids[part].is_empty()
+                    && links.len() * 50 >= count;
+                if part == k || links.len() < FEWEST || !(is_most || is_class) {
+                    continue;
+                }
                 let step = Step {
                     kind: k,
                     offset: field.offset,
@@ -212,10 +241,12 @@ impl<'a, 's> Ties<'a, 's> {
                     next: None,
                 };
                 self.ends(part, &links, &[step], &mut found);
+                if self.is_loose(part) {
+                    self.mixed(part, &links, &[step], &mut found);
+                }
                 self.lists(part, &links, &[step], &mut found);
             }
         }
-        self.loose(k, &self.all(k), &[], &mut found);
         found.extend(self.both_ways(k));
         let mut ties = self.sort_out(k, found);
         for tie in &mut ties {
@@ -400,7 +431,8 @@ impl<'a, 's> Ties<'a, 's> {
                         self.ends(to, &links, &path, out);
                         // Something with an ID is no record of a tie.
                         let is_record = self.values.ids[to].is_empty();
-                        if is_record && self.kinds.kinds[to].size <= LINK_SIZE {
+                        let kind = &self.kinds.kinds[to];
+                        if is_record && (kind.table.is_none() || kind.size <= LINK_SIZE) {
                             self.mixed(to, &links, &path, out);
                         }
                         keep(out, path.clone(), to, links);

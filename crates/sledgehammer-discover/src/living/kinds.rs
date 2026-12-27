@@ -71,6 +71,9 @@ pub struct Kind {
 pub struct Kinds {
     /// Every kind. Ones that turned out to be a part of another are empty.
     pub kinds: Vec<Kind>,
+    /// From here on are classes with very few objects, such as the player. Many are
+    /// chance finds, so only those that others lead to count.
+    pub(super) few_from: usize,
     /// Objects with a table, by address.
     classed: Vec<(u64, u32)>,
     others: HashMap<u64, u32>,
@@ -271,11 +274,13 @@ impl Kinds {
         }
         let mut kinds = Self {
             kinds: Vec::new(),
+            few_from: 0,
             classed: Vec::new(),
             others: HashMap::new(),
             targets,
         };
-        kinds.add_classes(objects);
+        objects.sort_unstable();
+        kinds.add_classes(&objects, FEWEST..=MOST);
         say(&format!("{} classes of objects", kinds.kinds.len()));
         kinds.size_all();
 
@@ -306,6 +311,8 @@ impl Kinds {
         kinds.follow_all(moment);
         kinds.join_parts(moment);
         kinds.size_all();
+        kinds.few_from = kinds.kinds.len();
+        kinds.add_classes(&objects, 1..=FEWEST - 1);
         kinds
     }
 
@@ -347,10 +354,11 @@ impl Kinds {
         self.others.get(&address).map(|&k| k as usize)
     }
 
-    fn add_classes(&mut self, mut objects: Vec<(u64, u64)>) {
-        objects.sort_unstable();
+    /// Adds the classes with that many objects. `objects` has the table and address of each,
+    /// sorted.
+    fn add_classes(&mut self, objects: &[(u64, u64)], many: std::ops::RangeInclusive<usize>) {
         for group in objects.chunk_by(|a, b| a.0 == b.0) {
-            if !(FEWEST..=MOST).contains(&group.len()) {
+            if !many.contains(&group.len()) {
                 continue;
             }
             let k = self.kinds.len() as u32;
