@@ -181,6 +181,10 @@ impl Ties<'_, '_> {
             places.sort_unstable();
             places.dedup();
         }
+        // Without a list, all that is sure is that there is a small record.
+        if self.is_loose(k) && !path.iter().any(|s| s.list) {
+            places.retain(|&p| p < 16);
+        }
         for offset in places {
             let to = self.led_to(records, offset);
             let mut path = path.to_vec();
@@ -380,7 +384,9 @@ impl Ties<'_, '_> {
             let high = all.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             part(all.len(), 0.98).then_some((different, (low, high)))
         };
-        if self.is_upper_half(rows, &good, at) {
+        // Bytes that nobody set are mostly 0 behind a number of 4 bytes.
+        let filled = good.iter().filter(|&&i| rows.half(i, at) != 0).count();
+        if self.is_upper_half(rows, &good, at) || at % 8 == 4 && !part(filled, 0.05) {
             return None;
         }
         let (width, is_decimal, (distinct, range)) = if is_number {

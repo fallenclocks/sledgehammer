@@ -120,7 +120,9 @@ pub struct Ties<'a, 's> {
 /// are too: a tree in which each has one parent and nothing else, a ring in which everyone
 /// has a next one, or a row in which each points at the next and at the previous one.
 pub(super) fn is_society(k: usize, ties: &[Tie]) -> bool {
-    let own = || ties.iter().filter(|t| t.to == k);
+    // The points of a path have the way to the next one and how far it is.
+    let is_way = |t: &Tie| t.beside.iter().filter(|b| b.decimal).count() >= 3;
+    let own = || ties.iter().filter(|t| t.to == k && !is_way(t));
     let up: Vec<&Tie> = own().filter(|t| t.sort == Sort::Up).collect();
     let in_row = |tie: &Tie| {
         let back = tie.reverse_of.and_then(|b| ties.get(b));
@@ -225,7 +227,10 @@ impl<'a, 's> Ties<'a, 's> {
             let count = links.len();
             for (part, links) in self.by_kind(&links) {
                 let is_most = field.to == Some(part) && field.share > 0.9;
-                let is_class = self.kinds.kinds[part].table.is_some() && links.len() * 50 >= count;
+                // Something with an ID is a thing of its own.
+                let is_class = self.kinds.kinds[part].table.is_some()
+                    && self.values.ids[part].is_empty()
+                    && links.len() * 50 >= count;
                 if part == k || links.len() < FEWEST || !(is_most || is_class) {
                     continue;
                 }
