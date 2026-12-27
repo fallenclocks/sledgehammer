@@ -429,6 +429,24 @@ impl Carried {
             self.kinds.len(),
             self.kinds.len() + self.lost.len()
         );
+        // The labels had no say in what was found, so they can tell how much of it is right.
+        let labels = |m: &&KindMoved| {
+            let (one, other) = (&old.kinds[m.from].label, &new.kinds[m.to].label);
+            Some((one.as_ref()?, other.as_ref()?))
+        };
+        let looks = || self.kinds.iter().filter(|m| m.by == By::Looks);
+        for (which, sure) in [("sure", true), ("other", false)] {
+            let known = looks().filter(|m| m.sure == sure);
+            let known: Vec<_> = known.filter_map(|m| labels(&m)).collect();
+            if !known.is_empty() {
+                let same = known.iter().filter(|(a, b)| a == b).count();
+                let _ = writeln!(
+                    out,
+                    "{same} of {} {which} finds without a name have the same label in both",
+                    known.len()
+                );
+            }
+        }
         let told: Vec<usize> = (old
             .societies
             .iter()

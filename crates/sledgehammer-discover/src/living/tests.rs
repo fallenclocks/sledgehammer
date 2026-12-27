@@ -127,6 +127,9 @@ fn world(next_version: bool, moment: u32) -> World {
     let mut ids: Vec<u32> = (1..=PEOPLE as u32).collect();
     b.dice.shuffle(&mut ids);
 
+    // What the game itself knows about the class of houses.
+    let about = b.make(0x20);
+    b.put(about + 0x18, &0xABCD_u64.to_le_bytes());
     let (mut houses, mut walls) = (Vec::new(), Vec::new());
     for i in 0..HOUSES as u32 {
         let at = b.make(0x40);
@@ -139,6 +142,7 @@ fn world(next_version: bool, moment: u32) -> World {
         }
         b.put(at + 0x10, &rent.to_le_bytes());
         b.put(at + 0x18, &state.to_le_bytes());
+        b.put(at + 0x30, &about.to_le_bytes());
         houses.push(id);
         walls.push(at);
     }
@@ -288,6 +292,7 @@ fn look(next_version: bool) -> Map {
     let about = About {
         base: PROGRAM,
         moments: vec![0.0, 5.0, 10.0],
+        label: vec![0x30, 0x18],
         ..About::default()
     };
     let name = |table: u64| match table {
@@ -381,8 +386,11 @@ fn a_world_that_runs_by_itself_shows_families_homes_and_moods() {
         !counts.contains("House") && counts.contains("600 members"),
         "{counts}"
     );
+    let labels = |map: &Map| map.kinds.iter().filter(|k| k.label.is_some()).count();
+    let label = map.kinds[home.to].label.as_deref();
+    assert_eq!((label, labels(&map)), (Some("000000000000abcd"), 1));
     let bare = map.without_names();
-    assert!(bare.kinds.iter().all(|k| k.name.is_none()));
+    assert!(bare.kinds.iter().all(|k| k.name.is_none()) && labels(&bare) == 0);
 }
 
 /// The world while it runs. It gets to its next moment when time passes.
@@ -424,6 +432,7 @@ fn a_running_world_gives_the_same_map_as_copies_of_it() {
     };
     let about = About {
         base: PROGRAM,
+        label: vec![0x30, 0x18],
         ..About::default()
     };
     let name = |table: u64| match table {
@@ -440,7 +449,7 @@ fn a_running_world_gives_the_same_map_as_copies_of_it() {
 
 #[test]
 fn people_are_found_again_in_the_next_version() {
-    let (old, new) = (look(false), look(true));
+    let (mut old, new) = (look(false), look(true));
     let carried = carry(&old, &new);
     let find = |k: usize| carried.kinds.iter().find(|m| m.from == k).unwrap();
     let people = find(old.societies[0]);
@@ -464,6 +473,11 @@ fn people_are_found_again_in_the_next_version() {
     };
     let home = find(house(&old));
     assert_eq!((home.to, home.by, home.sure), (house(&new), By::Name, true));
+
+    let from = house(&old);
+    old.kinds[from].name = None;
+    let again = carry(&old, &new).summary(&old, &new);
+    assert!(again.contains("1 of 1 "), "{again}");
 }
 
 #[test]
