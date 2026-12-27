@@ -821,11 +821,16 @@ impl Reader<'_, '_> {
                 f64::from(as_signed(v))
             }
         };
-        let numbers = now.iter().map(|&v| as_number(v));
-        field.range = Some((
-            numbers.clone().fold(f64::INFINITY, f64::min),
-            numbers.fold(f64::NEG_INFINITY, f64::max),
-        ));
+        // A stray among decimals can be no number at all, which a report cannot hold.
+        let numbers: Vec<f64> = (now.iter().map(|&v| as_number(v)))
+            .filter(|x| !decimals || x.abs() < 1e8)
+            .collect();
+        if !numbers.is_empty() {
+            field.range = Some((
+                numbers.iter().copied().fold(f64::INFINITY, f64::min),
+                numbers.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            ));
+        }
         if matches!(field.role, Role::Number | Role::Decimal) {
             field.change = how(&over_time, &as_number);
         }

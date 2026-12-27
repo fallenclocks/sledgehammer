@@ -127,7 +127,10 @@ fn world(next_version: bool, moment: u32) -> World {
         let id = 70_000 + i * 37 + b.dice.roll(30) as u32;
         b.put(at, &HOUSE.to_le_bytes());
         b.put(at + 8, &id.to_le_bytes());
-        let (rent, state) = (b.dice.roll(900) as f32 * 1.5 + 1.0, b.dice.roll(4) as u32);
+        let (mut rent, state) = (b.dice.roll(900) as f32 * 1.5 + 1.0, b.dice.roll(4) as u32);
+        if i == 7 {
+            rent = f32::INFINITY; // nobody ever set it
+        }
         b.put(at + 0x10, &rent.to_le_bytes());
         b.put(at + 0x18, &state.to_le_bytes());
         houses.push(id);
@@ -338,6 +341,16 @@ fn people_are_found_again_in_the_next_version() {
     let house = |map: &Map| map.kinds.iter().position(|k| k.name.is_some()).unwrap();
     let home = find(house(&old));
     assert_eq!((home.to, home.by, home.sure), (house(&new), By::Name, true));
+}
+
+#[test]
+fn a_map_is_the_same_when_it_is_read_from_its_file() {
+    let map = look(false);
+    let house = map.kinds.iter().find(|k| k.name.is_some()).unwrap();
+    let rent = house.fields.iter().find(|f| f.offset == 0x10).unwrap();
+    assert_eq!(rent.role, Role::Decimal);
+    let text = serde_json::to_string(&map).unwrap();
+    assert_eq!(serde_json::from_str::<Map>(&text).unwrap(), map);
 }
 
 #[test]
