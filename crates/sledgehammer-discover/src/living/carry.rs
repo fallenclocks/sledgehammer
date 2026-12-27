@@ -146,13 +146,18 @@ pub fn carry(old: &Map, new: &Map) -> Carried {
     let kinds = in_parallel(pairs.len(), |i| {
         let (from, to) = pairs[i];
         let lead = leads.get(&from).copied();
+        let fields = align(&old.kinds[from].fields, &new.kinds[to].fields).1;
+        // An object looks much like the part of it that starts a little further on. Then
+        // the tables, which both start with, do not match each other.
+        let starts = old.kinds[from].table.is_none()
+            || fields.first().is_some_and(|f| (f.from, f.to) == (0, 0));
         KindMoved {
             from,
             to,
             by: if lead.is_some() { By::Looks } else { By::Name },
             lead: lead.unwrap_or(1.0),
-            sure: lead.is_none_or(|l| l >= SURE),
-            fields: align(&old.kinds[from].fields, &new.kinds[to].fields).1,
+            sure: lead.is_none_or(|l| l >= SURE && starts),
+            fields,
         }
     });
     let lost = (one.known.iter().copied())
@@ -197,7 +202,7 @@ fn candidates(old: &Map, new: &Map, k: usize, open: &[usize]) -> Vec<Candidate> 
             let other = &new.kinds[j];
             let (a, b) = (kind.fields.len(), other.fields.len());
             let apart = kind.size.abs_diff(other.size);
-            if kind.table.is_some() != other.table.is_some()
+            if home(kind) != home(other)
                 || a.abs_diff(b) > 3.max(a / 10)
                 || apart as f64 > (0.15 * kind.size as f64).max(32.0)
             {
@@ -226,6 +231,14 @@ fn candidates(old: &Map, new: &Map, k: usize, open: &[usize]) -> Vec<Candidate> 
         }
     }
     close
+}
+
+/// Whether a kind has a table, and whether that is in the program and not in a library. A
+/// class does not move from one to the other.
+fn home(kind: &KindSeen) -> Option<bool> {
+    /// No program is larger, and libraries are loaded farther away.
+    const LARGEST_PROGRAM: u64 = 2 << 30;
+    kind.table.map(|t| t < LARGEST_PROGRAM)
 }
 
 fn first(fields: &[Field]) -> &[Field] {
@@ -416,7 +429,14 @@ impl Carried {
             self.kinds.len(),
             self.kinds.len() + self.lost.len()
         );
-        let told: Vec<usize> = old.societies.iter().chain(&old.hubs).copied().collect();
+        let told: Vec<usize> = (old
+            .societies
+            .iter()
+            .chain(&old.world)
+            .chain(&old.world_objects)
+            .chain(&old.hubs))
+        .copied()
+        .collect();
         for k in told {
             let Some(moved) = self.kinds.iter().find(|m| m.from == k) else {
                 let _ = writeln!(out, "  {}: not found", old.call(k));

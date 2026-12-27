@@ -1,12 +1,14 @@
 //! A made-up world with families, homes and moods, in two versions of its program.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use sledgehammer_emu::frozen::{Region, Source};
 
 use super::carry::{carry, By};
 use super::map::{map, About, Map};
 use super::ties::Sort;
 use super::values::Role;
-use super::Moment;
+use super::{Looks, Moment};
 
 const PROGRAM: u64 = 0x1_4000_0000;
 const HEAP: u64 = 0x2_0000_0000;
@@ -119,16 +121,20 @@ fn world(next_version: bool, moment: u32) -> World {
     let mut ids: Vec<u32> = (1..=PEOPLE as u32).collect();
     b.dice.shuffle(&mut ids);
 
-    let mut houses: Vec<u32> = Vec::new();
+    let (mut houses, mut walls) = (Vec::new(), Vec::new());
     for i in 0..HOUSES as u32 {
         let at = b.make(0x40);
         let id = 70_000 + i * 37 + b.dice.roll(30) as u32;
         b.put(at, &HOUSE.to_le_bytes());
         b.put(at + 8, &id.to_le_bytes());
-        let (rent, state) = (b.dice.roll(900) as f32 * 1.5 + 1.0, b.dice.roll(4) as u32);
+        let (mut rent, state) = (b.dice.roll(900) as f32 * 1.5 + 1.0, b.dice.roll(4) as u32);
+        if i == 7 {
+            rent = f32::INFINITY; // nobody ever set it
+        }
         b.put(at + 0x10, &rent.to_le_bytes());
         b.put(at + 0x18, &state.to_le_bytes());
         houses.push(id);
+        walls.push(at);
     }
 
     let mut people = Vec::new();
@@ -162,6 +168,17 @@ fn world(next_version: bool, moment: u32) -> World {
             })
             .collect();
         b.list(at + 0x10 + more, &ties);
+        // Houses the person visits, one after the other: a house and where the next one is.
+        let mut pair = at + 0x38 + more;
+        for visit in 0..b.dice.roll(4) {
+            if visit > 0 {
+                let next = b.make(0x10);
+                b.put(pair + 8, &next.to_le_bytes());
+                pair = next;
+            }
+            let house = walls[b.dice.roll(HOUSES)];
+            b.put(pair, &house.to_le_bytes());
+        }
         let home = houses[b.dice.roll(HOUSES)];
         for (offset, value) in [(0x28, home), (0x2c, spouse), (0x30, mood)] {
             b.put(at + offset + more, &value.to_le_bytes());
@@ -214,7 +231,7 @@ fn look(next_version: bool) -> Map {
         ..About::default()
     };
     let name = |table: u64| (table == HOUSE).then(|| "House".to_owned());
-    map(&moments, about, &name, &|_| {}).unwrap()
+    map(&Looks::Copies(&moments), about, &name, &|_| {}).unwrap()
 }
 
 /// The sort of the ties to people that are read at `offset`, with a record's table if it is
@@ -248,6 +265,9 @@ fn a_world_that_runs_by_itself_shows_families_homes_and_moods() {
     let home = kind.ties.iter().find(|t| t.path[0].offset == 0x28).unwrap();
     assert_eq!(home.sort, Sort::BelongsTo);
     assert_eq!(map.kinds[home.to].name.as_deref(), Some("House"));
+    let visits = kind.ties.iter().find(|t| t.path[0].offset == 0x38).unwrap();
+    assert_eq!((visits.to, visits.sort), (home.to, Sort::Several));
+    assert!((1.8..2.1).contains(&visits.each), "{visits:?}");
 
     let at = |offset| kind.fields.iter().find(|f| f.offset == offset).unwrap();
     assert_eq!(at(0).role, Role::Id);
@@ -264,6 +284,55 @@ fn a_world_that_runs_by_itself_shows_families_homes_and_moods() {
     );
     let bare = map.without_names();
     assert!(bare.kinds.iter().all(|k| k.name.is_none()));
+}
+
+/// The world while it runs. It gets to its next moment when time passes.
+struct Running {
+    moments: Vec<World>,
+    now: AtomicUsize,
+}
+
+impl Source for Running {
+    fn regions(&self) -> &[Region] {
+        &self.moments[0].regions
+    }
+
+    fn read(&self, address: u64, into: &mut [u8]) -> bool {
+        self.moments[self.now.load(Ordering::Relaxed)].read(address, into)
+    }
+
+    fn modules(&self) -> &[u64] {
+        &[]
+    }
+
+    fn thread(&self) -> u64 {
+        0
+    }
+}
+
+#[test]
+fn a_running_world_gives_the_same_map_as_copies_of_it() {
+    let game = Running {
+        moments: (0..3).map(|m| world(false, m)).collect(),
+        now: AtomicUsize::new(0),
+    };
+    let looks = Looks::Running {
+        game: &Moment::with_images(&game, &[(PROGRAM, PROGRAM + 0x2000)]),
+        times: 3,
+        wait: &|| {
+            game.now.fetch_add(1, Ordering::Relaxed);
+        },
+    };
+    let about = About {
+        base: PROGRAM,
+        ..About::default()
+    };
+    let name = |table: u64| (table == HOUSE).then(|| "House".to_owned());
+    let mut live = map(&looks, about, &name, &|_| {}).unwrap();
+    assert_eq!(live.moments.len(), 3);
+    let copies = look(false);
+    live.moments.clone_from(&copies.moments);
+    assert_eq!(live, copies);
 }
 
 #[test]
@@ -287,6 +356,16 @@ fn people_are_found_again_in_the_next_version() {
     let house = |map: &Map| map.kinds.iter().position(|k| k.name.is_some()).unwrap();
     let home = find(house(&old));
     assert_eq!((home.to, home.by, home.sure), (house(&new), By::Name, true));
+}
+
+#[test]
+fn a_map_is_the_same_when_it_is_read_from_its_file() {
+    let map = look(false);
+    let house = map.kinds.iter().find(|k| k.name.is_some()).unwrap();
+    let rent = house.fields.iter().find(|f| f.offset == 0x10).unwrap();
+    assert_eq!(rent.role, Role::Decimal);
+    let text = serde_json::to_string(&map).unwrap();
+    assert_eq!(serde_json::from_str::<Map>(&text).unwrap(), map);
 }
 
 #[test]

@@ -218,6 +218,37 @@ fn gcd(a: u64, b: u64) -> u64 {
     }
 }
 
+/// The largest number that nearly all of `lengths` are a multiple of. Strays among many
+/// members have something else where the others have a list, and one odd length would spoil
+/// a divisor of all.
+fn common_step(lengths: &[u64]) -> u64 {
+    let strays = lengths.len() / 100;
+    if strays == 0 {
+        return lengths.iter().fold(0, |g, &l| gcd(g, l));
+    }
+    let fits = |step: u64| lengths.iter().filter(|l| !l.is_multiple_of(step)).count() <= strays;
+    // It divides every length that is no stray.
+    let one = |length: u64| {
+        let (mut left, mut step, mut prime) = (length, 1, 2);
+        while left > 1 {
+            if prime * prime > left {
+                prime = left;
+            }
+            let mut power = 1;
+            while left.is_multiple_of(prime) {
+                left /= prime;
+                if fits(power * prime) {
+                    power *= prime;
+                }
+            }
+            step *= power;
+            prime += 1;
+        }
+        step
+    };
+    spread(lengths, 5).into_iter().map(one).max().unwrap_or(0)
+}
+
 impl Kinds {
     /// Finds the kinds in one moment.
     #[must_use]
@@ -670,14 +701,17 @@ impl Kinds {
             .collect();
         starts.sort_unstable();
         let inside = in_parallel(self.kinds.len(), |k| self.owner_around(k, &starts));
-        for (kind, inside) in self.kinds.iter_mut().zip(inside) {
-            kind.inside = inside;
+        let sizes: Vec<usize> = self.kinds.iter().map(|k| k.size).collect();
+        for (k, kind) in self.kinds.iter_mut().enumerate() {
+            let owner = inside[k].map(|i| i.0).filter(|_| !is_around(&inside, k));
+            // Nothing is inside of something smaller.
+            kind.inside = owner.filter(|&o| sizes[o] >= kind.size);
         }
     }
 
     /// The kind whose members have these inside, at a few fixed places. `starts` has every
     /// member of every kind.
-    fn owner_around(&self, k: usize, starts: &[(u64, u32)]) -> Option<usize> {
+    fn owner_around(&self, k: usize, starts: &[(u64, u32)]) -> Option<(usize, u64)> {
         let kind = &self.kinds[k];
         if kind.members.is_empty() || kind.side_by_side {
             return None;
@@ -692,9 +726,28 @@ impl Kinds {
                 }
             }
         }
-        let ((owner, _), n) = around.into_iter().max_by_key(|&(_, n)| n)?;
-        (n * 10 >= sample.len() * 9).then_some(owner as usize)
+        let ((owner, at), n) = around.into_iter().max_by_key(|&(_, n)| n)?;
+        (n * 10 >= sample.len() * 9).then_some((owner as usize, at))
     }
+}
+
+/// Whether kind `k` is around the kind that it seems to be inside of. Where objects stand in
+/// a row, the start of one is at a fixed distance from the parts of the one before it.
+/// `inside` has for each kind the one around it and how far in it is.
+fn is_around(inside: &[Option<(usize, u64)>], k: usize) -> bool {
+    let mut farthest = (0, k);
+    let mut at = k;
+    for _ in 0..inside.len() {
+        let Some((owner, distance)) = inside[at] else {
+            return false;
+        };
+        farthest = farthest.max((distance, at));
+        at = owner;
+        if at == k {
+            return farthest.1 == k;
+        }
+    }
+    false
 }
 
 /// How a program keeps a list in an object.
@@ -706,6 +759,8 @@ pub enum ListForm {
     Count,
     /// First, room, number.
     RoomCount,
+    /// The first element, and where the next pair of these two is: a chain.
+    Chain,
 }
 
 /// A list that every member of a kind has at the same place.
@@ -817,7 +872,8 @@ impl List {
                 filled: spans.len(),
             };
             if form == ListForm::Ends {
-                list.step = spans.iter().fold(0, |g, s| gcd(g, s.1)) as usize;
+                let lengths: Vec<u64> = spans.iter().map(|s| s.1).collect();
+                list.step = common_step(&lengths) as usize;
             } else if spans.iter().all(|s| s.1 == 1) && fits < 30 {
                 continue; // a pointer with two small numbers behind it
             }
@@ -831,7 +887,63 @@ impl List {
             }
             return Some(list);
         }
-        None
+        Self::chain(moment, rows, at)
+    }
+
+    /// A chain at `at`: a pointer to an element, and one to the next such pair.
+    fn chain(moment: &Moment<'_>, rows: &Rows, at: usize) -> Option<Self> {
+        if !at.is_multiple_of(8) || at + 16 > rows.size() {
+            return None;
+        }
+        let object = |w: u64| w == 0 || moment.is_object(w);
+        let fits = |i: usize| {
+            let (one, next) = (rows.word(i, at), rows.word(i, at + 8));
+            object(one) && object(next) && (one != 0 || next == 0)
+        };
+        let all: Vec<usize> = (0..rows.len()).filter(|&i| rows.read[i]).collect();
+        let part =
+            |of: &[usize]| of.iter().filter(|&&i| fits(i)).count() as f64 / of.len().max(1) as f64;
+        if part(&spread(&all, 60)) < 0.5 || part(&all) < FITS {
+            return None;
+        }
+        let good = || all.iter().copied().filter(|&i| fits(i));
+        let filled = good().filter(|&i| rows.word(i, at) != 0).count();
+        let heads: Vec<usize> = good().filter(|&i| rows.word(i, at + 8) != 0).collect();
+        // Every chain has pairs of its own.
+        let mut next: Vec<u64> = heads.iter().map(|&i| rows.word(i, at + 8)).collect();
+        next.sort_unstable();
+        next.dedup();
+        if heads.len() < 3 || next.len() * 10 < heads.len() * 9 {
+            return None;
+        }
+        let some = spread(&heads, 200);
+        let pairs = Pairs::walk(moment, rows, &some, at, 256);
+        let long = pairs.found.iter().filter(|p| p.2 > 1).count();
+        if long < 3 || pairs.broken * 20 > some.len() {
+            return None;
+        }
+        // The first elements and the later ones are the same sort of thing.
+        let first: Vec<u64> = some.iter().map(|&i| rows.word(i, at)).collect();
+        let places: Vec<u64> = pairs.found.iter().map(|p| p.1).collect();
+        let later = spread(&moment.words_at(&places), 400);
+        let tables = |things: &[u64]| -> Vec<u64> {
+            let mut tables = moment.words_at(things);
+            tables.retain(|&t| matches!(moment.place(t), Place::Fixed | Place::Data));
+            tables
+        };
+        let (one, other) = (tables(&first), tables(&later));
+        let known = other.iter().filter(|t| one.contains(t)).count();
+        let look = |things: &[u64]| Outline::new(moment, &moment.gather(things, 32), 0.9);
+        let alike = known * 2 >= other.len()
+            && (one.len() * 2 > first.len()) == (other.len() * 2 > later.len())
+            && !look(&first).is_unlike(&look(&later));
+        alike.then_some(Self {
+            at,
+            form: ListForm::Chain,
+            pointers: true,
+            step: 8,
+            filled,
+        })
     }
 
     fn holds_pointers(&self, moment: &Moment<'_>, spans: &[(u64, u64)]) -> bool {
@@ -865,6 +977,16 @@ impl List {
         if self.step == 0 {
             return out;
         }
+        if self.form == ListForm::Chain {
+            let filled = |&i: &usize| rows.read[i] && rows.word(i, self.at) != 0;
+            let all: Vec<usize> = (0..rows.len()).filter(filled).collect();
+            let start = |&i: &usize| (i, rows.starts[i] + self.at as u64);
+            out.extend(all.iter().map(start));
+            let pairs = Pairs::walk(moment, rows, &all, self.at, ELEMENTS);
+            out.extend(pairs.found.into_iter().map(|p| (p.0, p.1)));
+            out.sort_by_key(|e| e.0);
+            return out;
+        }
         for i in (0..rows.len()).filter(|&i| rows.read[i]) {
             if let Ok(Some((first, n))) = Self::span(moment, rows, i, self.at, self.form) {
                 let count = if self.form == ListForm::Ends {
@@ -894,6 +1016,57 @@ impl List {
         at.sort_unstable();
         at.dedup();
         (at, !self.pointers)
+    }
+}
+
+/// The pairs of chains, behind the first one of each.
+struct Pairs {
+    /// Row, address and how far from the first, which counts from 1.
+    found: Vec<(usize, u64, usize)>,
+    /// Chains with something else in them, or without an end.
+    broken: usize,
+}
+
+impl Pairs {
+    /// Goes along the chains that `chosen` rows have at `at`, up to `most` pairs each.
+    fn walk(moment: &Moment<'_>, rows: &Rows, chosen: &[usize], at: usize, most: usize) -> Self {
+        let mut pairs = Self {
+            found: Vec::new(),
+            broken: 0,
+        };
+        // Row, the pair before, this one.
+        let mut now: Vec<(usize, u64, u64)> = chosen
+            .iter()
+            .map(|&i| (i, rows.starts[i] + at as u64, rows.word(i, at + 8)))
+            .filter(|p| moment.is_object(p.2))
+            .collect();
+        for far in 1..=most {
+            if now.is_empty() {
+                return pairs;
+            }
+            let places: Vec<u64> = now.iter().map(|p| p.2).collect();
+            let read = moment.gather(&places, 16);
+            let mut next = Vec::new();
+            for (n, &(row, before, this)) in now.iter().enumerate() {
+                let (one, other) = (read.word(n, 0), read.word(n, 8));
+                let first = rows.starts[row] + at as u64;
+                let good = moment.is_object(one)
+                    && one != before
+                    && (other == 0 || moment.is_object(other))
+                    && ![this, before, first].contains(&other);
+                if !good {
+                    pairs.broken += 1;
+                    continue;
+                }
+                pairs.found.push((row, this, far));
+                if other != 0 {
+                    next.push((row, this, other));
+                }
+            }
+            now = next;
+        }
+        pairs.broken += now.len();
+        pairs
     }
 }
 
@@ -1052,5 +1225,33 @@ impl Shape {
             both += usize::from(points(a, i) && points(b, i));
         }
         both >= 2 && 10 * both >= 6 * mine.min(theirs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{common_step, is_around};
+
+    #[test]
+    fn an_object_is_not_inside_of_its_own_part() {
+        // Kind 0 has 1 inside of it, which has 2; the next object starts 0x80 behind the part.
+        let inside = [
+            Some((2, 0x80)),
+            Some((0, 0x10)),
+            Some((1, 0x20)),
+            Some((0, 8)),
+        ];
+        let around: Vec<bool> = (0..4).map(|k| is_around(&inside, k)).collect();
+        assert_eq!(around, [true, false, false, false]);
+    }
+
+    #[test]
+    fn a_few_strays_do_not_change_the_size_of_an_element() {
+        let mut lengths: Vec<u64> = (1..=600).map(|i| i % 9 * 0x1a8 + 0x1a8).collect();
+        assert_eq!(common_step(&lengths), 0x1a8);
+        lengths[0] = 34;
+        lengths[300] = 7;
+        assert_eq!(common_step(&lengths), 0x1a8);
+        assert_eq!(common_step(&[48, 72, 24, 8]), 8);
     }
 }
