@@ -398,6 +398,11 @@ impl<'a, 's> Ties<'a, 's> {
                 for (to, links) in self.by_kind(&elements) {
                     if links.len() >= FEWEST {
                         self.ends(to, &links, &path, out);
+                        // Something with an ID is no record of a tie.
+                        let is_record = self.values.ids[to].is_empty();
+                        if is_record && self.kinds.kinds[to].size <= LINK_SIZE {
+                            self.mixed(to, &links, &path, out);
+                        }
                         keep(out, path.clone(), to, links);
                     }
                 }

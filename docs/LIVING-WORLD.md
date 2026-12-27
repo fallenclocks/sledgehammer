@@ -114,7 +114,7 @@ People were found again, as sure, both times.
 
 ## Limits
 
-- **One commercial game has been tried.** Oblivion Remastered, 6 to 9 GB in use: about a minute and 1.3 to 2 GB for the tool, in `live`, as Windows made no copy. The records of people are in the first quarter of the list of the world, with all their factions, schedules and spells, their race and class. The list was made with a map of this game at hand. Points 7 and 8 above were built after that and have not been tried on this game.
+- **One commercial game has been tried.** Oblivion Remastered, 6 to 9 GB in use: about a minute and 1.3 to 2 GB for the tool, in `live`, as Windows made no copy. The records of people are in the first quarter of the list of the world, with all their factions, schedules and spells, their race and class. The list was made with a map of this game at hand. All but 3 of 2,237 owners of houses and things were told, and the opinions of factions on each other. Ranks in a faction and what people carry were missing; the rules for those were made after that and have not been tried on this game.
 - **Matching between two starts of that game,** without names: about 98 to 99 of 100 sure matches that could be checked were right. A third of the classes were not matched. No patch has been tried.
 - **Linked lists** are read as lists when each entry is a pointer to the thing and one to the next entry. Chains that run through the things themselves are not followed.
 - **It finds structure, not meaning.** "Married" is a guess that a person makes from "one each, and it points back".

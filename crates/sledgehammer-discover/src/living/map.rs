@@ -465,6 +465,25 @@ impl Map {
         let kind = self.kinds.get(k).ok_or("the map has no such kind")?;
         let mut out = String::new();
         self.describe(k, false, &mut out);
+        // A person's home can be told by the house alone.
+        let mut from = (self.kinds.iter().enumerate())
+            .filter(|(other, _)| *other != k)
+            .flat_map(|(other, seen)| seen.ties.iter().map(move |t| (other, t)))
+            .filter(|(_, t)| t.to == k)
+            .peekable();
+        if from.peek().is_some() {
+            out.push_str("  Tied to it:\n");
+        }
+        for (other, tie) in from {
+            let _ = writeln!(out, "    {}: {}", self.call(other), self.tie(tie));
+        }
+        if !kind.ties.is_empty() {
+            out.push_str("  Ties:\n");
+            for tie in &kind.ties {
+                let _ = writeln!(out, "    {}", self.tie(tie));
+            }
+        }
+        out.push_str("  Values:\n");
         for f in &kind.fields {
             let _ = write!(out, "  +{:#05x} {}", f.offset, role(f.role));
             if let Some(to) = f.to {
@@ -491,24 +510,6 @@ impl Map {
                 let _ = write!(out, ", {:?}", f.texts);
             }
             out.push('\n');
-        }
-        if !kind.ties.is_empty() {
-            out.push_str("  Ties:\n");
-            for tie in &kind.ties {
-                let _ = writeln!(out, "    {}", self.tie(tie));
-            }
-        }
-        // A person's home can be told by the house alone.
-        let mut from = (self.kinds.iter().enumerate())
-            .filter(|(other, _)| *other != k)
-            .flat_map(|(other, seen)| seen.ties.iter().map(move |t| (other, t)))
-            .filter(|(_, t)| t.to == k)
-            .peekable();
-        if from.peek().is_some() {
-            out.push_str("  Tied to it:\n");
-        }
-        for (other, tie) in from {
-            let _ = writeln!(out, "    {}: {}", self.call(other), self.tie(tie));
         }
         Ok(out)
     }

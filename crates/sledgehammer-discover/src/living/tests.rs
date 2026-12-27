@@ -143,7 +143,7 @@ fn world(next_version: bool, moment: u32) -> World {
 
     let mut people = Vec::new();
     for i in 0..PEOPLE {
-        let at = b.make(0x58 + more as usize);
+        let at = b.make(0x60 + more as usize);
         people.push(at);
         let family: Vec<(u64, usize)> = if i < ADULTS {
             // Four children for each couple.
@@ -185,6 +185,20 @@ fn world(next_version: bool, moment: u32) -> World {
             let house = walls[b.dice.roll(HOUSES)];
             b.put(pair, &house.to_le_bytes());
         }
+        // Things the person has: a house or a parent's tie, and a rank in one byte with
+        // what is left of an address behind it.
+        let things: Vec<u64> = (0..b.dice.roll(3))
+            .map(|_| {
+                let house = walls[b.dice.roll(HOUSES)];
+                let thing = if b.dice.roll(3) == 0 { ties[0] } else { house };
+                let rank = b.dice.roll(4) as u64;
+                let record = b.make(0x10);
+                b.put(record, &thing.to_le_bytes());
+                b.put(record + 8, &((house & !0xFF) | rank).to_le_bytes());
+                record
+            })
+            .collect();
+        b.list(at + 0x48 + more, &things);
         let home = houses[b.dice.roll(HOUSES)];
         for (offset, value) in [(0x28, home), (0x2c, spouse), (0x30, mood)] {
             b.put(at + offset + more, &value.to_le_bytes());
@@ -285,7 +299,7 @@ fn a_world_that_runs_by_itself_shows_families_homes_and_moods() {
     let people = map.societies[0];
     let kind = &map.kinds[people];
     assert_eq!(kind.members, PEOPLE);
-    assert!((0x40..=0x60).contains(&kind.size), "{:#x}", kind.size);
+    assert!((0x40..=0x68).contains(&kind.size), "{:#x}", kind.size);
 
     assert_eq!(sort_at(&map, people, 0x2c, None), Some(Sort::Partner));
     assert_eq!(sort_at(&map, people, 0x10, Some(PARENT)), Some(Sort::Up));
@@ -300,6 +314,19 @@ fn a_world_that_runs_by_itself_shows_families_homes_and_moods() {
     let parent = kind.ties.iter().find(|t| t.sort == Sort::Up).unwrap();
     let strength = parent.beside.iter().find(|b| b.offset == 12).unwrap();
     assert_eq!(strength.range, (-40.0, 49.0));
+    let has: Vec<_> = (kind.ties.iter())
+        .filter(|t| t.path[0].offset == 0x48 && t.path.len() == 2)
+        .collect();
+    assert!(
+        has.len() > 1 && has.iter().any(|t| t.to == home.to),
+        "{has:?}"
+    );
+    for tie in has {
+        let [rank] = tie.beside[..] else {
+            panic!("{tie:?}")
+        };
+        assert_eq!((rank.offset, rank.width, rank.range), (8, 1, (0.0, 3.0)));
+    }
     let owner = map.kinds[home.to].ties.iter().find(|t| t.to == people);
     let owner = owner.expect("a house and who owns it");
     assert_eq!(

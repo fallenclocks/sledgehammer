@@ -19,6 +19,8 @@ const MOST_PARTS: usize = 64;
 const READ: usize = 20_000;
 /// Bytes of a record that are looked at for them.
 const RECORD: usize = 64;
+/// Numbers beside a tie.
+const MOST_BESIDE: usize = 8;
 
 /// A number that a record has beside a tie: a rank, how strong the tie is.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -120,6 +122,10 @@ impl Ties<'_, '_> {
             let Some((next, parts)) = self.parts(records, field.offset) else {
                 continue;
             };
+            // These are parts themselves, and this is where the next one is.
+            if next == field.offset {
+                continue;
+            }
             let mut path = path.to_vec();
             path.push(Step {
                 kind: k,
@@ -133,27 +139,48 @@ impl Ties<'_, '_> {
                 }
                 let mut found = Vec::new();
                 self.ends(part, &links, &path, &mut found);
-                // One owner can be a person and the next one a guild.
-                for f in self.values.fields[part].iter().filter(is_pointer) {
-                    let to = self.pointers(&links, f);
-                    let count = to.len();
-                    let step = Step {
-                        kind: part,
-                        offset: f.offset,
-                        list: false,
-                        next: None,
-                    };
-                    let mut path = path.clone();
-                    path.push(step);
-                    for (to, links) in self.by_kind(&to) {
-                        if links.len() * 10 >= count {
-                            keep(&mut found, path.clone(), to, links);
-                        }
-                    }
-                }
-                found.retain(|f| f.path.last().is_none_or(|s| s.offset != next));
+                self.mixed(part, &links, &path, &mut found);
+                // What stands in front of the next one is a number.
+                let is_tie = |s: &Step| s.offset != next && (next != 16 || s.offset > 8);
+                found.retain(|f| f.path.last().is_none_or(is_tie));
                 out.append(&mut found);
                 keep(out, path.clone(), part, links);
+            }
+        }
+    }
+
+    /// The ties of records whose pointers lead to things of several kinds: one owner is a
+    /// person and the next one a guild, and people carry all sorts of things.
+    pub(super) fn mixed(&self, k: usize, records: &Links, path: &[Step], out: &mut Vec<Found>) {
+        for field in &self.values.fields[k] {
+            if field.role != Role::Pointer {
+                continue;
+            }
+            // A small number with what is left of an address behind it leads somewhere at
+            // times.
+            let at = |r: &(u64, u64)| r.1 + u64::from(field.offset);
+            let mut words = self
+                .moment
+                .words_at(&records.iter().map(at).collect::<Vec<_>>());
+            words.retain(|&w| w != 0);
+            let live = words
+                .iter()
+                .filter(|&&w| self.moment.place(w).is_live() && w % 8 == 0);
+            if live.count() * 10 < words.len() * 9 {
+                continue;
+            }
+            let to = self.pointers(records, field);
+            let mut path = path.to_vec();
+            path.push(Step {
+                kind: k,
+                offset: field.offset,
+                list: false,
+                next: None,
+            });
+            for (kind, links) in self.by_kind(&to) {
+                if links.len() * 50 >= to.len() {
+                    keep(out, path.clone(), kind, links);
+                }
             }
         }
     }
@@ -198,7 +225,7 @@ impl Ties<'_, '_> {
         let size = size.min(RECORD) / 4 * 4;
         let rows = self.moment.gather(&at, size.next_multiple_of(8));
         let next = way.last().and_then(|s| s.next);
-        (from..size)
+        let beside: Vec<Beside> = (from..size)
             .step_by(4)
             .take_while(|&at| !is_heap_header(&rows, at))
             .filter(|&at| {
@@ -214,7 +241,12 @@ impl Ties<'_, '_> {
                 };
                 (!is_the_tie).then_some(number)
             })
-            .collect()
+            .collect();
+        // With that many it is a thing of its own, such as a face.
+        if beside.len() > MOST_BESIDE {
+            return Vec::new();
+        }
+        beside
     }
 
     /// The records at the other end of a step.
@@ -250,6 +282,8 @@ impl Ties<'_, '_> {
         let whole = |i: &usize| f64::from(rows.half(*i, at).cast_signed());
         let decimal = |i: &usize| f64::from(f32::from_bits(rows.half(*i, at)));
         let small = |i: &usize| f64::from(rows.row(*i)[at].cast_signed());
+        // An address ends in a multiple of 8, and a byte in front of its rest does not have to.
+        let is_odd = |i: &&usize| !rows.row(**i)[at].is_multiple_of(8);
         let tell = |value: &dyn Fn(&usize) -> f64, fits: &dyn Fn(f64) -> bool| {
             let all: Vec<f64> = good.iter().map(value).filter(|&v| fits(v)).collect();
             let different = different(all.iter().map(|v| v.to_bits()));
@@ -257,6 +291,9 @@ impl Ties<'_, '_> {
             let high = all.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             part(all.len(), 0.98).then_some((different, (low, high)))
         };
+        if self.is_upper_half(rows, &good, at) {
+            return None;
+        }
         let (width, is_decimal, (distinct, range)) = if is_number {
             if let Some(found) = tell(&whole, &|v| v.abs() <= 1e6) {
                 (4, false, found)
@@ -264,7 +301,7 @@ impl Ties<'_, '_> {
                 let fits = |v: f64| v == 0.0 || (1e-4..1e7).contains(&v.abs());
                 (4, true, tell(&decimal, &fits)?)
             }
-        } else if at.is_multiple_of(8) && !part(self.objects(rows, &good, at), 0.5) {
+        } else if at.is_multiple_of(8) && good.iter().filter(|i| is_odd(i)).count() >= 3 {
             let found = tell(&small, &|v| (-1.0..=100.0).contains(&v))?;
             (1, false, found)
         } else {
@@ -279,9 +316,18 @@ impl Ties<'_, '_> {
         })
     }
 
-    fn objects(&self, rows: &Rows, good: &[usize], at: usize) -> usize {
-        let is_object = |i: &&usize| self.moment.is_object(rows.word(**i, at));
-        good.iter().filter(is_object).count()
+    /// Whether the numbers are what is left of addresses: the upper half of one, or 0.
+    fn is_upper_half(&self, rows: &Rows, good: &[usize], at: usize) -> bool {
+        if at % 8 != 4 {
+            return false;
+        }
+        let mut all: Vec<u64> = good.iter().map(|&i| u64::from(rows.half(i, at))).collect();
+        all.retain(|&v| v != 0);
+        let is_upper = |v: &&u64| {
+            let regions = self.moment.live().iter();
+            **v > 15 && { regions }.any(|r| (r.start >> 32..=(r.start + r.len) >> 32).contains(*v))
+        };
+        !all.is_empty() && all.iter().filter(is_upper).count() * 20 >= all.len() * 19
     }
 }
 
