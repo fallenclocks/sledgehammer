@@ -21,6 +21,7 @@ pub mod carry;
 pub mod kinds;
 pub mod map;
 pub mod memory;
+pub mod parts;
 #[cfg(test)]
 mod tests;
 pub mod ties;

@@ -22,6 +22,10 @@ const HOUSES: usize = 90;
 const HOUSE: u64 = PROGRAM + 0x100;
 const PARENT: u64 = PROGRAM + 0x180;
 const CHILD: u64 = PROGRAM + 0x200;
+/// Loose parts that a house can have.
+const OWNER: u64 = PROGRAM + 0x280;
+const LOCK: u64 = PROGRAM + 0x300;
+const SIGN: u64 = PROGRAM + 0x380;
 
 struct World {
     regions: Vec<Region>,
@@ -164,6 +168,8 @@ fn world(next_version: bool, moment: u32) -> World {
                 let tie = b.make(0x10);
                 b.put(tie, &table.to_le_bytes());
                 b.put(tie + 8, &ids[other].to_le_bytes());
+                let strength = b.dice.roll(90) as i32 - 40;
+                b.put(tie + 12, &strength.to_le_bytes());
                 tie
             })
             .collect();
@@ -184,6 +190,27 @@ fn world(next_version: bool, moment: u32) -> World {
             b.put(at + offset + more, &value.to_le_bytes());
         }
     }
+    // Each house has some loose parts, in no order: the next one stands in the one before.
+    for &house in &walls {
+        let mut place = house + 0x20;
+        let mut parts = [OWNER, LOCK, SIGN];
+        b.dice.shuffle(&mut parts);
+        for part in parts {
+            if b.dice.roll(4) == 0 {
+                continue;
+            }
+            let at = b.make(0x20);
+            b.put(place, &at.to_le_bytes());
+            b.put(at, &part.to_le_bytes());
+            let hard = b.dice.roll(100) as u32;
+            b.put(at + 8, &hard.to_le_bytes());
+            if part == OWNER {
+                let owner = people[b.dice.roll(PEOPLE)];
+                b.put(at + 0x18, &owner.to_le_bytes());
+            }
+            place = at + 0x10;
+        }
+    }
     let all = b.make(0x20);
     let mut in_order = people;
     b.dice.shuffle(&mut in_order);
@@ -198,7 +225,8 @@ fn world(next_version: bool, moment: u32) -> World {
     };
     // Data that only the classes' tables of functions are in, and then the code.
     let mut program = vec![0; 0x2000];
-    for (i, table) in [HOUSE, PARENT, CHILD].into_iter().enumerate() {
+    let tables = [HOUSE, PARENT, CHILD, OWNER, LOCK, SIGN];
+    for (i, table) in tables.into_iter().enumerate() {
         for slot in 0..4 {
             let at = (table - PROGRAM) as usize + slot * 8;
             let function = PROGRAM + 0x1000 + (i * 4 + slot) as u64 * 0x40;
@@ -268,6 +296,22 @@ fn a_world_that_runs_by_itself_shows_families_homes_and_moods() {
     let visits = kind.ties.iter().find(|t| t.path[0].offset == 0x38).unwrap();
     assert_eq!((visits.to, visits.sort), (home.to, Sort::Several));
     assert!((1.8..2.1).contains(&visits.each), "{visits:?}");
+
+    let parent = kind.ties.iter().find(|t| t.sort == Sort::Up).unwrap();
+    let strength = parent.beside.iter().find(|b| b.offset == 12).unwrap();
+    assert_eq!(strength.range, (-40.0, 49.0));
+    let owner = map.kinds[home.to].ties.iter().find(|t| t.to == people);
+    let owner = owner.expect("a house and who owns it");
+    assert_eq!(
+        (owner.path[0].offset, owner.path[0].next),
+        (0x20, Some(0x10))
+    );
+    assert_eq!(owner.path[1].offset, 0x18);
+    assert!((0.6..0.9).contains(&owner.have), "{owner:?}");
+
+    let card = map.card(people).unwrap();
+    let from = card.split("Tied to it:").nth(1).unwrap_or_default();
+    assert!(from.contains("House"), "{card}");
 
     let at = |offset| kind.fields.iter().find(|f| f.offset == offset).unwrap();
     assert_eq!(at(0).role, Role::Id);
