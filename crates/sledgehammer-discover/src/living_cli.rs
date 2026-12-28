@@ -281,6 +281,7 @@ fn look(request: &Request) -> Result<(), String> {
     use sledgehammer_discover::living::{Looks, Moment};
     use sledgehammer_emu::frozen::{effects::effects, hunt::Limits, Source as _, World};
     use sledgehammer_emu::process::{Copying, FrozenProcess, Refusal};
+    use sledgehammer_index::type_list;
     use sledgehammer_scan::enumerate_classes;
 
     let Request::Look {
@@ -299,6 +300,7 @@ fn look(request: &Request) -> Result<(), String> {
         return Ok(());
     };
     let start = Instant::now();
+    let say = |line: &str| eprintln!("{:.0} s: {line}", start.elapsed().as_secs_f64());
     let wait = || std::thread::sleep(Duration::from_secs((*gap).into()));
     let pid = game.find()?;
     let mut how = game.how().unwrap_or(Copying::Clone);
@@ -346,12 +348,35 @@ fn look(request: &Request) -> Result<(), String> {
             }
         }
     }
+    // What the file tells of classes does not need the game.
+    let report = PeImage::from_file_bytes(&exe)
+        .map_err(|e| e.to_string())
+        .and_then(|image| {
+            let mut found = Classes::find(&image)?;
+            if *names {
+                found.name_by(&image, &type_list::read(&image, &|_| {}));
+            }
+            Ok(found.report())
+        });
+    let report = report.map_err(|e| say(&format!("nothing about classes from the file: {e}")));
+    let file = report.as_ref().ok().map(FromFile::new);
+    let sizes = file.as_ref().map(|f| f.sizes(base)).unwrap_or_default();
+    if let Some(file) = file.as_ref().filter(|_| *names) {
+        for (table, name) in file.names(base) {
+            classes.entry(table).or_insert(name);
+        }
+    }
+    say(&format!(
+        "the file tells the size of {} classes",
+        sizes.len()
+    ));
     let game = About {
         build: file_sha256(&exe),
         copied_by: how.name().into(),
         moments,
         base,
         label: label.clone(),
+        sizes,
     };
     let seen: Vec<Moment<'_>> = taken.iter().map(|copy| Moment::new(copy)).collect();
     let looks = match seen.as_slice() {
@@ -362,7 +387,6 @@ fn look(request: &Request) -> Result<(), String> {
         },
         copies => Looks::Copies(copies),
     };
-    let say = |line: &str| eprintln!("{:.0} s: {line}", start.elapsed().as_secs_f64());
     let (mut found, members) =
         map_with_members(&looks, game, &|table| classes.get(&table).cloned(), &say)?;
     if !names {
@@ -382,11 +406,6 @@ fn look(request: &Request) -> Result<(), String> {
     };
 
     let chosen = chosen(&found, &members, about);
-    let report = PeImage::from_file_bytes(&exe)
-        .map_err(|e| e.to_string())
-        .and_then(|image| Ok(Classes::find(&image)?.report()));
-    let report = report.map_err(|e| say(&format!("nothing about classes from the file: {e}")));
-    let file = report.as_ref().ok().map(FromFile::new);
     // Functions are called in a moment that stands still, and a running game does not.
     let effects = if how == Copying::Live {
         say("no copy was made, so only the program file is asked; `--copy pause` makes one, which needs free memory for all that the game holds");

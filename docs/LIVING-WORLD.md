@@ -2,7 +2,7 @@
 
 `sledgehammer-discover living-world` works out what a game's world is made of without anybody playing: the kinds of things the game keeps, what each of their values does, and who belongs to whom. It looks at the running game's memory a few times, some seconds apart, and compares what it sees. After a patch, it finds the same things in the new version.
 
-It needs no names from the game. Where the program file has class names, they are added.
+It needs no names from the game. Where the program file has class names or its own list of types, those names are added.
 
 Windows only, for single-player games. The game is only read. Developer only: nothing here ships to players.
 
@@ -106,7 +106,7 @@ Each line is one function and one value:
 
 Two roads lead there:
 
-1. **Calls.** Every function of the game is called on things of up to 48 kinds in the copy, as [`frozen`](FROZEN.md) does it. Nothing is written to the game. The arguments are then changed one at a time: a value that follows a number is one that the function adds, subtracts or sets, and one that follows a thing is a tie. Which function is for which kind is learned from the tables of virtual functions and by following things through the code, from one call to the next. An argument that receives things of unrelated classes is left out.
+1. **Calls.** Every function of the game is called on things of up to 64 kinds in the copy, as [`frozen`](FROZEN.md) does it. Nothing is written to the game. The arguments are then changed one at a time: a value that follows a number is one that the function adds, subtracts or sets, and one that follows a thing is a tie. Which function is for which kind is learned from the tables of virtual functions and by following things through the code, from one call to the next. An argument that receives things of unrelated classes is left out.
 2. **The program file.** For programs built with Microsoft's compiler, [the classes](CLASSES.md) say which arguments are of which class and which functions write to a member.
 
 Calls need a copy. When Windows makes none, only the file is read; `--copy pause` holds a copy in memory, for as much free memory as the game uses.
@@ -115,7 +115,7 @@ Calls need a copy. When Windows makes none, only the file is read; `--copy pause
 
 1. The [safety gate](ARCHITECTURE.md) decides first, as for everything that touches a game. Anti-cheat, online launches and program files that are packed or encrypted are refused.
 2. Things of a class are found by the class's table of functions in the program. The others are found from long lists of pointers, and then by following every pointer and list from one kind to the next.
-3. The size of a thing comes from what stands behind it. No memory manager's own data is read.
+3. The size of an object comes from the program file, where that tells it: [`classes`](CLASSES.md) can for many programs built with Microsoft's compiler. For everything else it comes from what stands behind the thing. No memory manager's own data is read. An engine with scripts can have one class in its program for many of the game. When every object leads to a record of its type at one place, objects of one class are told apart by it.
 4. Each value is judged over up to 1,500 members and all looks. For a game with very many kinds, `live` sees change in fewer of them, 100 or more.
 5. An ID is a number that tells all members apart. A number elsewhere is the ID of something when nearly all of its values are IDs of one kind and chance does not explain that.
 6. A game that numbers its people 1, 2, 3 makes every small number look like somebody's ID. So a tie by number within one kind only counts when the other side says the same.
@@ -123,7 +123,7 @@ Calls need a copy. When Windows makes none, only the file is read; `--copy pause
 8. When a tie stands in a record of its own, the other numbers of the record are told with it: a rank, or how strong the tie is.
 9. Classes with fewer than 6 objects, such as the player, are told when at least 8 others are tied to one of them. How people feel about the player shows up in this way.
 
-`carry` uses class names when both versions have them. Otherwise it compares the order of the values, the size, the number of members, the kinds it is tied to and the order of the tables in the program. A match is `sure` when each side fits the other clearly better than anything else. Check the others by hand.
+`carry` uses class names when both versions have them. Otherwise it compares the order of the values, the size, the number of members, the kinds it is tied to and the order of the tables in the program. A match is `sure` when each side fits the other clearly better than anything else. Check the others by hand. When all but one of the types that share a class in the program are found, the last one is told too, never as `sure`: the player is one of a kind and has little to compare.
 
 Some games keep a label for each class, such as a hash of its name, at a place that leads from every object. `--label` writes it to the map, as bytes in hex from address to address. `carry` does not use the labels to find anything. It counts how many of its finds have the same label in both versions, which tells how far it can be trusted.
 
@@ -159,8 +159,8 @@ The method was made while looking at Cataclysm. The first run on Dungeon Crawl d
 
 | Versions | Could be found | Said | Right | Of the sure ones |
 | --- | --- | --- | --- | --- |
-| 0.47.04 to 0.47.05, a small update | 279 | 213 | 201 | 172 of 174 |
-| 0.44.12 to 0.47.04, about two years | 246 | 145 | 126 | 90 of 94 |
+| 0.47.04 to 0.47.05, a small update | 279 | 232 | 223 | 196 of 196 |
+| 0.44.12 to 0.47.04, about two years | 246 | 157 | 139 | 94 of 98 |
 
 People were found again, as sure, both times.
 
@@ -174,6 +174,7 @@ People were found again, as sure, both times.
 - **A function that is listed is a lead.** Call it in the running game, or watch it run, before relying on it.
 - **It finds structure, not meaning.** "Married" is a guess that a person makes from "one each, and it points back".
 - **Numbers that look like IDs.** Of 18 values that the tool took for IDs in Widelands, 10 were small numbers that fit by chance.
+- **Sizes that the program file does not tell can be far too small.** In Cyberpunk 2077 2.51, the rule from what stands behind a thing cut 52 of 191 named classes of more than 256 bytes short, half of them to 43% of their size or less. The sizes from the file were right for all 306 classes that could be checked, without the game's own list of types.
 - **Without classes it is weaker.** Kinds can be split or mixed, and sizes can be too small, as in Freeciv.
 - **Values kept apart.** An engine that keeps each value of all people in a column of its own has no record to find. The columns show up as lists.
 - **Only what is loaded.** People in a town that the game has not loaded are not in memory.
