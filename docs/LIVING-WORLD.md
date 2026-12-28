@@ -115,7 +115,7 @@ Calls need a copy. When Windows makes none, only the file is read; `--copy pause
 
 1. The [safety gate](ARCHITECTURE.md) decides first, as for everything that touches a game. Anti-cheat, online launches and program files that are packed or encrypted are refused.
 2. Things of a class are found by the class's table of functions in the program. The others are found from long lists of pointers, and then by following every pointer and list from one kind to the next.
-3. The size of a thing comes from what stands behind it. No memory manager's own data is read.
+3. The size of an object comes from the program file, where that tells it: [`classes`](CLASSES.md) can for many programs built with Microsoft's compiler. For everything else it comes from what stands behind the thing. No memory manager's own data is read. An engine with scripts can have one class in its program for many of the game. When every object leads to a record of its type at one place, objects of one class are told apart by it.
 4. Each value is judged over up to 1,500 members and all looks. For a game with very many kinds, `live` sees change in fewer of them, 100 or more.
 5. An ID is a number that tells all members apart. A number elsewhere is the ID of something when nearly all of its values are IDs of one kind and chance does not explain that.
 6. A game that numbers its people 1, 2, 3 makes every small number look like somebody's ID. So a tie by number within one kind only counts when the other side says the same.
@@ -174,6 +174,7 @@ People were found again, as sure, both times.
 - **A function that is listed is a lead.** Call it in the running game, or watch it run, before relying on it.
 - **It finds structure, not meaning.** "Married" is a guess that a person makes from "one each, and it points back".
 - **Numbers that look like IDs.** Of 18 values that the tool took for IDs in Widelands, 10 were small numbers that fit by chance.
+- **Sizes that the program file does not tell can be far too small.** In Cyberpunk 2077 3.0, the rule from what stands behind a thing cut 52 of 191 named classes of more than 256 bytes short, half of them to 43% of their size or less. The sizes from the file were right for all 306 classes that could be checked, without the game's own list of types.
 - **Without classes it is weaker.** Kinds can be split or mixed, and sizes can be too small, as in Freeciv.
 - **Values kept apart.** An engine that keeps each value of all people in a column of its own has no record to find. The columns show up as lists.
 - **Only what is loaded.** People in a town that the game has not loaded are not in memory.

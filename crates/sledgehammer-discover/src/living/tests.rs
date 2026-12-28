@@ -11,7 +11,7 @@ use sledgehammer_index::classes::{
 
 use super::carry::{carry, By};
 use super::code::{chosen, classes, code, groups, Code, FromFile, Trust};
-use super::map::{map, map_with_members, About, Map};
+use super::map::{map, map_with_members, About, KindSeen, Map};
 use super::ties::Sort;
 use super::values::Role;
 use super::{Looks, Moment};
@@ -303,6 +303,7 @@ fn look_with_members(next_version: bool) -> (Map, Vec<Vec<u64>>) {
         base: PROGRAM,
         moments: vec![0.0, 5.0, 10.0],
         label: vec![0x30, 0x18],
+        sizes: [(PLAYER, 0x28)].into(),
         ..About::default()
     };
     let name = |table: u64| match table {
@@ -333,6 +334,9 @@ fn a_world_that_runs_by_itself_shows_families_homes_and_moods() {
         "only people are tied to each other\n{}",
         map.summary()
     );
+    let player = |k: &&KindSeen| k.name.as_deref() == Some("Player");
+    let size = map.kinds.iter().find(player).map(|k| k.size);
+    assert_eq!(size, Some(0x28), "as the program file told it");
     let people = map.societies[0];
     let kind = &map.kinds[people];
     assert_eq!(kind.members, PEOPLE);
@@ -443,6 +447,7 @@ fn a_running_world_gives_the_same_map_as_copies_of_it() {
     let about = About {
         base: PROGRAM,
         label: vec![0x30, 0x18],
+        sizes: [(PLAYER, 0x28)].into(),
         ..About::default()
     };
     let name = |table: u64| match table {
@@ -530,7 +535,7 @@ fn file() -> ClassesReport {
         class: class.into(),
         name: None,
         grade: Grade::Sure,
-        size: None,
+        size: Some(0x38),
         derives_from: None,
         builders: vec!["0x4000".into()],
         virtual_functions: Vec::new(),
@@ -581,6 +586,8 @@ fn the_functions_behind_a_value_come_from_calls_and_from_the_file() {
 
     let report = file();
     let file = FromFile::new(&report);
+    let sizes = file.sizes(PROGRAM);
+    assert_eq!(sizes.get(&HOUSE), Some(&0x38));
     let hints = file.hints(&map, &picked, PROGRAM);
     let hints: Vec<_> = hints
         .iter()

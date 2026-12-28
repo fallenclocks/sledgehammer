@@ -1,6 +1,6 @@
 //! The report (`sledgehammer.living-world/1`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -100,24 +100,30 @@ pub struct About {
     /// How to get from an object to the game's own label for its class: the bytes to add for
     /// each address on the way, and then for the label, a number of 8 bytes.
     pub label: Vec<u32>,
+    /// Bytes of an object by the address of its table, where the program file tells them. What
+    /// stands around the objects tells it for the others, less well.
+    pub sizes: HashMap<u64, usize>,
 }
 
-/// The label that the members of a class lead to, if nearly all lead to the same.
+/// The label that the members of a class lead to, if nearly all lead to the same. Some of
+/// them can be gone in a game that runs on.
 fn label(moment: &Moment<'_>, kind: &Kind, way: &[u32]) -> Option<String> {
     kind.table?;
-    let mut at = spread(&kind.members, 50);
-    if way.is_empty() || at.is_empty() {
-        return None;
-    }
+    let sample = spread(&kind.members, 50);
+    let mut at = sample.clone();
     for &step in way {
         let places: Vec<u64> = (at.iter())
             .map(|a| a.checked_add(step.into()).unwrap_or(0))
             .collect();
         at = moment.words_at(&places);
+        at.retain(|&a| a != 0);
     }
     at.sort_unstable();
     let most = at.chunk_by(|a, b| a == b).max_by_key(|same| same.len())?;
-    (most[0] != 0 && most.len() * 10 >= at.len() * 9).then(|| format!("{:016x}", most[0]))
+    let sure = most.len() * 2 >= sample.len() && most.len() * 10 >= at.len() * 9;
+    // An address is something else than a label.
+    let is_label = !way.is_empty() && !moment.place(most[0]).is_somewhere();
+    (sure && is_label).then(|| format!("{:016x}", most[0]))
 }
 
 /// Looks at a game, in copies of its memory or while it runs.
@@ -144,7 +150,7 @@ pub fn map_with_members(
     say: &dyn Fn(&str),
 ) -> Result<(Map, Vec<Vec<u64>>), String> {
     let last = looks.last().ok_or("no copy of the game")?;
-    let kinds = Kinds::find(last, say);
+    let kinds = Kinds::find(last, about.sizes, say);
     let count = kinds.kinds.iter().filter(|k| !k.members.is_empty()).count();
     if count == 0 {
         return Err("no kind of thing was found in the game".into());

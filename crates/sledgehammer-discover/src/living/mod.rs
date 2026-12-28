@@ -27,6 +27,7 @@ pub mod parts;
 #[cfg(test)]
 mod tests;
 pub mod ties;
+mod types;
 pub mod values;
 pub mod watch;
 mod world;

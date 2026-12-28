@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::memory::{in_parallel, Moment, Place, Rows};
+use super::types::with_types;
 
 /// Largest object looked at, in bytes.
 pub const LARGEST: usize = 0x2000;
@@ -78,6 +79,8 @@ pub struct Kinds {
     classed: Vec<(u64, u32)>,
     others: HashMap<u64, u32>,
     targets: Targets,
+    /// Bytes of an object with that table, where the program file tells them.
+    told: HashMap<u64, usize>,
 }
 
 #[derive(Default)]
@@ -253,9 +256,10 @@ fn common_step(lengths: &[u64]) -> u64 {
 }
 
 impl Kinds {
-    /// Finds the kinds in one moment.
+    /// Finds the kinds in one moment. `told` has the size of the objects with a table, where
+    /// the program file tells it.
     #[must_use]
-    pub fn find(moment: &Moment<'_>, say: &dyn Fn(&str)) -> Self {
+    pub fn find(moment: &Moment<'_>, told: HashMap<u64, usize>, say: &dyn Fn(&str)) -> Self {
         let tables = Tables::new(moment);
         let targets = Targets::new(moment);
         let pieces = moment.scan(moment.live(), |start, words| {
@@ -278,8 +282,12 @@ impl Kinds {
             classed: Vec::new(),
             others: HashMap::new(),
             targets,
+            told,
         };
         objects.sort_unstable();
+        let objects = with_types(moment, &objects, &|w| {
+            !matches!(moment.place(w), Place::Nowhere | Place::Heap) && tables.has(w)
+        });
         kinds.add_classes(&objects, FEWEST..=MOST);
         say(&format!("{} classes of objects", kinds.kinds.len()));
         kinds.size_all();
@@ -354,20 +362,20 @@ impl Kinds {
         self.others.get(&address).map(|&k| k as usize)
     }
 
-    /// Adds the classes with that many objects. `objects` has the table and address of each,
-    /// sorted.
-    fn add_classes(&mut self, objects: &[(u64, u64)], many: std::ops::RangeInclusive<usize>) {
-        for group in objects.chunk_by(|a, b| a.0 == b.0) {
+    /// Adds the classes with that many objects. `objects` has the table of each, its
+    /// type where that says more, and its address, sorted.
+    fn add_classes(&mut self, objects: &[(u64, u64, u64)], many: std::ops::RangeInclusive<usize>) {
+        for group in objects.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
             if !many.contains(&group.len()) {
                 continue;
             }
             let k = self.kinds.len() as u32;
-            self.classed.extend(group.iter().map(|o| (o.1, k)));
+            self.classed.extend(group.iter().map(|o| (o.2, k)));
             self.kinds.push(Kind {
-                members: group.iter().map(|o| o.1).collect(),
+                members: group.iter().map(|o| o.2).collect(),
                 table: Some(group[0].0),
                 found: Found::Table,
-                size: 0,
+                size: self.told_size(group[0].0).unwrap_or(0),
                 side_by_side: false,
                 inside: None,
             });
@@ -468,6 +476,9 @@ impl Kinds {
     /// How large the members are: most stand at least that far apart, and things that are not
     /// a part of them start behind it.
     fn size(&self, k: usize) -> usize {
+        if let Some(size) = self.kinds[k].table.and_then(|t| self.told_size(t)) {
+            return size;
+        }
         // For a class, a size that is too large does less harm than one that hides half of the
         // values. Without one, what stands behind the members would be taken for a part of
         // them and be followed in turn, without end.
@@ -477,6 +488,10 @@ impl Kinds {
             0.05
         };
         self.size_by(k, part)
+    }
+
+    fn told_size(&self, table: u64) -> Option<usize> {
+        self.told.get(&table).map(|&size| size.min(LARGEST))
     }
 
     /// The size that at least `part` of the members have at most, by what starts behind them.

@@ -270,6 +270,18 @@ impl<'r> FromFile<'r> {
         }
     }
 
+    /// Bytes of the objects of each class, by the address of its table. The program is loaded
+    /// at `base`.
+    #[must_use]
+    pub fn sizes(&self, base: u64) -> HashMap<u64, usize> {
+        let size = |(label, class): (&&str, &&ClassReport)| {
+            let table = number(label.strip_prefix("vtable ")?)?;
+            let size = usize::try_from(class.size?).ok().filter(|&s| s >= 8)?;
+            Some((base + table, size))
+        };
+        self.classes.iter().filter_map(size).collect()
+    }
+
     /// The class with the table at `table`, and those above it.
     fn line(&self, table: u64) -> Vec<&'r ClassReport> {
         let mut out: Vec<&ClassReport> = Vec::new();
