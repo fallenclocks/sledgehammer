@@ -130,6 +130,19 @@ pub fn map(
     name: &dyn Fn(u64) -> Option<String>,
     say: &dyn Fn(&str),
 ) -> Result<Map, String> {
+    Ok(map_with_members(looks, about, name, say)?.0)
+}
+
+/// The same, with the address of every member of each kind of the map.
+///
+/// # Errors
+/// As [`map`].
+pub fn map_with_members(
+    looks: &Looks<'_, '_>,
+    about: About,
+    name: &dyn Fn(u64) -> Option<String>,
+    say: &dyn Fn(&str),
+) -> Result<(Map, Vec<Vec<u64>>), String> {
     let last = looks.last().ok_or("no copy of the game")?;
     let kinds = Kinds::find(last, say);
     let count = kinds.kinds.iter().filter(|k| !k.members.is_empty()).count();
@@ -203,10 +216,12 @@ pub fn map(
         seen[k].ties = ties;
     }
     told.append(&mut more);
-    drop_unused(&mut seen, kinds.few_from);
+    let kept = drop_unused(&mut seen, kinds.few_from);
     say(&format!("ties of {} kinds", told.len()));
+    let mut all: Vec<Vec<u64>> = kinds.kinds.into_iter().map(|k| k.members).collect();
+    let members = kept.iter().map(|&k| std::mem::take(&mut all[k])).collect();
 
-    Ok(Map {
+    let map = Map {
         schema: LIVING_WORLD_SCHEMA.into(),
         build: about.build,
         copied_by: about.copied_by,
@@ -221,11 +236,12 @@ pub fn map(
         world,
         world_objects,
         kinds: seen,
-    })
+    };
+    Ok((map, members))
 }
 
-/// Drops the kinds from `few` on that nothing leads to.
-fn drop_unused(seen: &mut Vec<KindSeen>, few: usize) {
+/// Drops the kinds from `few` on that nothing leads to. Returns the old places of the rest.
+fn drop_unused(seen: &mut Vec<KindSeen>, few: usize) -> Vec<usize> {
     let mut now: BTreeMap<usize, usize> = BTreeMap::new();
     let each = |seen: &mut Vec<KindSeen>, tell: &mut dyn FnMut(&mut usize)| {
         for kind in seen {
@@ -243,11 +259,15 @@ fn drop_unused(seen: &mut Vec<KindSeen>, few: usize) {
         *place = new;
     }
     each(seen, &mut |to| *to = now[to]);
+    let kept: Vec<usize> = (0..seen.len())
+        .filter(|k| *k < few || now.contains_key(k))
+        .collect();
     let mut k = 0;
     seen.retain(|_| {
         k += 1;
         k <= few || now.contains_key(&(k - 1))
     });
+    kept
 }
 
 /// Kinds that many others are tied to or that are tied to many others, and whose members
@@ -479,7 +499,7 @@ impl Map {
             || !self.kinds[k].ties.is_empty()
     }
 
-    fn tie(&self, tie: &Tie) -> String {
+    pub(super) fn tie(&self, tie: &Tie) -> String {
         let way: Vec<String> = tie
             .path
             .iter()
@@ -575,7 +595,7 @@ impl Map {
     }
 }
 
-const fn role(role: Role) -> &'static str {
+pub(super) const fn role(role: Role) -> &'static str {
     match role {
         Role::Table => "table",
         Role::Program => "place in the program",
@@ -595,7 +615,7 @@ const fn role(role: Role) -> &'static str {
     }
 }
 
-const fn sort(sort: Sort) -> &'static str {
+pub(super) const fn sort(sort: Sort) -> &'static str {
     match sort {
         Sort::Partner => "partner",
         Sort::Mutual => "several, both ways",

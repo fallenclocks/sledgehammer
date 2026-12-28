@@ -37,6 +37,9 @@ cargo run --release -p sledgehammer-discover -- living-world carry world.json wo
 | `--copy auto\|clone\|live\|pause` | `clone` and `pause` as for [`frozen`](FROZEN.md); `pause` holds every copy in memory, so it needs that much free memory for each. `live` makes no copy, see below. `auto` (default) is `clone`, and `live` where Windows makes no copy. |
 | `--no-names` | Leave out class names and texts |
 | `--counts` | Print counts only, safe to share |
+| `--code <code.json>` | Also find [the functions behind the values](#the-functions-behind-it) and write them (`sledgehammer.living-world-code/1`) |
+| `--about <text>` | Look for the functions of classes with this in their name first (repeatable) |
+| `--minutes <N>` | Stop calling functions after about this long (default 30) |
 | `--out <file.json>` | Write the map (`sledgehammer.living-world/1`) or the match (`sledgehammer.living-world-carry/1`) |
 
 **Without a copy.** Windows does not copy the memory of every large game. `live` reads the game while it runs: it looks for the kinds once, then reads up to 1,500 members of each kind again at every look, and keeps only what changed. The game has to run until the tool is done. What is read at the start and at the end is a minute or two apart, so a few things will have moved in between.
@@ -70,6 +73,43 @@ The page has these lists:
 Ties are only worked out for the kinds in these lists.
 
 **These are leads.** The tool sees that two people point at each other, not that they are married. Look at a few in the running game before relying on one, and record that the usual way.
+
+## The functions behind it
+
+A map says where a value is. `--code` finds the functions of the game that change it: what makes somebody like somebody, moves them into a house or puts a thing in their bag.
+
+```powershell
+cargo run --release -p sledgehammer-discover -- living-world --process Game.exe --out world.json --code code.json --about npc
+cargo run --release -p sledgehammer-discover -- living-world show world.json --code code.json --kind 353
+```
+
+`living-world code world.json Game.exe --out code.json` does the part that needs only the program file, for a map that is already there.
+
+Each line is one function and one value:
+
+```text
+  +0x80 a number
+    0x1A2B30 subtracts argument 2 (whole), arguments 1 = 19 Monster, called, 3 other changes
+```
+
+- **What it does:** adds, subtracts or sets an argument, ties the thing to another one, makes a list longer or shorter, raises, lowers, clears or changes the value.
+- **What it needs:** which argument is the thing, and what the others were.
+- **How far to trust it:**
+
+| Word | Meaning |
+| --- | --- |
+| called and by the file | It did so in the copy, and the program file says that it writes there |
+| called | It did so in the copy, on a thing that the game itself hands to it or that the file says it is for |
+| called, a guess | The same, but that it is made for such a thing follows from one or two guesses about how functions hand things to each other |
+| by the file only | The file says that it writes there. It may do so in some cases only. |
+| called, unsure | Nothing says that it is made for such a thing. Mostly wrong. |
+
+Two roads lead there:
+
+1. **Calls.** Every function of the game is called on things of up to 48 kinds in the copy, as [`frozen`](FROZEN.md) does it. Nothing is written to the game. The arguments are then changed one at a time: a value that follows a number is one that the function adds, subtracts or sets, and one that follows a thing is a tie. Which function is for which kind is learned from the tables of virtual functions and by following things through the code, from one call to the next. An argument that receives things of unrelated classes is left out.
+2. **The program file.** For programs built with Microsoft's compiler, [the classes](CLASSES.md) say which arguments are of which class and which functions write to a member.
+
+Calls need a copy. When Windows makes none, only the file is read; `--copy pause` holds a copy in memory, for as much free memory as the game uses.
 
 ## How it works
 
@@ -106,6 +146,15 @@ On a busy machine the larger ones took up to 40 seconds. Memory use was the size
 
 The rules were made while looking at these games, so expect less on others. An earlier version of the method had been tried on 0.47.05 and 0.44.12 without changes for them; this version was adjusted once for 0.44.12.
 
+**The functions behind a value.** Tried under Wine on two games built with MinGW, 4 cores. Symbols that the tool did not get say for which functions a person (or a monster) really is an argument:
+
+| Game and kind | Functions | Time with the map | Called | After one guess | After two |
+| --- | --- | --- | --- | --- | --- |
+| Cataclysm: DDA 0.G, 60 people | 78,196 | 140 s | 134 of 138 right | 167 of 184 | 70 of 78 |
+| Dungeon Crawl 0.28, about 700 monsters | 24,349 | 27 s | 43 of 44 right | 55 of 59 | 17 of 18 |
+
+The method was made while looking at Cataclysm. The first run on Dungeon Crawl did not look at monsters at all: it had picked a part inside each monster in their place. That was fixed after seeing it, and nothing else was adjusted for that game. The numbers judge what a function is for. What it does to a value was compared with the source for some of them only, such as `monster::hurt` lowering the hit points, `npc::set_fac` tying a person to a group and `pay_npc` subtracting its argument from a debt.
+
 **Matching versions.** Class names were hidden from the tool and then used to grade it:
 
 | Versions | Could be found | Said | Right | Of the sure ones |
@@ -120,6 +169,9 @@ People were found again, as sure, both times.
 - **One commercial game has been tried.** Oblivion Remastered, 6 to 9 GB in use: one to two minutes and 1.3 to 2 GB for the tool, in `live`, as Windows made no copy. The records of people are in the first quarter of the list of the world, with all their factions, schedules and spells, their race and class. The list was made with a map of this game at hand. All but 3 of 2,237 owners of houses and things were told, and the opinions of factions on each other. So were ranks in a faction and what people carry. In a later run so were how 51 people feel about the player and 96% of what is in containers. That run also showed about 120 sorts of false tie, read from behind the end of a thing; the rules against those were made after it. It stores only changes in how one person feels about another, for 58 people when this was seen, and works out the rest.
 - **Matching between two starts of that game,** without names: about 98 to 99 of 100 sure matches that could be checked were right. A third of the classes were not matched. No patch has been tried.
 - **Linked lists** are read as lists when each entry is a pointer to the thing and one to the next entry. Chains that run through the things themselves are not followed.
+- **Functions behind a value: no commercial game has been tried,** and none built with Microsoft's compiler. The road through the program file was measured on its own, not together with the calls.
+- **Many functions are missed.** Of about 14 functions that change what a person in Cataclysm thinks of somebody, 3 were found. The others need something that was not there at that moment, such as an open conversation or a finished mission.
+- **A function that is listed is a lead.** Call it in the running game, or watch it run, before relying on it.
 - **It finds structure, not meaning.** "Married" is a guess that a person makes from "one each, and it points back".
 - **Numbers that look like IDs.** Of 18 values that the tool took for IDs in Widelands, 10 were small numbers that fit by chance.
 - **Without classes it is weaker.** Kinds can be split or mixed, and sizes can be too small, as in Freeciv.

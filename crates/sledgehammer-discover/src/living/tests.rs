@@ -2,10 +2,16 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use sledgehammer_emu::frozen::effects::{Does, Effect, Effects};
+use sledgehammer_emu::frozen::hunt::Passed;
 use sledgehammer_emu::frozen::{Region, Source};
+use sledgehammer_index::classes::{
+    ArgumentReport, ClassReport, ClassesReport, Grade, MemberReport, MemberUser,
+};
 
 use super::carry::{carry, By};
-use super::map::{map, About, Map};
+use super::code::{chosen, classes, code, groups, Code, FromFile, Trust};
+use super::map::{map, map_with_members, About, Map};
 use super::ties::Sort;
 use super::values::Role;
 use super::{Looks, Moment};
@@ -284,6 +290,10 @@ fn world(next_version: bool, moment: u32) -> World {
 }
 
 fn look(next_version: bool) -> Map {
+    look_with_members(next_version).0
+}
+
+fn look_with_members(next_version: bool) -> (Map, Vec<Vec<u64>>) {
     let worlds: Vec<World> = (0..3).map(|m| world(next_version, m)).collect();
     let moments: Vec<Moment<'_>> = worlds
         .iter()
@@ -300,7 +310,7 @@ fn look(next_version: bool) -> Map {
         PLAYER => Some("Player".to_owned()),
         _ => None,
     };
-    map(&Looks::Copies(&moments), about, &name, &|_| {}).unwrap()
+    map_with_members(&Looks::Copies(&moments), about, &name, &|_| {}).unwrap()
 }
 
 /// The sort of the ties to people that are read at `offset`, with a record's table if it is
@@ -499,4 +509,147 @@ fn a_map_that_speaks_of_missing_kinds_is_refused() {
     let mut map = look(false);
     map.hubs.push(map.kinds.len());
     assert!(map.check().is_err());
+}
+
+/// What the program file would say about houses: function 0x1000 takes one, and it and
+/// 0x3000 write the rent. 0x4000 makes one.
+fn file() -> ClassesReport {
+    let writes = |function: &str| MemberUser {
+        function: function.into(),
+        access: "rw",
+        grade: Grade::Sure,
+    };
+    let argument = |function: &str| ArgumentReport {
+        function: function.into(),
+        argument: 1,
+        offset: None,
+        grade: Grade::Sure,
+        or_relative: false,
+    };
+    let class = |class: &str, arguments, members| ClassReport {
+        class: class.into(),
+        name: None,
+        grade: Grade::Sure,
+        size: None,
+        derives_from: None,
+        builders: vec!["0x4000".into()],
+        virtual_functions: Vec::new(),
+        members,
+        arguments,
+    };
+    let rent = MemberReport {
+        at: 0x10,
+        offset: "0x10".into(),
+        name: None,
+        width: Some(4),
+        holds: None,
+        grade: Grade::Sure,
+        points_to: None,
+        contains: None,
+        destroyed_by: None,
+        readers: 0,
+        writers: 3,
+        users: ["0x1000", "0x3000", "0x4000"].map(writes).into(),
+    };
+    let house = format!("vtable 0x{:X}", HOUSE - PROGRAM);
+    ClassesReport {
+        schema: "",
+        functions: 5,
+        notes: Vec::new(),
+        classes: vec![
+            class(&house, vec![argument("0x1000")], vec![rent]),
+            class("destroyed by 0x5000", vec![argument("0x5000")], Vec::new()),
+        ],
+    }
+}
+
+#[test]
+fn the_functions_behind_a_value_come_from_calls_and_from_the_file() {
+    let (map, members) = look_with_members(false);
+    let picked = chosen(&map, &members, &["house".into()]);
+    let house = map.kinds[picked[0]].name.as_deref();
+    assert_eq!(house, Some("House"), "what is asked for comes first");
+    assert!(picked.contains(&map.societies[0]));
+
+    let of = groups(&map, &picked, &members);
+    assert_eq!(of[0].members.len(), HOUSES);
+    assert!(of[0]
+        .fields
+        .iter()
+        .any(|f| (f.offset, f.width) == (0x10, 4)));
+    assert_eq!(classes(&map, &members, PROGRAM)[&HOUSE].count, HOUSES);
+
+    let report = file();
+    let file = FromFile::new(&report);
+    let hints = file.hints(&map, &picked, PROGRAM);
+    let hints: Vec<_> = hints
+        .iter()
+        .map(|h| (h.function, h.argument, h.group))
+        .collect();
+    let expected = [(PROGRAM + 0x1000, 0, Some(0)), (PROGRAM + 0x5000, 0, None)];
+    assert_eq!(hints, expected);
+
+    let effect = |function: u64, guesses| Effect {
+        function: PROGRAM + function,
+        group: 0,
+        offset: 0x10,
+        does: Does::Adds(1),
+        passed: Some(Passed::Decimal),
+        thing: Some(0),
+        things: [Some(0), None, None, None],
+        fitting: true,
+        guesses,
+        makes: false,
+        seen_on: 4,
+        at_once: 1,
+        other_changes: 0,
+    };
+    let unsure = Effect {
+        fitting: false,
+        ..effect(0x6000, 0)
+    };
+    let effects = Effects {
+        effects: vec![
+            effect(0x1000, 0),
+            effect(0x2000, 0),
+            effect(0x7000, 1),
+            unsure,
+        ],
+        tried: 5,
+        fitting: 3,
+        calls: 9,
+    };
+    let found = code(&map, &picked, &effects, Some(&file), PROGRAM);
+    found.check(&map).unwrap();
+    let rent = found.kinds[0]
+        .values
+        .iter()
+        .find(|v| v.offset == 0x10)
+        .unwrap();
+    let leads: Vec<_> = rent.functions.iter().map(|l| (l.rva, l.trust)).collect();
+    let expected = [
+        (0x1000, Trust::Both),
+        (0x2000, Trust::Called),
+        (0x3000, Trust::File),
+        (0x7000, Trust::Guessed),
+        (0x6000, Trust::Unsure),
+    ];
+    assert_eq!(leads, expected);
+    assert_eq!(
+        (rent.functions[0].thing, rent.functions[0].argument),
+        (Some(1), Some(2))
+    );
+    let page = found.summary(&map, None);
+    assert!(
+        page.contains("0x1000 adds argument 2 (decimal)") && !page.contains("0x6000"),
+        "{page}"
+    );
+
+    let text = serde_json::to_string(&found).unwrap();
+    assert_eq!(serde_json::from_str::<Code>(&text).unwrap(), found);
+    let other = Map {
+        build: "another".into(),
+        ..map
+    };
+    assert!(found.check(&other).is_err(), "it belongs to one build");
 }

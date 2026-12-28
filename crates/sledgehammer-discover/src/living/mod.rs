@@ -11,6 +11,7 @@
 //! - [`Values`] are what their members hold.
 //! - [`Ties`] are who belongs to whom.
 //! - [`map`](mod@map) puts them into a report.
+//! - [`code`](mod@code) finds the functions that change what is in it.
 //! - [`carry`](mod@carry) finds the kinds of a report again in another version of the game.
 //!
 //! What comes out are leads. "One each, and the other one points back" is what a marriage
@@ -18,6 +19,7 @@
 //! on one.
 
 pub mod carry;
+pub mod code;
 pub mod kinds;
 pub mod map;
 pub mod memory;
