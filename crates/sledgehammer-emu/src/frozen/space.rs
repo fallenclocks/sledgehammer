@@ -312,9 +312,9 @@ impl<'w> Space<'w> {
         self.write(to, &vec![byte; bytes as usize])
     }
 
-    /// How many 4-byte cells of the game's own memory this run left different.
-    #[must_use]
-    pub fn changed_cells(&self) -> usize {
+    /// Every 4-byte cell of the game's own memory that this run left different: its address,
+    /// what it held before and what it holds now.
+    pub(super) fn changes(&self) -> impl Iterator<Item = (u64, u32, u32)> + '_ {
         self.own
             .iter()
             .filter(|(page, _)| !self.has_scratch(page * PAGE as u64))
@@ -324,13 +324,23 @@ impl<'w> Space<'w> {
                     Some((_, start)) => &**start,
                     None => self.world.page(page * PAGE as u64)?,
                 };
-                Some((now, before))
+                Some((page * PAGE as u64, &**now, before))
             })
-            .map(|(now, before)| {
+            .flat_map(|(at, now, before)| {
                 let (now, before) = (now.as_chunks::<4>().0, before.as_chunks::<4>().0);
-                now.iter().zip(before).filter(|(a, b)| a != b).count()
+                (now.iter().zip(before).enumerate())
+                    .filter(|(_, (a, b))| a != b)
+                    .map(move |(i, (a, b))| {
+                        let at = at + i as u64 * 4;
+                        (at, u32::from_le_bytes(*b), u32::from_le_bytes(*a))
+                    })
             })
-            .sum()
+    }
+
+    /// How many 4-byte cells of the game's own memory this run left different.
+    #[must_use]
+    pub fn changed_cells(&self) -> usize {
+        self.changes().count()
     }
 
     /// Whether this run has a private copy of the page that holds `address`.

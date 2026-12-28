@@ -12,10 +12,13 @@
 //! - [`survey`] finds the numbers a player sees on the screen, and the objects.
 //! - [`hunt`] calls everything and tells which functions add to those numbers, subtract
 //!   from them or set them.
+//! - [`effects`] calls everything on things of known kinds and tells which of their values
+//!   each function changes.
 //!
 //! What comes out are leads. That a function changes health in the copy is strong
 //! evidence of what it does, and still not a test in the game.
 
+pub mod effects;
 pub mod hunt;
 mod library;
 mod run;
