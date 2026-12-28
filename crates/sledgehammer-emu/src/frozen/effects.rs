@@ -16,10 +16,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
+use super::handed::{handed, Given, Handed};
 use super::hunt::{
     arguments, wander, Limits, Passed, Value, HIGH, LONG, LOW, MAX_BLANKS, MAX_LONG,
 };
 use super::run::{base_register, Args, End, Runner};
+use super::space::Space;
 use super::survey::Class;
 use super::world::World;
 use super::{in_parallel, FastMap};
@@ -115,6 +117,11 @@ pub struct Effect {
     pub things: [Option<usize>; 4],
     /// The game's own code or the program file says that the function is made for these.
     pub fitting: bool,
+    /// How many guesses lie behind that: 0 when the game was seen to hand such things to it,
+    /// more when it only follows from how functions hand things to each other.
+    pub guesses: u8,
+    /// It writes the class of the thing: it makes or destroys one.
+    pub makes: bool,
     /// Things of the kind that it was seen on.
     pub seen_on: usize,
     /// Values of such a thing that it changed at once. A function that changes nearly all
@@ -152,7 +159,8 @@ const TOO_MANY: usize = 400;
 #[derive(Clone, Copy)]
 struct Try {
     values: [Value; 4],
-    fitting: bool,
+    /// Guesses behind it; none when nothing says that the function is made for these.
+    fitting: Option<u8>,
 }
 
 /// One value that one call changed.
@@ -186,11 +194,46 @@ pub fn effects(
     for hint in hints.iter().filter(|h| h.argument < 4) {
         by_function.entry(hint.function).or_default().push(*hint);
     }
+    let starts = Starts::new(groups);
+    let mut seeds: Vec<(u64, Args)> = Vec::new();
+    for (&table, class) in classes {
+        for (function, &object) in (world.virtual_table(table))
+            .flat_map(|f| class.objects.iter().map(move |object| (f, object)))
+        {
+            let mut args = Args::default();
+            args.whole[0] = object;
+            seeds.push((function, args));
+        }
+    }
+    for (&function, all) in &known {
+        seeds.extend(all.iter().map(|&args| (function, args)));
+    }
+    for hint in hints.iter().filter(|h| h.argument < 4) {
+        if let Some(thing) = hint.group.and_then(|g| groups[g].members.first()) {
+            let mut args = Args::default();
+            args.whole[hint.argument] = *thing;
+            seeds.push((hint.function, args));
+        }
+    }
+    let is_ours = |at: u64| {
+        starts.at(at).is_some() || world.u64(at).is_some_and(|t| classes.contains_key(&t))
+    };
+    let sort = |at: u64| match (world.u64(at), starts.at(at)) {
+        (Some(table), _) if world.is_class_table(table) => table,
+        (_, Some(group)) => group as u64 + 1,
+        _ => 0,
+    };
+    let handed = handed(world, &seeds, &is_ours, &sort);
+    progress(&format!(
+        "{} functions are given things that are known",
+        handed.len()
+    ));
     let tester = Tester {
         world,
         groups,
-        starts: Starts::new(groups),
+        starts,
         known: &known,
+        handed: &handed,
         hints: &by_function,
         budget: limits.budget,
         calls: AtomicU64::new(0),
@@ -232,6 +275,7 @@ pub fn effects(
             e.group,
             e.offset,
             !e.fitting,
+            e.guesses,
             e.does.argument().is_none(),
             e.at_once,
             e.other_changes,
@@ -242,7 +286,10 @@ pub fn effects(
 }
 
 /// Every member of every group, to tell what an address belongs to.
-struct Starts(Vec<(u64, u64, u32)>);
+struct Starts {
+    /// Where each thing starts, its size and its group.
+    all: Vec<(u64, u64, u32)>,
+}
 
 impl Starts {
     fn new(groups: &[Group]) -> Self {
@@ -251,20 +298,35 @@ impl Starts {
             .collect();
         all.sort_unstable();
         all.dedup_by_key(|m| m.0);
-        Self(all)
+        Self { all }
     }
 
-    /// The group of the thing that starts at `address`.
+    /// The group of the thing that starts at `address`, and its size.
     fn at(&self, address: u64) -> Option<usize> {
-        let i = self.0.binary_search_by_key(&address, |m| m.0).ok()?;
-        Some(self.0[i].2 as usize)
+        self.sized(address).map(|(group, _)| group)
     }
 
-    /// The thing that `address` is in. Sizes can be too large, so the nearest start before it
-    /// counts.
-    fn around(&self, address: u64) -> Option<(usize, u64)> {
-        let i = self.0.partition_point(|m| m.0 <= address).checked_sub(1)?;
-        let (start, size, group) = self.0[i];
+    fn sized(&self, address: u64) -> Option<(usize, u64)> {
+        let i = self.all.binary_search_by_key(&address, |m| m.0).ok()?;
+        Some((self.all[i].2 as usize, self.all[i].1))
+    }
+
+    /// The thing that `address` is in: one of those handed to the function if it is in one,
+    /// else the nearest start before it. Things have parts that are things as well, and a
+    /// size can be too large, so what the function works on says it best.
+    fn around(&self, address: u64, handed: &[u64]) -> Option<(usize, u64)> {
+        let inside = |&thing: &u64| {
+            let (group, size) = self.sized(thing)?;
+            (address.wrapping_sub(thing) < size).then_some((group, thing))
+        };
+        if let Some(found) = handed.iter().filter_map(inside).max_by_key(|f| f.1) {
+            return Some(found);
+        }
+        let i = self
+            .all
+            .partition_point(|m| m.0 <= address)
+            .checked_sub(1)?;
+        let (start, size, group) = self.all[i];
         (address - start < size).then_some((group as usize, start))
     }
 }
@@ -274,6 +336,7 @@ struct Tester<'a> {
     groups: &'a [Group],
     starts: Starts,
     known: &'a FastMap<u64, Vec<Args>>,
+    handed: &'a Handed,
     hints: &'a FastMap<u64, Vec<Hint>>,
     budget: u64,
     calls: AtomicU64,
@@ -302,7 +365,7 @@ impl Tester<'_> {
     /// The things that `function` is tried with, and whether it is made for them.
     fn tries(&self, function: u64) -> Vec<Try> {
         let mut out: Vec<Try> = Vec::new();
-        let mut add = |values: [Value; 4], fitting: bool| {
+        let mut add = |values: [Value; 4], fitting: Option<u8>| {
             if !out.iter().any(|t| t.values == values) {
                 out.push(Try { values, fitting });
             }
@@ -315,13 +378,39 @@ impl Tester<'_> {
                     *value = Value::Object(at);
                 }
             }
-            add(values, true);
+            add(values, Some(0));
             // The same on another thing of the kind.
             let first = args.whole.iter().position(|&at| self.starts.at(at).is_some());
             if let Some(k) = first {
                 if let Some(other) = self.other(args.whole[k]) {
                     values[k] = Value::Object(other);
-                    add(values, true);
+                    add(values, Some(0));
+                }
+            }
+        }
+        // The same for what the code says, which knows of more ways than one run takes.
+        if let Some(Given { things, guesses }) = self.handed.get(&function) {
+            let guessed = things.iter().zip(guesses).filter(|(t, _)| !t.is_empty());
+            let guesses = guessed.map(|(_, &g)| g).max().unwrap_or(0);
+            let most = things.iter().map(Vec::len).max().unwrap_or(0);
+            for i in 0..most {
+                let mut values = LOW.map(Value::Number);
+                for (value, things) in values.iter_mut().zip(things) {
+                    if !things.is_empty() {
+                        *value = Value::Object(things[i % things.len()]);
+                    }
+                }
+                add(values, Some(guesses));
+                let first = things.iter().position(|t| {
+                    let at = t.get(i % t.len().max(1));
+                    at.is_some_and(|&at| self.starts.at(at).is_some())
+                });
+                if let Some(k) = first {
+                    let Value::Object(at) = values[k] else { continue };
+                    if let Some(other) = self.other(at) {
+                        values[k] = Value::Object(other);
+                        add(values, Some(guesses));
+                    }
                 }
             }
         }
@@ -336,15 +425,15 @@ impl Tester<'_> {
                         values[hint.argument] = Value::Object(at);
                     }
                 }
-                add(values, true);
+                add(values, Some(0));
             }
         }
-        if known.is_empty() && hints.is_empty() {
+        if known.is_empty() && hints.is_empty() && !self.handed.contains_key(&function) {
             for group in 0..self.groups.len() {
                 for at in self.some(group, OTHER_MEMBERS) {
                     let mut values = LOW.map(Value::Number);
                     values[0] = Value::Object(at);
-                    add(values, false);
+                    add(values, None);
                 }
             }
         }
@@ -362,7 +451,7 @@ impl Tester<'_> {
         open.reverse();
         let is_ours = |t: &Try| {
             let ours = |v: &Value| matches!(v, Value::Object(at) if self.starts.at(*at).is_some());
-            t.fitting && t.values.iter().any(ours)
+            t.fitting.is_some() && t.values.iter().any(ours)
         };
         let fitting = open.iter().any(is_ours);
         let mut seen: Vec<Seen> = Vec::new();
@@ -390,7 +479,7 @@ impl Tester<'_> {
             if long == LONG {
                 budget = self.budget / 8;
             }
-            if fitting || end == End::Returned {
+            if fitting.is_some() || end == End::Returned {
                 self.look(runner, function, &values, fitting, budget, &mut seen);
             }
             if long >= MAX_LONG {
@@ -398,7 +487,7 @@ impl Tester<'_> {
             }
             // A second thing that nothing is known about: one like the first, or of another
             // of the main kinds.
-            if let (true, Some(&k)) = (fitting, blanks.iter().find(|&&k| k > 0)) {
+            if let (true, Some(&k)) = (fitting.is_some(), blanks.iter().find(|&&k| k > 0)) {
                 let own = values.iter().find_map(|v| match v {
                     Value::Object(at) => self.starts.at(*at),
                     _ => None,
@@ -452,12 +541,12 @@ impl Tester<'_> {
     }
 
     /// The values of things that the last run changed, and how many cells it changed at all.
-    fn moved(&self, runner: &mut Runner<'_>) -> (Vec<Moved>, usize) {
+    fn moved(&self, runner: &mut Runner<'_>, handed: &[u64]) -> (Vec<Moved>, usize) {
         let mut cells = 0;
         let mut at: BTreeSet<(u64, usize, Slot)> = BTreeSet::new();
         for (cell, before, now) in runner.space.changes() {
             cells += 1;
-            let Some((group, member)) = self.starts.around(cell) else {
+            let Some((group, member)) = self.starts.around(cell, handed) else {
                 continue;
             };
             if at.len() > TOO_MANY {
@@ -521,11 +610,18 @@ impl Tester<'_> {
         runner: &mut Runner<'_>,
         function: u64,
         values: &[Value; 4],
-        fitting: bool,
+        fitting: Option<u8>,
         budget: u64,
         seen: &mut Vec<Seen>,
     ) {
-        let (moved, cells) = self.moved(runner);
+        let handed: Vec<u64> = values
+            .iter()
+            .filter_map(|v| match v {
+                Value::Object(at) => Some(*at),
+                _ => None,
+            })
+            .collect();
+        let (moved, cells) = self.moved(runner, &handed);
         if moved.is_empty() {
             return;
         }
@@ -563,6 +659,7 @@ impl Tester<'_> {
             Value::Object(at) => self.starts.at(at),
             _ => None,
         });
+        let mut makes: BTreeMap<u64, bool> = BTreeMap::new();
         for (n, m) in moved.iter().enumerate() {
             let thing = values.iter().position(|v| *v == Value::Object(m.member));
             let width = usize::from(m.slot.width).clamp(1, 8);
@@ -582,6 +679,31 @@ impl Tester<'_> {
                 self.follows(values, &again, n, before, now, width, &cut)
                     .unwrap_or_else(|| alone(before, now, width))
             };
+            // Adding to 0 looks like setting, so that is tried with something else there.
+            let does = match does {
+                Does::Adds(k) if before == [0; 8] => {
+                    let at = m.member + u64::from(m.slot.offset);
+                    let args = arguments(runner, values);
+                    self.calls.fetch_add(1, Ordering::Relaxed);
+                    let other = match width {
+                        4 if f32::from_le_bytes([now[0], now[1], now[2], now[3]]) == LOW[k] as f32 => {
+                            3f32.to_bits()
+                        }
+                        _ => 3,
+                    };
+                    let bytes = &other.to_le_bytes()[..width.min(4)];
+                    let prepare = |space: &mut Space<'_>| {
+                        space.write(at, bytes);
+                    };
+                    runner.call_with(function, &args, budget, prepare, |_, _| {});
+                    if cut(self.bytes(runner, at)) == now {
+                        Does::Sets(k)
+                    } else {
+                        does
+                    }
+                }
+                _ => does,
+            };
             let passed = does
                 .argument()
                 .filter(|_| !matches!(does, Does::Ties(_)))
@@ -598,6 +720,10 @@ impl Tester<'_> {
                         (mixed == after).then_some(Passed::Decimal)
                     }
                 });
+            let makes = thing.is_some()
+                && *makes.entry(m.member).or_insert_with(|| {
+                    self.makes(runner, function, values, m.member, budget)
+                });
             let effect = Effect {
                 function,
                 group: m.group,
@@ -606,13 +732,38 @@ impl Tester<'_> {
                 passed,
                 thing,
                 things: groups,
-                fitting,
+                fitting: fitting.is_some(),
+                guesses: fitting.unwrap_or(0),
+                makes,
                 seen_on: 0,
                 at_once: moved.iter().filter(|o| o.member == m.member).count(),
                 other_changes: cells.saturating_sub(1),
             };
             note(seen, effect, m.member);
         }
+    }
+
+    /// Whether the function writes the address of a class's virtual table to the start of
+    /// `thing`, as those do that make or destroy one.
+    fn makes(
+        &self,
+        runner: &mut Runner<'_>,
+        function: u64,
+        values: &[Value; 4],
+        thing: u64,
+        budget: u64,
+    ) -> bool {
+        let is_table = |at: u64| self.world.is_class_table(at);
+        if !is_table(u64::from_le_bytes(self.frozen(thing))) {
+            return false;
+        }
+        let args = arguments(runner, values);
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let prepare = |space: &mut Space<'_>| {
+            space.write(thing, &[0; 8]);
+        };
+        runner.call_with(function, &args, budget, prepare, |_, _| {});
+        is_table(u64::from_le_bytes(self.bytes(runner, thing)))
     }
 
     /// The argument that a value follows, and how.
@@ -725,10 +876,12 @@ fn note(seen: &mut Vec<Seen>, effect: Effect, member: u64) {
         Some(s) => {
             s.on.insert(member);
             let fitting = s.effect.fitting || effect.fitting;
+            let guesses = s.effect.guesses.min(effect.guesses);
             if (effect.at_once, effect.other_changes) < (s.effect.at_once, s.effect.other_changes) {
                 s.effect = effect;
             }
             s.effect.fitting = fitting;
+            s.effect.guesses = guesses;
         }
         None => seen.push(Seen {
             effect,

@@ -15,6 +15,7 @@ use sledgehammer_emu::frozen::hunt::Passed;
 use sledgehammer_emu::frozen::survey::Class;
 use sledgehammer_index::classes::{ClassReport, ClassesReport, Grade};
 
+use super::kinds::LARGEST;
 use super::map::{role, sort, Map};
 use super::values::{Field, Role};
 
@@ -83,6 +84,9 @@ pub enum Trust {
     /// It did so in the frozen moment, on a thing that the game itself hands to it, or that
     /// the file says it is for.
     Called,
+    /// The same, but that it is made for such a thing only follows from a guess or more
+    /// about how functions hand things to each other.
+    Guessed,
     /// Only the program file says that it writes there. It may do so in some cases only.
     File,
     /// It did so in the frozen moment, and nothing says that it is made for such a thing.
@@ -112,6 +116,9 @@ pub struct Lead {
     pub things: Vec<(usize, usize)>,
     /// How far to trust it.
     pub trust: Trust,
+    /// How many guesses lie behind [`Trust::Guessed`].
+    #[serde(default, skip_serializing_if = "is_none")]
+    pub guesses: usize,
     /// How many different things it did this to.
     #[serde(default, skip_serializing_if = "is_none")]
     pub seen_on: usize,
@@ -171,12 +178,23 @@ pub fn groups(map: &Map, chosen: &[usize], members: &[Vec<u64>]) -> Vec<Group> {
             let id = kind.fields.iter().find(|f| f.role == Role::Id);
             Group {
                 members: members[k].clone(),
-                size: kind.size as u64,
+                size: reach(kind.size, &members[k]),
                 id: id.map(|f| (f.offset, f.width)),
                 fields,
             }
         })
         .collect()
+}
+
+/// How far a thing goes. The map stops at [`LARGEST`] bytes; the largest things, such as
+/// people, can go on behind that, at most to where the next one starts.
+fn reach(size: usize, members: &[u64]) -> u64 {
+    const FARTHEST: u64 = 0x8000;
+    if size < LARGEST {
+        return size as u64;
+    }
+    let next = members.windows(2).map(|w| w[1] - w[0]).min();
+    next.unwrap_or(0).clamp(size as u64, FARTHEST.max(size as u64))
 }
 
 /// Some objects of every class of the game, by their virtual table.
@@ -329,12 +347,20 @@ pub fn code(
         let mut values: BTreeMap<u32, Vec<Lead>> = BTreeMap::new();
         for e in effects.effects.iter().filter(|e| e.group == group) {
             let rva = e.function.wrapping_sub(base) as u32;
+            let leads = values.entry(e.offset).or_default();
             let known = writers.get(&e.offset).is_some_and(|w| w.contains(&rva));
-            let whole = e.at_once as f64 > WHOLE * slots;
-            values
-                .entry(e.offset)
-                .or_default()
-                .push(lead(e, rva, chosen, known, whole));
+            let whole = e.makes || e.at_once as f64 > WHOLE * slots;
+            let new = lead(e, rva, chosen, known, whole);
+            // What it does can depend on the thing, and one line for each function will do.
+            match leads.iter_mut().find(|l| l.rva == rva) {
+                None => leads.push(new),
+                Some(old) if old.argument.is_none() && new.argument.is_some() => *old = new,
+                Some(old) if old.argument.is_none() && old.does != new.does => {
+                    old.does = "changes".into();
+                    old.whole |= new.whole;
+                }
+                Some(_) => {}
+            }
         }
         for (offset, functions) in writers {
             let leads = values.entry(offset).or_default();
@@ -398,9 +424,11 @@ fn lead(e: &Effect, rva: u32, chosen: &[usize], known: bool, whole: bool) -> Lea
             .collect(),
         trust: match (e.fitting, known) {
             (true, true) => Trust::Both,
-            (true, false) => Trust::Called,
+            (true, false) if e.guesses == 0 => Trust::Called,
+            (true, false) => Trust::Guessed,
             (false, _) => Trust::Unsure,
         },
+        guesses: usize::from(e.guesses),
         seen_on: e.seen_on,
         whole,
         other_changes: e.other_changes,
@@ -416,6 +444,7 @@ fn from_file(rva: u32) -> Lead {
         thing: None,
         things: Vec::new(),
         trust: Trust::File,
+        guesses: 0,
         seen_on: 0,
         whole: false,
         other_changes: 0,
@@ -423,11 +452,11 @@ fn from_file(rva: u32) -> Lead {
 }
 
 /// The best first: a function that does this one thing, by an argument.
-fn rank(l: &Lead) -> (bool, bool, Trust, bool, usize, u32) {
+fn rank(l: &Lead) -> (bool, bool, usize, bool, usize, u32) {
     (
         l.trust == Trust::Unsure,
         l.whole,
-        l.trust,
+        l.guesses,
         l.argument.is_none(),
         l.other_changes,
         l.rva,
@@ -462,6 +491,7 @@ impl Lead {
         out += match self.trust {
             Trust::Both => ", called and by the file",
             Trust::Called => ", called",
+            Trust::Guessed => ", called, a guess",
             Trust::File => ", by the file only",
             Trust::Unsure => ", called, unsure",
         };
@@ -510,13 +540,15 @@ impl Code {
         format!(
             "{} functions called, {} of them made for these kinds, {} calls\n\
              {values} values of {} kinds with functions that change them: {} functions seen \
-             doing it and told by the file, {} only seen, {} only told by the file; {} unsure\n",
+             doing it and told by the file, {} only seen, {} seen after a guess, {} only told by \
+             the file; {} unsure\n",
             self.tried,
             self.fitting,
             self.calls,
             self.kinds.len(),
             count(Trust::Both),
             count(Trust::Called),
+            count(Trust::Guessed),
             count(Trust::File),
             count(Trust::Unsure)
         )
