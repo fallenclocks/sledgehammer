@@ -494,6 +494,14 @@ fn people_are_found_again_in_the_next_version() {
     let again = carry(&old, &new).summary(&old, &new);
     assert!(again.contains("1 of 1 "), "{again}");
 
+    // An update made houses much larger. People still lead to them.
+    let mut grown = new.clone();
+    let to = house(&grown);
+    (grown.kinds[to].size, grown.kinds[to].name) = (5 * new.kinds[to].size, None);
+    let carried = carry(&old, &grown);
+    let home = carried.kinds.iter().find(|m| m.from == from).unwrap();
+    assert_eq!((home.to, home.by, home.sure), (to, By::Led, false));
+
     // A second type of the same class in the program, with one member.
     old.kinds[from].name = Some("House".into());
     let mut worlds = [old, new];

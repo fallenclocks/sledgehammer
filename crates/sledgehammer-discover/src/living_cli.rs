@@ -8,11 +8,11 @@ use sledgehammer_diff::match_builds::match_builds;
 use sledgehammer_discover::living::carry::carry_with;
 use sledgehammer_discover::living::code::{chosen, code, Code, FromFile};
 use sledgehammer_discover::living::map::{Map, LIVING_WORLD_SCHEMA};
-use sledgehammer_discover::living::tables::pair;
+use sledgehammer_discover::living::tables::{add_seen, pair};
 use sledgehammer_discover::naming::file_sha256;
 use sledgehammer_emu::frozen::effects::Effects;
 use sledgehammer_index::classes::Classes;
-use sledgehammer_scan::PeImage;
+use sledgehammer_scan::{PeImage, Rva};
 
 use super::frozen_cli::Game;
 
@@ -291,11 +291,19 @@ fn same_tables(
     let [one, other] = &bytes;
     let image = |bytes| PeImage::from_file_bytes(bytes).map_err(|e| e.to_string());
     let (one, other) = (image(one)?, image(other)?);
-    let tables = |image: &PeImage<'_>| -> Result<_, String> {
+    let tables = |image: &PeImage<'_>, map: &Map| -> Result<_, String> {
         let report = Classes::find(image)?.report();
-        Ok(FromFile::new(&report).tables())
+        let mut tables = FromFile::new(&report).tables();
+        let size = u64::from(image.size_of_image());
+        let seen = map.kinds.iter().filter_map(|k| k.table);
+        add_seen(&mut tables, seen.filter(|&t| t < size), &|at| {
+            let place = Rva(u32::try_from(at).ok()?);
+            let function = image.pointed(image.read_u64(place)?)?;
+            image.is_code(function.into()).then_some(function.into())
+        });
+        Ok(tables)
     };
-    let (ours, theirs) = (tables(&one)?, tables(&other)?);
+    let (ours, theirs) = (tables(&one, old)?, tables(&other, new)?);
     let functions = match_builds(&one, &old.build, &other, &new.build)?;
     let functions: HashMap<u64, u64> = (functions.matches.iter())
         .filter_map(|m| Some((m.old_rva.into(), m.new_rva?.into())))
