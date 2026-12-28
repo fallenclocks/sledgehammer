@@ -43,6 +43,7 @@ Options:
   --no-names            Leave out class names from the program file and texts from memory
   --counts              Print counts only, safe to share
   --code <code.json>    Find the functions too, and write them (sledgehammer.living-world-code/1)
+  --about <text>        Look for the functions of classes with this in their name first (repeatable)
   --minutes <N>         Stop calling functions after about this long (default 30)
   --out <file.json>     Write the map (sledgehammer.living-world/1) or what was carried
                         (sledgehammer.living-world-carry/1); keep both private";
@@ -59,6 +60,7 @@ enum Request {
         out: Option<PathBuf>,
         code: Option<PathBuf>,
         minutes: u32,
+        about: Vec<String>,
     },
     Show {
         map: PathBuf,
@@ -69,6 +71,7 @@ enum Request {
         map: PathBuf,
         exe: PathBuf,
         out: Option<PathBuf>,
+        about: Vec<String>,
     },
     Carry {
         old: PathBuf,
@@ -87,7 +90,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
     let mut files = Vec::new();
     let (mut copies, mut gap, mut kind) = (3, 5, None);
     let (mut names, mut counts, mut out) = (true, false, None);
-    let (mut code, mut minutes) = (None, 30);
+    let (mut code, mut minutes, mut about) = (None, 30, Vec::new());
     let mut rest = rest.iter();
     while let Some(flag) = rest.next() {
         if !flag.starts_with("--") && !command.is_empty() {
@@ -117,6 +120,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
                 kind = Some(value.parse().map_err(|_| "--kind needs a number")?);
             }
             ("" | "show", "--code") => code = Some(PathBuf::from(value)),
+            ("" | "code", "--about") if !value.is_empty() => about.push(value.clone()),
             ("", "--minutes") => minutes = within(flag, value, 600)?,
             ("" | "carry" | "code", "--out") => out = Some(PathBuf::from(value)),
             _ => return Err(format!("unknown option '{flag}'")),
@@ -133,6 +137,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
             map: files.next().ok_or("pass the map and the program file")?,
             exe: files.next().ok_or("pass the program file as well")?,
             out,
+            about,
         },
         "carry" => Request::Carry {
             old: files.next().ok_or("pass the old map and the new one")?,
@@ -150,6 +155,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
                 out,
                 code,
                 minutes,
+                about,
             }
         }
     };
@@ -193,7 +199,12 @@ fn run(request: &Request) -> Result<ExitCode, String> {
                 print!("{}", code.summary(&map, *kind));
             }
         }
-        Request::Code { map, exe, out } => {
+        Request::Code {
+            map,
+            exe,
+            out,
+            about,
+        } => {
             let map = read(map)?;
             let bytes = std::fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
             if file_sha256(&bytes) != map.build {
@@ -202,7 +213,7 @@ fn run(request: &Request) -> Result<ExitCode, String> {
             let image = PeImage::from_file_bytes(&bytes).map_err(|e| e.to_string())?;
             let report = Classes::find(&image)?.report();
             let file = FromFile::new(&report);
-            let found = code(&map, &chosen(&map), &Effects::default(), Some(&file), 0);
+            let found = code(&map, &chosen(&map, &[], about), &Effects::default(), Some(&file), 0);
             print!("{}", found.summary(&map, None));
             if let Some(path) = out {
                 write(path, &found)?;
@@ -263,6 +274,7 @@ fn look(request: &Request) -> Result<(), String> {
         out,
         code: code_out,
         minutes,
+        about,
     } = request
     else {
         return Ok(());
@@ -315,7 +327,7 @@ fn look(request: &Request) -> Result<(), String> {
             }
         }
     }
-    let about = About {
+    let game = About {
         build: file_sha256(&exe),
         copied_by: how.name().into(),
         moments,
@@ -331,7 +343,7 @@ fn look(request: &Request) -> Result<(), String> {
         copies => Looks::Copies(copies),
     };
     let say = |line: &str| eprintln!("{:.0} s: {line}", start.elapsed().as_secs_f64());
-    let (mut found, members) = map_with_members(&looks, about, &|table| classes.get(&table).cloned(), &say)?;
+    let (mut found, members) = map_with_members(&looks, game, &|table| classes.get(&table).cloned(), &say)?;
     if !names {
         found = found.without_names();
     }
@@ -348,7 +360,7 @@ fn look(request: &Request) -> Result<(), String> {
         return Ok(());
     };
 
-    let chosen = chosen(&found);
+    let chosen = chosen(&found, &members, about);
     let world = World::new(last)?;
     let report = PeImage::from_file_bytes(&exe)
         .map_err(|e| e.to_string())
@@ -395,7 +407,7 @@ mod tests {
     #[test]
     fn a_look_names_one_game_and_a_sensible_number_of_copies() {
         let good = parse(&args(
-            "--process game.exe --copy live --copies 4 --gap 10 --counts --code a.json --minutes 5",
+            "--process game.exe --copy live --copies 4 --gap 10 --counts --code a.json --minutes 5 --about npc",
         ));
         assert!(matches!(
             good,
@@ -434,7 +446,7 @@ mod tests {
             Ok(Request::Show { code: Some(_), .. })
         ));
         assert!(matches!(
-            parse(&args("code map.json game.exe --out code.json")),
+            parse(&args("code map.json game.exe --out code.json --about npc")),
             Ok(Request::Code { out: Some(_), .. })
         ));
         assert!(matches!(

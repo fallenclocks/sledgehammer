@@ -130,10 +130,16 @@ pub struct Lead {
     pub other_changes: usize,
 }
 
-/// The kinds of a map that functions are looked for, the most interesting first.
+/// The kinds of a map that functions are looked for, the most interesting first: those whose
+/// class name has one of the texts `about` in it, and then what the map's lists tell.
+/// `members` has the things of every kind, when they are known.
 #[must_use]
-pub fn chosen(map: &Map) -> Vec<usize> {
-    let mut out: Vec<usize> = Vec::new();
+pub fn chosen(map: &Map, members: &[Vec<u64>], about: &[String]) -> Vec<usize> {
+    let is_wanted = |k: &usize| {
+        let name = map.kinds[*k].name.as_deref().unwrap_or("").to_lowercase();
+        about.iter().any(|a| name.contains(&a.to_lowercase()))
+    };
+    let mut out: Vec<usize> = (0..map.kinds.len()).filter(is_wanted).collect();
     let lists = [&map.societies, &map.world, &map.hubs, &map.world_objects];
     let longest = lists.iter().map(|l| l.len()).max().unwrap_or(0);
     // Each list has its best first, so they take turns after the people.
@@ -147,11 +153,36 @@ pub fn chosen(map: &Map) -> Vec<usize> {
     for k in all.flat_map(|k| [k].into_iter().chain(few(k)).collect::<Vec<_>>()) {
         let kind = &map.kinds[k];
         if kind.inside.is_none() && kind.members > 0 && kind.size > 0 && !out.contains(&k) {
+            let whole = around(map, members, k).filter(|j| !out.contains(j));
+            out.extend(whole);
             out.push(k);
         }
     }
     out.truncate(KINDS);
     out
+}
+
+/// The class that the things of kind `k` are a part of. A part with a table of its own looks
+/// like a thing, and can be in the map's lists in place of what it belongs to.
+fn around(map: &Map, members: &[Vec<u64>], k: usize) -> Option<usize> {
+    let parts = members.get(k)?;
+    let some = [0, parts.len() / 2, parts.len().checked_sub(1)?].map(|i| parts[i]);
+    let offset = |whole: &[u64], part: u64| {
+        let before = whole.partition_point(|&m| m < part).checked_sub(1)?;
+        Some(part - whole[before])
+    };
+    (0..map.kinds.len())
+        .filter(|&j| {
+            let (kind, whole) = (&map.kinds[j], &members[j]);
+            let first = offset(whole, some[0]);
+            j != k
+                && kind.table.is_some()
+                && whole.len() * 2 >= parts.len()
+                && parts.len() >= 6
+                && first.is_some_and(|o| o < kind.size as u64)
+                && some.iter().all(|&part| offset(whole, part) == first)
+        })
+        .max_by_key(|&j| map.kinds[j].size)
 }
 
 /// The things of the chosen kinds. `members` has those of every kind of the map.
