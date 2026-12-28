@@ -174,7 +174,22 @@ Cyberpunk 2077 2.31 to 2.51, class names hidden, on the 1,656 classes that are i
 | with both program files | 1,341 | 7 | 308 | 1,155 of 1,156 |
 | the same, but no function matched by text | 1,082 | 12 | 562 | 760 of 762 |
 
-Only the first line is a blind test: the rest was built and tuned on this pair, and no other pair of a commercial game was tried. The last line is nearer to what a game without texts in its program would give. People, weapons, inventories and attitudes were found as sure, and the player as not sure. Cars were not, as only 8 were loaded: kinds with fewer than 12 members are not looked for by their looks. Of 875 pointers in the kinds found that could be checked, 873 were followed to the right place and 2 were not found; 43 of them had moved.
+Only the first line is a blind test: the rest was built and tuned on this pair. The last line is nearer to what a game without texts in its program would give.
+
+A third version, 2.21, was then scanned with the rules written down before and nothing changed after:
+
+| Update | Right | Wrong | Not found | Of the sure ones |
+| --- | --- | --- | --- | --- |
+| 2.21 to 2.31, both program files | 1,473 of 1,698 (87%) | 4 | 221 | 1,407 of 1,408 |
+| the same, no function matched by text | 1,332 (78%) | 11 | 355 | 1,124 of 1,127 |
+| 2.21 to 2.51, both program files | 1,344 of 1,685 (80%) | 10 | 331 | 1,162 of 1,162 |
+| the same, no function matched by text | 1,087 (65%) | 17 | 581 | 795 of 796 |
+
+- No table was at its old address in either update.
+- People, weapons, inventories, attitudes and stats were found as sure in both, and the player as not sure. Cars were found where 58 and 47 were loaded, not where only 8 were: kinds with fewer than 12 members are not looked for by their looks. So scan a busy place.
+- **What an update changed is the weak spot.** Of 103 classes with another size or another place for a value in 2.51, 53 were found, 4 of the finds were wrong and 46 were missing.
+- Pointers to a known class, which favor the tool as it uses them too: 1,970 of 1,973 were followed to the right place in the two pairs, 56 of them to a new one.
+- The scores cover only classes with a name, about 1,700 of 11,339 kinds large enough to look for. Only the 2.21 side was new, and it is one game.
 
 ## Limits
 
