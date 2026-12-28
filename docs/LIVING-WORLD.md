@@ -174,7 +174,7 @@ People were found again, as sure, both times.
 - **A function that is listed is a lead.** Call it in the running game, or watch it run, before relying on it.
 - **It finds structure, not meaning.** "Married" is a guess that a person makes from "one each, and it points back".
 - **Numbers that look like IDs.** Of 18 values that the tool took for IDs in Widelands, 10 were small numbers that fit by chance.
-- **Sizes that the program file does not tell can be far too small.** In Cyberpunk 2077 3.0, the rule from what stands behind a thing cut 52 of 191 named classes of more than 256 bytes short, half of them to 43% of their size or less. The sizes from the file were right for all 306 classes that could be checked, without the game's own list of types.
+- **Sizes that the program file does not tell can be far too small.** In Cyberpunk 2077 2.51, the rule from what stands behind a thing cut 52 of 191 named classes of more than 256 bytes short, half of them to 43% of their size or less. The sizes from the file were right for all 306 classes that could be checked, without the game's own list of types.
 - **Without classes it is weaker.** Kinds can be split or mixed, and sizes can be too small, as in Freeciv.
 - **Values kept apart.** An engine that keeps each value of all people in a column of its own has no record to find. The columns show up as lists.
 - **Only what is loaded.** People in a town that the game has not loaded are not in memory.
