@@ -125,7 +125,30 @@ Calls need a copy. When Windows makes none, only the file is read; `--copy pause
 
 `carry` uses class names when both versions have them. Otherwise it compares the order of the values, the size, the number of members, the kinds it is tied to and the order of the tables in the program. A match is `sure` when each side fits the other clearly better than anything else. Check the others by hand. When all but one of the types that share a class in the program are found, the last one is told too, never as `sure`: the player is one of a kind and has little to compare.
 
-An update can shuffle the order of the tables, so `carry` first measures on its best finds whether the order held. With both program files, `carry old.json new.json --old-exe old.exe --new-exe new.exe` also finds tables by the functions in them: the functions are matched as `match-builds` does it, and tables that hold the same ones, and as many, are the same. That also finds what is one of a kind.
+An update can shuffle the order of the tables, so `carry` first measures on its best finds whether the order held. With both program files, `carry old.json new.json --old-exe old.exe --new-exe new.exe` also finds tables by the functions in them: the functions are matched as `match-builds` does it, and tables that hold the same ones are the same. A table may have become a little longer or shorter if what both hold is still in the same place. That also finds what is one of a kind.
+
+What was found then leads to more (`led` in the file): when a person in both versions points to something in the same place, that is the same thing too, however much the update changed it. Such a match is `sure` when it comes from a sure one that always points there, and the thing kept about its size.
+
+**Names for an address library.** When you know what a value is, write it down in a file of names. `kind` is the number that `show` gives, and the values are named by the ID that mods will use:
+
+```json
+{
+  "schema": "sledgehammer.living-world-names/1",
+  "build": "<the hash of the program file, as in the map>",
+  "kinds": {
+    "Resident": {
+      "kind": 12,
+      "values": {
+        "resident.opinion": { "offset": 160, "type": "f32", "description": "How much this person likes the player" }
+      }
+    }
+  }
+}
+```
+
+`living-world ids map.json names.json game.exe --out ids.json` finds the functions that surely use each value and makes IDs with up to three signatures, each in another function. FableExt takes them with `fablex addrlib merge`. After an update, `carry` with `--names names.json --names-out names-new.json` moves the names. What was not found surely gets `"check": true` and no ID until you have looked at it and taken that out.
+
+Only values of kinds with a table can get an ID, and only where the program file is unpacked and has code that surely belongs to the class.
 
 Some games keep a label for each class, such as a hash of its name, at a place that leads from every object. `--label` writes it to the map, as bytes in hex from address to address. `carry` does not use the labels to find anything. It counts how many of its finds have the same label in both versions, which tells how far it can be trusted.
 
@@ -161,8 +184,8 @@ The method was made while looking at Cataclysm. The first run on Dungeon Crawl d
 
 | Versions | Could be found | Said | Right | Of the sure ones |
 | --- | --- | --- | --- | --- |
-| 0.47.04 to 0.47.05, a small update | 279 | 232 | 223 | 196 of 196 |
-| 0.44.12 to 0.47.04, about two years | 246 | 150 | 139 | 98 of 101 |
+| 0.47.04 to 0.47.05, a small update | 279 | 243 | 234 | 202 of 202 |
+| 0.44.12 to 0.47.04, about two years | 246 | 160 | 148 | 101 of 104 |
 
 People were found again, as sure, both times.
 
@@ -187,9 +210,22 @@ A third version, 2.21, was then scanned with the rules written down before and n
 
 - No table was at its old address in either update.
 - People, weapons, inventories, attitudes and stats were found as sure in both, and the player as not sure. Cars were found where 58 and 47 were loaded, not where only 8 were: kinds with fewer than 12 members are not looked for by their looks. So scan a busy place.
-- **What an update changed is the weak spot.** Of 103 classes with another size or another place for a value in 2.51, 53 were found, 4 of the finds were wrong and 46 were missing.
+- **What an update changed was the weak spot.** Of 103 classes with another size or another place for a value in 2.51, 53 were found, 4 of the finds were wrong and 46 were missing.
 - Pointers to a known class, which favor the tool as it uses them too: 1,970 of 1,973 were followed to the right place in the two pairs, 56 of them to a new one.
 - The scores cover only classes with a name, about 1,700 of 11,339 kinds large enough to look for. Only the 2.21 side was new, and it is one game.
+
+Most of the changed ones had grown too much for the limits, so `carry` now follows what the finds lead to, whatever its size. The same three versions showed what to change, so **these numbers are not blind**:
+
+| Update, both program files | Right | Wrong | Not found | Of the sure ones | Changed classes found |
+| --- | --- | --- | --- | --- | --- |
+| 2.21 to 2.31 | 1,519 of 1,698 (89%) | 6 | 173 | 1,396 of 1,397 | 10 of 24 |
+| 2.21 to 2.51 | 1,420 of 1,685 (84%) | 15 | 250 | 1,204 of 1,204 | 75 of 103, before 53 |
+| 2.31 to 2.51 | 1,418 of 1,656 (86%) | 7 | 231 | 1,199 of 1,199 | 65 of 94 |
+| 2.21 to 2.51, no function matched by text | 1,157 (69%) | 22 | 506 | 829 of 830 | 71 of 103 |
+
+A few more sure finds are wrong among classes with fewer than 12 members and among those without a name in both, which the table leaves out.
+
+**Names and IDs.** 621 values of 48 classes in 2.21 got names by a script. 201 of them could become IDs, 108 with one signature only. For nearly all others no code was found that surely uses the value. `carry` found 591 in 2.51 and marked 131 of them to be checked. Of the 74 that point to a known class, all were followed right, and 9 of those had moved. The signatures alone found only 21 of the 201 in 2.51, and 2 of these led to another value.
 
 ## Limits
 
