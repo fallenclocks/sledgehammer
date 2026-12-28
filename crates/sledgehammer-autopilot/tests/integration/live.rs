@@ -1237,7 +1237,11 @@ fn a_game_that_dies_early_is_a_crash() {
 fn the_time_limit_ends_a_session_and_a_harvest_ends_itself() {
     let l = Live::new("Game.exe", "ask");
     l.answer_on_sleep("yes", "person:owner");
-    let mut d = l.driver();
+    // The launcher is a real process and the clock is not: 30 s of grace are over after
+    // 120 short sleeps, before a busy machine has let the launcher start and exit.
+    let mut world = l.world();
+    world.end_grace = Duration::from_secs(3600);
+    let mut d = LiveDriver::new(world);
     let mut link = l.link(0);
     d.start(&l.ctx(), SessionKind::Trace, "trace", &mut link)
         .unwrap();

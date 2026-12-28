@@ -9,7 +9,7 @@ use sledgehammer_index::classes::{
     ArgumentReport, ClassReport, ClassesReport, Grade, MemberReport, MemberUser,
 };
 
-use super::carry::{carry, By};
+use super::carry::{carry, carry_with, By};
 use super::code::{chosen, classes, code, groups, Code, FromFile, Trust};
 use super::map::{map, map_with_members, About, KindSeen, Map};
 use super::ties::Sort;
@@ -511,6 +511,20 @@ fn people_are_found_again_in_the_next_version() {
         (second.to, second.by, second.sure),
         (last.1, By::Rest, false)
     );
+
+    // The program files tell which table is which, also for what has little to compare.
+    let mut worlds = [old, new];
+    for (map, table) in worlds.iter_mut().zip([0x700, 0x900]) {
+        map.kinds.last_mut().unwrap().table = Some(table);
+    }
+    let [old, new] = worlds;
+    let find = |tables: &[(u64, u64)]| {
+        let carried = carry_with(&old, &new, &tables.iter().copied().collect());
+        let kind = carried.kinds.iter().find(|m| m.from == last.0);
+        kind.map(|m| (m.to, m.by, m.sure))
+    };
+    assert_eq!(find(&[]), None);
+    assert_eq!(find(&[(0x700, 0x900)]), Some((last.1, By::Code, true)));
 }
 
 #[test]

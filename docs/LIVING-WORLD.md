@@ -125,6 +125,8 @@ Calls need a copy. When Windows makes none, only the file is read; `--copy pause
 
 `carry` uses class names when both versions have them. Otherwise it compares the order of the values, the size, the number of members, the kinds it is tied to and the order of the tables in the program. A match is `sure` when each side fits the other clearly better than anything else. Check the others by hand. When all but one of the types that share a class in the program are found, the last one is told too, never as `sure`: the player is one of a kind and has little to compare.
 
+An update can shuffle the order of the tables, so `carry` first measures on its best finds whether the order held. With both program files, `carry old.json new.json --old-exe old.exe --new-exe new.exe` also finds tables by the functions in them: the functions are matched as `match-builds` does it, and tables that hold the same ones, and as many, are the same. That also finds what is one of a kind.
+
 Some games keep a label for each class, such as a hash of its name, at a place that leads from every object. `--label` writes it to the map, as bytes in hex from address to address. `carry` does not use the labels to find anything. It counts how many of its finds have the same label in both versions, which tells how far it can be trusted.
 
 ## Measured
@@ -160,16 +162,26 @@ The method was made while looking at Cataclysm. The first run on Dungeon Crawl d
 | Versions | Could be found | Said | Right | Of the sure ones |
 | --- | --- | --- | --- | --- |
 | 0.47.04 to 0.47.05, a small update | 279 | 232 | 223 | 196 of 196 |
-| 0.44.12 to 0.47.04, about two years | 246 | 157 | 139 | 94 of 98 |
+| 0.44.12 to 0.47.04, about two years | 246 | 150 | 139 | 98 of 101 |
 
 People were found again, as sure, both times.
 
+Cyberpunk 2077 2.31 to 2.51, class names hidden, on the 1,656 classes that are in both maps and can be told apart by name. This update moved every table and shuffled their order:
+
+| `carry` | Right | Wrong | Not found | Of the sure ones |
+| --- | --- | --- | --- | --- |
+| before this pair was seen | 909 | 25 | 722 | 550 of 555 |
+| with both program files | 1,341 | 7 | 308 | 1,155 of 1,156 |
+| the same, but no function matched by text | 1,082 | 12 | 562 | 760 of 762 |
+
+Only the first line is a blind test: the rest was built and tuned on this pair, and no other pair of a commercial game was tried. The last line is nearer to what a game without texts in its program would give. People, weapons, inventories and attitudes were found as sure, and the player as not sure. Cars were not, as only 8 were loaded: kinds with fewer than 12 members are not looked for by their looks. Of 875 pointers in the kinds found that could be checked, 873 were followed to the right place and 2 were not found; 43 of them had moved.
+
 ## Limits
 
-- **One commercial game has been tried.** Oblivion Remastered, 6 to 9 GB in use: one to two minutes and 1.3 to 2 GB for the tool, in `live`, as Windows made no copy. The records of people are in the first quarter of the list of the world, with all their factions, schedules and spells, their race and class. The list was made with a map of this game at hand. All but 3 of 2,237 owners of houses and things were told, and the opinions of factions on each other. So were ranks in a faction and what people carry. In a later run so were how 51 people feel about the player and 96% of what is in containers. That run also showed about 120 sorts of false tie, read from behind the end of a thing; the rules against those were made after it. It stores only changes in how one person feels about another, for 58 people when this was seen, and works out the rest.
+- **Two commercial games have been tried.** Cyberpunk 2077: about 8 minutes with functions, 3 to 4 GB for the tool, and the game was needed for 4 seconds. Oblivion Remastered, 6 to 9 GB in use: one to two minutes and 1.3 to 2 GB for the tool, in `live`, as Windows made no copy. The records of people are in the first quarter of the list of the world, with all their factions, schedules and spells, their race and class. The list was made with a map of this game at hand. All but 3 of 2,237 owners of houses and things were told, and the opinions of factions on each other. So were ranks in a faction and what people carry. In a later run so were how 51 people feel about the player and 96% of what is in containers. That run also showed about 120 sorts of false tie, read from behind the end of a thing; the rules against those were made after it. It stores only changes in how one person feels about another, for 58 people when this was seen, and works out the rest.
 - **Matching between two starts of that game,** without names: about 98 to 99 of 100 sure matches that could be checked were right. A third of the classes were not matched. No patch has been tried.
 - **Linked lists** are read as lists when each entry is a pointer to the thing and one to the next entry. Chains that run through the things themselves are not followed.
-- **Functions behind a value: no commercial game has been tried,** and none built with Microsoft's compiler. The road through the program file was measured on its own, not together with the calls.
+- **Functions behind a value: only 15 were checked in a commercial game,** Cyberpunk 2077. All write where it says, one of them does something else than told, and most set a person up or remove one.
 - **Many functions are missed.** Of about 14 functions that change what a person in Cataclysm thinks of somebody, 3 were found. The others need something that was not there at that moment, such as an open conversation or a finished mission.
 - **A function that is listed is a lead.** Call it in the running game, or watch it run, before relying on it.
 - **It finds structure, not meaning.** "Married" is a guess that a person makes from "one each, and it points back".

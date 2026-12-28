@@ -1,11 +1,14 @@
 //! CLI handler for `sledgehammer-discover living-world`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use sledgehammer_discover::living::carry::carry;
+use sledgehammer_diff::match_builds::match_builds;
+use sledgehammer_discover::living::carry::carry_with;
 use sledgehammer_discover::living::code::{chosen, code, Code, FromFile};
 use sledgehammer_discover::living::map::{Map, LIVING_WORLD_SCHEMA};
+use sledgehammer_discover::living::tables::pair;
 use sledgehammer_discover::naming::file_sha256;
 use sledgehammer_emu::frozen::effects::Effects;
 use sledgehammer_index::classes::Classes;
@@ -18,6 +21,7 @@ Usage: sledgehammer-discover living-world (--process <game.exe> | --pid N) [opti
        sledgehammer-discover living-world show <map.json> [--kind N] [--code <code.json>]
        sledgehammer-discover living-world code <map.json> <game.exe> [--out <code.json>]
        sledgehammer-discover living-world carry <old.json> <new.json> [--out <carry.json>]
+                   [--old-exe <game.exe> --new-exe <game.exe>]
 
 Looks at a running game's memory a few times, some seconds apart, and works out what its world
 is made of: the kinds of things, what each of their values does, and who belongs to whom.
@@ -50,6 +54,8 @@ Options:
   --about <text>        Look for the functions of classes with this in their name first
                         (repeatable)
   --minutes <N>         Stop calling functions after about this long (default 30)
+  --old-exe <game.exe>  With --new-exe, for `carry`: the two program files, unpacked. Kinds with a
+                        table are then found by the functions in it, which takes minutes
   --out <file.json>     Write the map (sledgehammer.living-world/1) or what was carried
                         (sledgehammer.living-world-carry/1); keep both private";
 
@@ -82,6 +88,7 @@ enum Request {
     Carry {
         old: PathBuf,
         new: PathBuf,
+        exes: Option<(PathBuf, PathBuf)>,
         out: Option<PathBuf>,
     },
 }
@@ -97,6 +104,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
     let (mut copies, mut gap, mut kind) = (3, 5, None);
     let (mut names, mut counts, mut out) = (true, false, None);
     let mut label = Vec::new();
+    let (mut old_exe, mut new_exe) = (None, None);
     let (mut code, mut minutes, mut about) = (None, 30, Vec::new());
     let mut rest = rest.iter();
     while let Some(flag) = rest.next() {
@@ -128,6 +136,8 @@ fn parse(args: &[String]) -> Result<Request, String> {
                 label = (value.split(',').map(step).collect::<Result<_, _>>())
                     .map_err(|_| "--label needs hex numbers with commas between them")?;
             }
+            ("carry", "--old-exe") => old_exe = Some(PathBuf::from(value)),
+            ("carry", "--new-exe") => new_exe = Some(PathBuf::from(value)),
             ("show", "--kind") => {
                 kind = Some(value.parse().map_err(|_| "--kind needs a number")?);
             }
@@ -154,6 +164,11 @@ fn parse(args: &[String]) -> Result<Request, String> {
         "carry" => Request::Carry {
             old: files.next().ok_or("pass the old map and the new one")?,
             new: files.next().ok_or("pass the new map as well")?,
+            exes: match (old_exe, new_exe) {
+                (None, None) => None,
+                (Some(old), Some(new)) => Some((old, new)),
+                _ => return Err("--old-exe and --new-exe go together".into()),
+            },
             out,
         },
         _ => {
@@ -218,10 +233,7 @@ fn run(request: &Request) -> Result<ExitCode, String> {
             about,
         } => {
             let map = read(map)?;
-            let bytes = std::fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
-            if file_sha256(&bytes) != map.build {
-                return Err("the map was made with another version of this program".into());
-            }
+            let bytes = program(&map, exe)?;
             let image = PeImage::from_file_bytes(&bytes).map_err(|e| e.to_string())?;
             let report = Classes::find(&image)?.report();
             let file = FromFile::new(&report);
@@ -237,9 +249,18 @@ fn run(request: &Request) -> Result<ExitCode, String> {
                 write(path, &found)?;
             }
         }
-        Request::Carry { old, new, out } => {
+        Request::Carry {
+            old,
+            new,
+            exes,
+            out,
+        } => {
             let (old, new) = (read(old)?, read(new)?);
-            let carried = carry(&old, &new);
+            let tables = match exes {
+                Some((one, other)) => same_tables((&old, one), (&new, other))?,
+                None => HashMap::new(),
+            };
+            let carried = carry_with(&old, &new, &tables);
             print!("{}", carried.summary(&old, &new));
             if let Some(path) = out {
                 write(path, &carried)?;
@@ -247,6 +268,46 @@ fn run(request: &Request) -> Result<ExitCode, String> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The program of a map.
+fn program(map: &Map, exe: &Path) -> Result<Vec<u8>, String> {
+    let bytes = std::fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    if file_sha256(&bytes) != map.build {
+        let exe = exe.display();
+        return Err(format!(
+            "{exe}: its map was made with another version of it"
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Which tables of the old program are which in the new one, by the functions in them.
+fn same_tables(
+    (old, old_exe): (&Map, &Path),
+    (new, new_exe): (&Map, &Path),
+) -> Result<HashMap<u64, u64>, String> {
+    let bytes = [program(old, old_exe)?, program(new, new_exe)?];
+    let [one, other] = &bytes;
+    let image = |bytes| PeImage::from_file_bytes(bytes).map_err(|e| e.to_string());
+    let (one, other) = (image(one)?, image(other)?);
+    let tables = |image: &PeImage<'_>| -> Result<_, String> {
+        let report = Classes::find(image)?.report();
+        Ok(FromFile::new(&report).tables())
+    };
+    let (ours, theirs) = (tables(&one)?, tables(&other)?);
+    let functions = match_builds(&one, &old.build, &other, &new.build)?;
+    let functions: HashMap<u64, u64> = (functions.matches.iter())
+        .filter_map(|m| Some((m.old_rva.into(), m.new_rva?.into())))
+        .collect();
+    let pairs = pair(&ours, &theirs, &functions);
+    eprintln!(
+        "{} functions and {} of {} tables found again in the program file",
+        functions.len(),
+        pairs.len(),
+        ours.len()
+    );
+    Ok(pairs)
 }
 
 fn read(path: &Path) -> Result<Map, String> {
@@ -273,7 +334,6 @@ fn look(_: &Request) -> Result<(), String> {
 
 #[cfg(windows)]
 fn look(request: &Request) -> Result<(), String> {
-    use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
     use sledgehammer_discover::living::code::{classes as objects, groups};
@@ -503,6 +563,7 @@ mod tests {
         for bad in [
             "show",
             "carry old.json",
+            "carry old.json new.json --old-exe a.exe",
             "show a.json b.json",
             "show a.json --pid 4",
             "code map.json",
