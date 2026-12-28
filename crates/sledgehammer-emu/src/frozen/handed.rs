@@ -45,7 +45,7 @@ struct Read {
 /// Things kept for one argument.
 const KEPT: usize = 4;
 /// Guesses that may lie between what is known and what is said, at most.
-const FARTHEST: usize = 3;
+const FARTHEST: usize = 2;
 /// Bytes of one function that are read.
 const LONGEST: u64 = 1 << 16;
 /// The registers of the four arguments, by number.
