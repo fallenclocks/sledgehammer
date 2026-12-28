@@ -34,7 +34,7 @@ pub use named::Naming;
 pub use report::{
     ArgumentReport, ClassReport, ClassesReport, Linked, MemberReport, MemberUser, CLASSES_SCHEMA,
 };
-pub use users::{MemberUsers, Owner, Question, User, MEMBER_USERS_SCHEMA};
+pub use users::{MemberSite, MemberUsers, Owner, Question, User, MEMBER_USERS_SCHEMA};
 
 use crate::engine_pack::build_epoch::rich_entries;
 use crate::values::{self, Kind, Value};

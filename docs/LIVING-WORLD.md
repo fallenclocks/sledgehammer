@@ -129,6 +129,27 @@ An update can shuffle the order of the tables, so `carry` first measures on its 
 
 What was found then leads to more (`led` in the file): when a person in both versions points to something in the same place, that is the same thing too, however much the update changed it. Such a match is never `sure`.
 
+**Names for an address library.** When you know what a value is, write it down in a file of names. `kind` is the number that `show` gives, and the values are named by the ID that mods will use:
+
+```json
+{
+  "schema": "sledgehammer.living-world-names/1",
+  "build": "<the hash of the program file, as in the map>",
+  "kinds": {
+    "Resident": {
+      "kind": 12,
+      "values": {
+        "resident.opinion": { "offset": 160, "type": "f32", "description": "How much this person likes the player" }
+      }
+    }
+  }
+}
+```
+
+`living-world ids map.json names.json game.exe --out ids.json` finds the functions that surely use each value and makes IDs with up to three signatures, each in another function. FableExt takes them with `fablex addrlib merge`. After an update, `carry` with `--names names.json --names-out names-new.json` moves the names. What was not found surely gets `"check": true` and no ID until you have looked at it and taken that out.
+
+Only values of kinds with a table can get an ID, and only where the program file is unpacked and has code that surely belongs to the class.
+
 Some games keep a label for each class, such as a hash of its name, at a place that leads from every object. `--label` writes it to the map, as bytes in hex from address to address. `carry` does not use the labels to find anything. It counts how many of its finds have the same label in both versions, which tells how far it can be trusted.
 
 ## Measured

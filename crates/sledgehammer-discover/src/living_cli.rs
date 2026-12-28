@@ -8,6 +8,7 @@ use sledgehammer_diff::match_builds::match_builds;
 use sledgehammer_discover::living::carry::carry_with;
 use sledgehammer_discover::living::code::{chosen, code, Code, FromFile};
 use sledgehammer_discover::living::map::{Map, LIVING_WORLD_SCHEMA};
+use sledgehammer_discover::living::names::Names;
 use sledgehammer_discover::living::tables::{add_seen, pair};
 use sledgehammer_discover::naming::file_sha256;
 use sledgehammer_emu::frozen::effects::Effects;
@@ -22,6 +23,9 @@ Usage: sledgehammer-discover living-world (--process <game.exe> | --pid N) [opti
        sledgehammer-discover living-world code <map.json> <game.exe> [--out <code.json>]
        sledgehammer-discover living-world carry <old.json> <new.json> [--out <carry.json>]
                    [--old-exe <game.exe> --new-exe <game.exe>]
+                   [--names <names.json> --names-out <names-new.json>]
+       sledgehammer-discover living-world ids <map.json> <names.json> <game.exe>
+                   [--game <name>] [--out <ids.json>]
 
 Looks at a running game's memory a few times, some seconds apart, and works out what its world
 is made of: the kinds of things, what each of their values does, and who belongs to whom.
@@ -33,7 +37,8 @@ every function on the things of the map, in the copy, and reads the program file
 
 `show` prints a map, or one kind of it, and with --code the functions behind it. `code` finds
 functions for a map that is already there, from the program file alone. `carry` finds the kinds
-of an old map again in the map of another version of the game. These read files only.
+of an old map again in the map of another version of the game. `ids` makes IDs for an address
+library out of values that you gave names to. These read files only.
 
 Options:
   --process <game.exe>  The running game, by the name of its program file
@@ -56,6 +61,9 @@ Options:
   --minutes <N>         Stop calling functions after about this long (default 30)
   --old-exe <game.exe>  With --new-exe, for `carry`: the two program files, unpacked. Kinds with a
                         table are then found by the functions in it, which takes minutes
+  --names <names.json>  With --names-out, for `carry`: also move the names of values
+                        (sledgehammer.living-world-names/1) to the new version
+  --game <name>         For `ids`: the game in the table (default fable)
   --out <file.json>     Write the map (sledgehammer.living-world/1) or what was carried
                         (sledgehammer.living-world-carry/1); keep both private";
 
@@ -89,13 +97,21 @@ enum Request {
         old: PathBuf,
         new: PathBuf,
         exes: Option<(PathBuf, PathBuf)>,
+        names: Option<(PathBuf, PathBuf)>,
+        out: Option<PathBuf>,
+    },
+    Ids {
+        map: PathBuf,
+        names: PathBuf,
+        exe: PathBuf,
+        game: String,
         out: Option<PathBuf>,
     },
 }
 
 fn parse(args: &[String]) -> Result<Request, String> {
     let (command, rest) = match args.first().map(String::as_str) {
-        Some(command @ ("show" | "carry" | "code")) => (command, &args[1..]),
+        Some(command @ ("show" | "carry" | "code" | "ids")) => (command, &args[1..]),
         _ => ("", args),
     };
     let mut game = Game::default();
@@ -105,6 +121,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
     let (mut names, mut counts, mut out) = (true, false, None);
     let mut label = Vec::new();
     let (mut old_exe, mut new_exe) = (None, None);
+    let (mut names_in, mut names_out, mut title) = (None, None, "fable".to_owned());
     let (mut code, mut minutes, mut about) = (None, 30, Vec::new());
     let mut rest = rest.iter();
     while let Some(flag) = rest.next() {
@@ -138,13 +155,16 @@ fn parse(args: &[String]) -> Result<Request, String> {
             }
             ("carry", "--old-exe") => old_exe = Some(PathBuf::from(value)),
             ("carry", "--new-exe") => new_exe = Some(PathBuf::from(value)),
+            ("carry", "--names") => names_in = Some(PathBuf::from(value)),
+            ("carry", "--names-out") => names_out = Some(PathBuf::from(value)),
+            ("ids", "--game") => title.clone_from(value),
             ("show", "--kind") => {
                 kind = Some(value.parse().map_err(|_| "--kind needs a number")?);
             }
             ("" | "show", "--code") => code = Some(PathBuf::from(value)),
             ("" | "code", "--about") if !value.is_empty() => about.push(value.clone()),
             ("", "--minutes") => minutes = within(flag, value, 600)?,
-            ("" | "carry" | "code", "--out") => out = Some(PathBuf::from(value)),
+            ("" | "carry" | "code" | "ids", "--out") => out = Some(PathBuf::from(value)),
             _ => return Err(format!("unknown option '{flag}'")),
         }
     }
@@ -169,6 +189,22 @@ fn parse(args: &[String]) -> Result<Request, String> {
                 (Some(old), Some(new)) => Some((old, new)),
                 _ => return Err("--old-exe and --new-exe go together".into()),
             },
+            names: match (names_in, names_out) {
+                (None, None) => None,
+                (Some(from), Some(to)) => Some((from, to)),
+                _ => return Err("--names and --names-out go together".into()),
+            },
+            out,
+        },
+        "ids" => Request::Ids {
+            map: files
+                .next()
+                .ok_or("pass the map, the names and the program file")?,
+            names: files
+                .next()
+                .ok_or("pass the names and the program file as well")?,
+            exe: files.next().ok_or("pass the program file as well")?,
+            game: title,
             out,
         },
         _ => {
@@ -253,9 +289,14 @@ fn run(request: &Request) -> Result<ExitCode, String> {
             old,
             new,
             exes,
+            names,
             out,
         } => {
             let (old, new) = (read(old)?, read(new)?);
+            let named = match names {
+                Some((from, to)) => Some((read_names(from, &old)?, to)),
+                None => None,
+            };
             let tables = match exes {
                 Some((one, other)) => same_tables((&old, one), (&new, other))?,
                 None => HashMap::new(),
@@ -264,6 +305,46 @@ fn run(request: &Request) -> Result<ExitCode, String> {
             print!("{}", carried.summary(&old, &new));
             if let Some(path) = out {
                 write(path, &carried)?;
+            }
+            if let Some((names, path)) = named {
+                let names = names.carry(&carried, &new);
+                let values = || names.kinds.values().flat_map(|k| k.values.values());
+                println!(
+                    "{} named values found again, {} of them to be checked, and {} lost",
+                    values().count(),
+                    values().filter(|v| v.check).count(),
+                    names.lost.len()
+                );
+                write_text(path, &names)?;
+            }
+        }
+        Request::Ids {
+            map,
+            names,
+            exe,
+            game,
+            out,
+        } => {
+            let map = read(map)?;
+            let names = read_names(names, &map)?;
+            let bytes = program(&map, exe)?;
+            let image = PeImage::from_file_bytes(&bytes).map_err(|e| e.to_string())?;
+            let table = names.table(&map, &image, &Classes::find(&image)?, game);
+            println!(
+                "{} IDs, {} of them with one signature only",
+                table.json["ids"]
+                    .as_object()
+                    .map_or(0, serde_json::Map::len),
+                table.single.len()
+            );
+            for id in &table.single {
+                println!("  {id}: one signature, so nothing checks it after an update");
+            }
+            for (id, why) in &table.left_out {
+                println!("  {id} is left out: {why}");
+            }
+            if let Some(path) = out {
+                write_text(path, &table.json)?;
             }
         }
     }
@@ -328,6 +409,20 @@ fn read(path: &Path) -> Result<Map, String> {
     map.check().map_err(bad)?;
     map.bring_up_to_date();
     Ok(map)
+}
+
+fn read_names(path: &Path, map: &Map) -> Result<Names, String> {
+    let bad = |e: String| format!("{}: {e}", path.display());
+    let bytes = std::fs::read(path).map_err(|e| bad(e.to_string()))?;
+    let names: Names = serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))?;
+    names.check(map).map_err(bad)?;
+    Ok(names)
+}
+
+/// Writes a file that people read and change.
+fn write_text<T: serde::Serialize>(path: &Path, what: &T) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(what).map_err(|e| e.to_string())?;
+    std::fs::write(path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn write<T: serde::Serialize>(path: &Path, what: &T) -> Result<(), String> {

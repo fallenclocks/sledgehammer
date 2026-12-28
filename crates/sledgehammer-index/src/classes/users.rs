@@ -117,6 +117,17 @@ pub struct MemberUsers {
 }
 
 /// What speaks for a function that may use the same member.
+/// An instruction that reads or writes a member of a class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemberSite {
+    /// Where its function starts.
+    pub function: u32,
+    /// The instruction.
+    pub at: u32,
+    /// How sure it is that the function works on this class.
+    pub grade: Grade,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Evidence {
     /// The object is the same, or comes from the same place.
@@ -187,6 +198,27 @@ pub(super) struct Found {
 }
 
 impl Classes {
+    /// The instructions that use the member at `offset` of the class with the table at `table`,
+    /// and that have this offset in them. The surest ones come first.
+    #[must_use]
+    pub fn member_sites(&self, table: u32, offset: i64) -> Vec<MemberSite> {
+        let place = self.spread.owner((Class::Table(table), offset));
+        let uses = self.uses.get(&place).into_iter().flatten();
+        let mut sites: Vec<MemberSite> = uses
+            .filter_map(|&(n, k)| {
+                let f = &self.spread.code.facts[n as usize];
+                let access = f.accesses[k as usize];
+                (access.offset == offset).then(|| MemberSite {
+                    function: f.start,
+                    at: access.at,
+                    grade: self.user_grade(n as usize, access.value, place),
+                })
+            })
+            .collect();
+        sites.sort_by_key(|s| (s.grade, s.at));
+        sites
+    }
+
     /// Everyone else who uses a member.
     ///
     /// # Errors

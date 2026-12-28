@@ -1,5 +1,6 @@
 //! A made-up world with families, homes and moods, in two versions of its program.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sledgehammer_emu::frozen::effects::{Does, Effect, Effects};
@@ -12,6 +13,7 @@ use sledgehammer_index::classes::{
 use super::carry::{carry, carry_with, By};
 use super::code::{chosen, classes, code, groups, Code, FromFile, Trust};
 use super::map::{map, map_with_members, About, KindSeen, Map};
+use super::names::{NamedKind, NamedValue, Names, ValueType, NAMES_SCHEMA};
 use super::ties::Sort;
 use super::values::Role;
 use super::{Looks, Moment};
@@ -533,6 +535,50 @@ fn people_are_found_again_in_the_next_version() {
     };
     assert_eq!(find(&[]), None);
     assert_eq!(find(&[(0x700, 0x900)]), Some((last.1, By::Code, true)));
+}
+
+#[test]
+fn names_move_to_the_next_version() {
+    let (old, mut new) = (look(false), look(true));
+    new.build = "1".repeat(64);
+    let value = |offset| NamedValue {
+        offset,
+        value: ValueType::U32,
+        description: String::new(),
+        check: false,
+    };
+    let person = NamedKind {
+        kind: old.societies[0],
+        values: [
+            ("person.feeling".to_owned(), value(0x28)),
+            ("person.nothing".to_owned(), value(0x2a)),
+        ]
+        .into(),
+    };
+    let names = Names {
+        schema: NAMES_SCHEMA.into(),
+        build: old.build.clone(),
+        kinds: [("Person".to_owned(), person)].into(),
+        lost: BTreeSet::new(),
+    };
+    names.check(&old).unwrap();
+    assert!(names.check(&new).is_err());
+
+    let mut carried = carry(&old, &new);
+    let moved = names.carry(&carried, &new);
+    moved.check(&new).unwrap();
+    assert_eq!(moved.lost, ["person.nothing".to_owned()].into());
+    let person = &moved.kinds["Person"];
+    assert_eq!(person.kind, new.societies[0]);
+    assert_eq!(
+        person.values,
+        [("person.feeling".to_owned(), value(0x30))].into()
+    );
+
+    // What is not sure has to be looked at.
+    carried.kinds.iter_mut().for_each(|k| k.sure = false);
+    let moved = names.carry(&carried, &new);
+    assert!(moved.kinds["Person"].values["person.feeling"].check);
 }
 
 #[test]
