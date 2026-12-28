@@ -162,12 +162,24 @@ pub fn carry_with(old: &Map, new: &Map, tables: &HashMap<u64, u64>) -> Carried {
     }
 
     let rest = the_rest(old, new, &found);
-    let mut pairs: Vec<(usize, usize)> = found.into_iter().chain(rest.iter().copied()).collect();
+    let mut pairs: Vec<(usize, usize)> = found
+        .iter()
+        .map(|(&k, &j)| (k, j))
+        .chain(rest.iter().copied())
+        .collect();
     pairs.sort_unstable();
     let kinds = in_parallel(pairs.len(), |i| {
         let (from, to) = pairs[i];
         let lead = leads.get(&from).copied();
-        let fields = align(&old.kinds[from].fields, &new.kinds[to].fields).1;
+        // What a value leads to tells more than what it looks like.
+        let leads_there = |a: &Field, b: &Field| match (a.to.and_then(|k| found.get(&k)), b.to) {
+            (Some(&there), Some(to)) if there == to => 0.5,
+            (Some(_), Some(_)) => -0.5,
+            _ => 0.0,
+        };
+        let (one, other) = (&old.kinds[from], &new.kinds[to]);
+        let fields = align(&one.fields, &other.fields, &leads_there).1;
+        let (small, large) = (one.size.min(other.size), one.size.max(other.size));
         // An object looks much like the part of it that starts a little further on. Then
         // the tables, which both start with, do not match each other.
         let starts = old.kinds[from].table.is_none()
@@ -182,7 +194,13 @@ pub fn carry_with(old: &Map, new: &Map, tables: &HashMap<u64, u64>) -> Carried {
                 None => By::Code,
             },
             lead: lead.unwrap_or(1.0),
-            sure: lead.is_none_or(|l| l >= SURE && starts) && !rest.contains(&(from, to)),
+            sure: match lead {
+                Some(lead) => lead >= SURE && starts,
+                // No update makes a thing several times as large.
+                None => {
+                    !rest.contains(&(from, to)) && (names.contains_key(&from) || large <= 3 * small)
+                }
+            },
             fields,
         }
     });
@@ -334,7 +352,8 @@ fn candidates(
     let society = old.societies.contains(&k);
     for (score, j) in &mut close {
         let other = &new.kinds[*j];
-        *score = align(first(&kind.fields), first(&other.fields)).0 - count_apart(kind, other);
+        *score = align(first(&kind.fields), first(&other.fields), &|_, _| 0.0).0
+            - count_apart(kind, other);
         // Few kinds are tied to themselves both ways, so that says a lot.
         match (society, new.societies.contains(j)) {
             (true, true) => *score += 0.5,
@@ -395,14 +414,15 @@ fn alike(a: &Field, b: &Field) -> Option<f64> {
 }
 
 /// The best way to pair two lists of values without changing their order, and how good it is
-/// for each value.
-fn align(a: &[Field], b: &[Field]) -> (f64, Vec<FieldMoved>) {
+/// for each value. `more` is what else speaks for two values being the same.
+fn align(a: &[Field], b: &[Field], more: &dyn Fn(&Field, &Field) -> f64) -> (f64, Vec<FieldMoved>) {
     let (n, m) = (a.len(), b.len());
     let mut best = vec![0.0_f64; (n + 1) * (m + 1)];
     let at = |i: usize, j: usize| i * (m + 1) + j;
     for i in 0..n {
         for j in 0..m {
-            let pair = alike(&a[i], &b[j]).map_or(f64::MIN, |s| best[at(i, j)] + s);
+            let pair =
+                alike(&a[i], &b[j]).map_or(f64::MIN, |s| best[at(i, j)] + s + more(&a[i], &b[j]));
             best[at(i + 1, j + 1)] = pair.max(best[at(i, j + 1)]).max(best[at(i + 1, j)]);
         }
     }
