@@ -125,6 +125,8 @@ Calls need a copy. When Windows makes none, only the file is read; `--copy pause
 
 `carry` uses class names when both versions have them. Otherwise it compares the order of the values, the size, the number of members, the kinds it is tied to and the order of the tables in the program. A match is `sure` when each side fits the other clearly better than anything else. Check the others by hand. When all but one of the types that share a class in the program are found, the last one is told too, never as `sure`: the player is one of a kind and has little to compare.
 
+An update can shuffle the order of the tables, so `carry` first measures on its best finds whether the order held. With both program files, `carry old.json new.json --old-exe old.exe --new-exe new.exe` also finds tables by the functions in them: the functions are matched as `match-builds` does it, and tables that hold the same ones, and as many, are the same. That also finds what is one of a kind.
+
 Some games keep a label for each class, such as a hash of its name, at a place that leads from every object. `--label` writes it to the map, as bytes in hex from address to address. `carry` does not use the labels to find anything. It counts how many of its finds have the same label in both versions, which tells how far it can be trusted.
 
 ## Measured

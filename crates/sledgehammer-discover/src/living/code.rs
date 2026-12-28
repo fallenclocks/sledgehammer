@@ -290,6 +290,19 @@ impl<'r> FromFile<'r> {
         self.classes.iter().filter_map(size).collect()
     }
 
+    /// The virtual functions of each class, by the address of its table from the start of the
+    /// program.
+    #[must_use]
+    pub fn tables(&self) -> super::tables::TablesOf {
+        let table = |(label, class): (&&str, &&ClassReport)| {
+            let functions = class.virtual_functions.iter();
+            let functions: Vec<u64> = functions.filter_map(|f| number(f)).collect();
+            let table = number(label.strip_prefix("vtable ")?)?;
+            (!functions.is_empty()).then_some((table, functions))
+        };
+        self.classes.iter().filter_map(table).collect()
+    }
+
     /// The name of each class that has one, by the address of its table.
     #[must_use]
     pub fn names(&self, base: u64) -> HashMap<u64, String> {
