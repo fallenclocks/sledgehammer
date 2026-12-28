@@ -218,23 +218,33 @@ def architecture(c):
 
 
 def update_test(c):
-    # docs/LIVING-WORLD.md, "Matching versions": both program files, names hidden, rules
-    # written down before the older version was scanned.
-    rows = [("2.21 to 2.31", 1473, 4, 221), ("2.21 to 2.51", 1344, 10, 331)]
+    # docs/LIVING-WORLD.md, "Matching versions": both program files, names hidden. In the
+    # blind test the rules were written down before the older version was scanned. The later
+    # rules were improved on these same three versions.
+    groups = [("Blind test", "rules fixed before version 2.21 was scanned", "ember",
+               [("2.21 to 2.31", 1473, 4, 221), ("2.21 to 2.51", 1344, 10, 331)]),
+              ("Improved since", "not blind: improved on these same versions", "steel",
+               [("2.21 to 2.31", 1519, 6, 173), ("2.21 to 2.51", 1420, 15, 250)])]
     o = [text(20, 30, "Found again after a real game update, with the names hidden", 19, c["ink"], 700),
          text(20, 54, "Cyberpunk 2077, classes that could be checked", 15, c["soft"])]
-    x0, full = 150, 700
-    for i, (name, right, wrong, lost) in enumerate(rows):
-        y, total = 84 + i * 66, right + wrong + lost
-        a = full * right / total
-        o.append(text(20, y + 25, name, 16, c["ink"], 600))
-        o.append(f'<rect x="{x0}" y="{y}" width="{a:.1f}" height="38" rx="4" fill="{c["ember"]}"/>')
-        o.append(f'<rect x="{x0 + a + 2:.1f}" y="{y}" width="{full - a - 2:.1f}" height="38" rx="4" fill="{c["rest"]}"/>')
-        o.append(text(x0 + full + 14, y + 26, f"{100 * right / total:.0f}%", 22, c["ink"], 700))
-        o.append(text(x0, y + 56, f"{right:,} right", 14, c["soft"]))
-        o.append(text(x0 + full, y + 56, f"{lost} not found, {wrong} wrong", 14, c["soft"], 400, "end"))
-    return svg(940, 220, "Classes found again: 1,473 of 1,698 from 2.21 to 2.31 with 4 wrong, and 1,344 of 1,685 "
-               "from 2.21 to 2.51 with 10 wrong.", "".join(o))
+    x0, full, y = 150, 700, 92
+    for title, note, tone, rows in groups:
+        o.append(text(20, y, title, 16, c[tone], 700))
+        o.append(text(x0 + 16, y, note, 15, c["soft"]))
+        y += 14
+        for name, right, wrong, lost in rows:
+            total = right + wrong + lost
+            a = full * right / total
+            o.append(text(20, y + 23, name, 16, c["ink"], 600))
+            o.append(f'<rect x="{x0}" y="{y}" width="{a:.1f}" height="34" rx="4" fill="{c[tone]}"/>')
+            o.append(f'<rect x="{x0 + a + 2:.1f}" y="{y}" width="{full - a - 2:.1f}" height="34" rx="4" fill="{c["rest"]}"/>')
+            o.append(text(x0 + full + 14, y + 25, f"{100 * right / total:.0f}%", 22, c["ink"], 700))
+            o.append(text(x0, y + 52, f"{right:,} right", 14, c["soft"]))
+            o.append(text(x0 + full, y + 52, f"{lost} not found, {wrong} wrong", 14, c["soft"], 400, "end"))
+            y += 64
+        y += 24
+    return svg(940, y - 18, "Classes found again. Blind test: 87% from 2.21 to 2.31 and 80% from 2.21 to 2.51. "
+               "Improved since, not blind: 89% and 84%.", "".join(o))
 
 
 def main():
