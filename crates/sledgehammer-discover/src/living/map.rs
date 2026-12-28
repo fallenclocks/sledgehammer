@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use super::kinds::{Found, Kinds};
-use super::memory::in_parallel;
+use super::kinds::{spread, Found, Kind, Kinds};
+use super::memory::{in_parallel, Moment};
 use super::ties::{is_society, Sort, Tie, Ties};
 use super::values::{Change, Field, Role, Values};
 use super::watch::Looks;
@@ -59,6 +59,9 @@ pub struct KindSeen {
     /// What the game calls it, when the program file says so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The game's own label for its class, in hex, when it was told where to look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// How many there are. A few of them can be something else.
     pub members: usize,
     /// Bytes of one. It can be too large.
@@ -94,6 +97,27 @@ pub struct About {
     pub moments: Vec<f64>,
     /// Load address of the program.
     pub base: u64,
+    /// How to get from an object to the game's own label for its class: the bytes to add for
+    /// each address on the way, and then for the label, a number of 8 bytes.
+    pub label: Vec<u32>,
+}
+
+/// The label that the members of a class lead to, if nearly all lead to the same.
+fn label(moment: &Moment<'_>, kind: &Kind, way: &[u32]) -> Option<String> {
+    kind.table?;
+    let mut at = spread(&kind.members, 50);
+    if way.is_empty() || at.is_empty() {
+        return None;
+    }
+    for &step in way {
+        let places: Vec<u64> = (at.iter())
+            .map(|a| a.checked_add(step.into()).unwrap_or(0))
+            .collect();
+        at = moment.words_at(&places);
+    }
+    at.sort_unstable();
+    let most = at.chunk_by(|a, b| a == b).max_by_key(|same| same.len())?;
+    (most[0] != 0 && most.len() * 10 >= at.len() * 9).then(|| format!("{:016x}", most[0]))
 }
 
 /// Looks at a game, in copies of its memory or while it runs.
@@ -134,6 +158,7 @@ pub fn map_with_members(
         .zip(&values.fields)
         .map(|(kind, fields)| KindSeen {
             name: kind.table.and_then(name),
+            label: label(last, kind, &about.label),
             members: kind.members.len(),
             size: kind.size,
             table: kind.table.map(|t| t.wrapping_sub(about.base)),
@@ -380,6 +405,7 @@ impl Map {
     pub fn without_names(mut self) -> Self {
         for kind in &mut self.kinds {
             kind.name = None;
+            kind.label = None;
             for f in &mut kind.fields {
                 f.texts.clear();
             }

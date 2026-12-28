@@ -40,6 +40,9 @@ Options:
                         which needs the least memory), pause (the game stands still for each
                         copy, and all of them are held in memory), or auto (default: clone, and
                         live where Windows makes no copy)
+  --label <way>         Also keep the game's own label for each class, to judge a carry by:
+                        bytes in hex from an object to the next address, and so on, and last to
+                        the label, such as 30,18
   --no-names            Leave out class names from the program file and texts from memory
   --counts              Print counts only, safe to share
   --code <code.json>    Find the functions too, and write them (sledgehammer.living-world-code/1).
@@ -57,6 +60,7 @@ enum Request {
         game: Game,
         copies: u32,
         gap: u32,
+        label: Vec<u32>,
         names: bool,
         counts: bool,
         out: Option<PathBuf>,
@@ -92,6 +96,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
     let mut files = Vec::new();
     let (mut copies, mut gap, mut kind) = (3, 5, None);
     let (mut names, mut counts, mut out) = (true, false, None);
+    let mut label = Vec::new();
     let (mut code, mut minutes, mut about) = (None, 30, Vec::new());
     let mut rest = rest.iter();
     while let Some(flag) = rest.next() {
@@ -118,6 +123,11 @@ fn parse(args: &[String]) -> Result<Request, String> {
         match (command, flag.as_str()) {
             ("", "--copies") => copies = within(flag, value, 5)?,
             ("", "--gap") => gap = within(flag, value, 60)?,
+            ("", "--label") => {
+                let step = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16);
+                label = (value.split(',').map(step).collect::<Result<_, _>>())
+                    .map_err(|_| "--label needs hex numbers with commas between them")?;
+            }
             ("show", "--kind") => {
                 kind = Some(value.parse().map_err(|_| "--kind needs a number")?);
             }
@@ -152,6 +162,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
                 game,
                 copies,
                 gap,
+                label,
                 names,
                 counts,
                 out,
@@ -276,6 +287,7 @@ fn look(request: &Request) -> Result<(), String> {
         game,
         copies,
         gap,
+        label,
         names,
         counts,
         out,
@@ -339,6 +351,7 @@ fn look(request: &Request) -> Result<(), String> {
         copied_by: how.name().into(),
         moments,
         base,
+        label: label.clone(),
     };
     let seen: Vec<Moment<'_>> = taken.iter().map(|copy| Moment::new(copy)).collect();
     let looks = match seen.as_slice() {
@@ -420,11 +433,12 @@ mod tests {
     #[test]
     fn a_look_names_one_game_and_a_sensible_number_of_copies() {
         let good = parse(&args(
-            "--process game.exe --copy live --copies 4 --gap 10 --counts --code a.json --minutes 5 --about npc",
+            "--process game.exe --copy live --copies 4 --gap 10 --label 30,0x18 --counts --code a.json --minutes 5 --about npc",
         ));
         assert!(matches!(
             good,
             Ok(Request::Look {
+                ref label,
                 copies: 4,
                 gap: 10,
                 counts: true,
@@ -432,7 +446,7 @@ mod tests {
                 code: Some(_),
                 minutes: 5,
                 ..
-            })
+            }) if label == &[0x30, 0x18]
         ));
         for bad in [
             "--copies 3",
@@ -442,6 +456,7 @@ mod tests {
             "--pid 4 --gap 61",
             "--pid 4 --copy still",
             "--pid 4 --kind 3",
+            "--pid 4 --label 30,x",
             "--pid 4 map.json",
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad}");
