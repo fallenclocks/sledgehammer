@@ -20,12 +20,12 @@ pub type TablesOf = BTreeMap<u64, Vec<u64>>;
 
 /// Adds the tables at `seen`, which objects in memory have and the list of classes may lack.
 /// `function` reads the address of a function at a place in the program. No table reaches into
-/// the next one, so those of the list end there too.
+/// the next one, so those of the list end there too. Returns the ones that were cut.
 pub fn add_seen(
     tables: &mut TablesOf,
     seen: impl IntoIterator<Item = u64>,
     function: &dyn Fn(u64) -> Option<u64>,
-) {
+) -> HashSet<u64> {
     let seen: BTreeSet<u64> = seen.into_iter().collect();
     let starts: BTreeSet<u64> = seen.iter().chain(tables.keys()).copied().collect();
     let room = |table: u64| {
@@ -35,8 +35,12 @@ pub fn add_seen(
         })
         .min(LONGEST)
     };
+    let mut cut = HashSet::new();
     for (&table, functions) in tables.iter_mut() {
-        functions.truncate(room(table));
+        if functions.len() > room(table) {
+            functions.truncate(room(table));
+            cut.insert(table);
+        }
     }
     for table in seen {
         tables.entry(table).or_insert_with(|| {
@@ -46,6 +50,17 @@ pub fn add_seen(
         });
     }
     tables.retain(|_, functions| !functions.is_empty());
+    cut
+}
+
+/// The tables of the old program that are known in the new one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pairs {
+    /// Where each is now.
+    pub there: HashMap<u64, u64>,
+    /// Those of them that rest on a table that was cut, which may have the length of another
+    /// one by chance.
+    pub unsure: HashSet<u64>,
 }
 
 /// Whether two tables can be the same: they are as long, or the update made one a little longer
@@ -66,9 +81,15 @@ fn fits(old: &[u64], new: &[u64], functions: &HashMap<u64, u64>) -> bool {
 }
 
 /// Pairs the tables of two versions. `functions` has the functions of the old one that are
-/// known in the new one. No table is paired that two are said to be.
+/// known in the new one, and `cut` the tables that [`add_seen`] cut, old and new. No table is
+/// paired that two are said to be.
 #[must_use]
-pub fn pair(old: &TablesOf, new: &TablesOf, functions: &HashMap<u64, u64>) -> HashMap<u64, u64> {
+pub fn pair(
+    old: &TablesOf,
+    new: &TablesOf,
+    functions: &HashMap<u64, u64>,
+    cut: [&HashSet<u64>; 2],
+) -> Pairs {
     let users = |tables: &TablesOf| {
         let mut users: HashMap<u64, Vec<u64>> = HashMap::new();
         for (&table, functions) in tables {
@@ -112,12 +133,19 @@ pub fn pair(old: &TablesOf, new: &TablesOf, functions: &HashMap<u64, u64>) -> Ha
         *times.entry(*to).or_default() += 1;
     }
     found.retain(|(_, to)| times[to] == 1);
-    found.into_iter().collect()
+    let unsure = (found.iter())
+        .filter(|(from, to)| cut[0].contains(from) || cut[1].contains(to))
+        .map(|p| p.0)
+        .collect();
+    Pairs {
+        there: found.into_iter().collect(),
+        unsure,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{add_seen, pair, HashMap, TablesOf};
+    use super::{add_seen, pair, HashMap, HashSet, TablesOf};
 
     #[test]
     fn tables_are_paired_by_the_functions_only_they_have() {
@@ -139,10 +167,13 @@ mod tests {
             (760, vec![11, 18, 25]),
         ]);
         let functions: HashMap<u64, u64> = (1..=8).map(|f| (f, f + 10)).collect();
-        let found = pair(&old, &new, &functions);
+        let cut = [200, 300].into();
+        let found = pair(&old, &new, &functions, [&cut, &HashSet::new()]);
         // 300 has nothing of its own. 500 grew at its end. What 400 and 600 share with
         // another is not where it was.
-        assert_eq!(found, HashMap::from([(100, 720), (200, 710), (500, 750)]));
+        let there = HashMap::from([(100, 720), (200, 710), (500, 750)]);
+        assert_eq!(found.there, there);
+        assert_eq!(found.unsure, [200].into());
     }
 
     #[test]
@@ -150,7 +181,8 @@ mod tests {
         // The list lets the table at 0x100 run on into the one at 0x110.
         let mut tables = TablesOf::from([(0x100, vec![1, 2, 3, 4]), (0x130, vec![7])]);
         let function = |at: u64| (at < 0x148).then_some(at);
-        add_seen(&mut tables, [0x110, 0x130, 0x200], &function);
+        let cut = add_seen(&mut tables, [0x110, 0x130, 0x200], &function);
+        assert_eq!(cut, [0x100].into());
         let read: Vec<u64> = (0x110..0x130).step_by(8).collect();
         assert_eq!(
             tables,

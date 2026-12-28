@@ -14,6 +14,7 @@ use super::carry::{carry, carry_with, By};
 use super::code::{chosen, classes, code, groups, Code, FromFile, Trust};
 use super::map::{map, map_with_members, About, KindSeen, Map};
 use super::names::{NamedKind, NamedValue, Names, ValueType, NAMES_SCHEMA};
+use super::tables::Pairs;
 use super::ties::Sort;
 use super::values::Role;
 use super::{Looks, Moment};
@@ -528,13 +529,22 @@ fn people_are_found_again_in_the_next_version() {
         map.kinds.last_mut().unwrap().table = Some(table);
     }
     let [old, new] = worlds;
-    let find = |tables: &[(u64, u64)]| {
-        let carried = carry_with(&old, &new, &tables.iter().copied().collect());
+    let find = |tables: &[(u64, u64)], unsure: &[u64]| {
+        let carried = carry_with(
+            &old,
+            &new,
+            &Pairs {
+                there: tables.iter().copied().collect(),
+                unsure: unsure.iter().copied().collect(),
+            },
+        );
         let kind = carried.kinds.iter().find(|m| m.from == last.0);
         kind.map(|m| (m.to, m.by, m.sure))
     };
-    assert_eq!(find(&[]), None);
-    assert_eq!(find(&[(0x700, 0x900)]), Some((last.1, By::Code, true)));
+    assert_eq!(find(&[], &[]), None);
+    let pair = [(0x700, 0x900)];
+    assert_eq!(find(&pair, &[]), Some((last.1, By::Code, true)));
+    assert_eq!(find(&pair, &[0x700]), Some((last.1, By::Code, false)));
 }
 
 #[test]

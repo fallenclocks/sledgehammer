@@ -127,7 +127,7 @@ Calls need a copy. When Windows makes none, only the file is read; `--copy pause
 
 An update can shuffle the order of the tables, so `carry` first measures on its best finds whether the order held. With both program files, `carry old.json new.json --old-exe old.exe --new-exe new.exe` also finds tables by the functions in them: the functions are matched as `match-builds` does it, and tables that hold the same ones are the same. A table may have become a little longer or shorter if what both hold is still in the same place. That also finds what is one of a kind.
 
-What was found then leads to more (`led` in the file): when a person in both versions points to something in the same place, that is the same thing too, however much the update changed it. Such a match is never `sure`.
+What was found then leads to more (`led` in the file): when a person in both versions points to something in the same place, that is the same thing too, however much the update changed it. Such a match is `sure` when it comes from a sure one that always points there, and the thing kept about its size.
 
 **Names for an address library.** When you know what a value is, write it down in a file of names. `kind` is the number that `show` gives, and the values are named by the ID that mods will use:
 

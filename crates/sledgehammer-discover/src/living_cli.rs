@@ -9,7 +9,7 @@ use sledgehammer_discover::living::carry::carry_with;
 use sledgehammer_discover::living::code::{chosen, code, Code, FromFile};
 use sledgehammer_discover::living::map::{Map, LIVING_WORLD_SCHEMA};
 use sledgehammer_discover::living::names::Names;
-use sledgehammer_discover::living::tables::{add_seen, pair};
+use sledgehammer_discover::living::tables::{add_seen, pair, Pairs};
 use sledgehammer_discover::naming::file_sha256;
 use sledgehammer_emu::frozen::effects::Effects;
 use sledgehammer_index::classes::Classes;
@@ -299,7 +299,7 @@ fn run(request: &Request) -> Result<ExitCode, String> {
             };
             let tables = match exes {
                 Some((one, other)) => same_tables((&old, one), (&new, other))?,
-                None => HashMap::new(),
+                None => Pairs::default(),
             };
             let carried = carry_with(&old, &new, &tables);
             print!("{}", carried.summary(&old, &new));
@@ -367,7 +367,7 @@ fn program(map: &Map, exe: &Path) -> Result<Vec<u8>, String> {
 fn same_tables(
     (old, old_exe): (&Map, &Path),
     (new, new_exe): (&Map, &Path),
-) -> Result<HashMap<u64, u64>, String> {
+) -> Result<Pairs, String> {
     let bytes = [program(old, old_exe)?, program(new, new_exe)?];
     let [one, other] = &bytes;
     let image = |bytes| PeImage::from_file_bytes(bytes).map_err(|e| e.to_string());
@@ -377,23 +377,23 @@ fn same_tables(
         let mut tables = FromFile::new(&report).tables();
         let size = u64::from(image.size_of_image());
         let seen = map.kinds.iter().filter_map(|k| k.table);
-        add_seen(&mut tables, seen.filter(|&t| t < size), &|at| {
+        let cut = add_seen(&mut tables, seen.filter(|&t| t < size), &|at| {
             let place = Rva(u32::try_from(at).ok()?);
             let function = image.pointed(image.read_u64(place)?)?;
             image.is_code(function.into()).then_some(function.into())
         });
-        Ok(tables)
+        Ok((tables, cut))
     };
-    let (ours, theirs) = (tables(&one, old)?, tables(&other, new)?);
+    let ((ours, our_cut), (theirs, their_cut)) = (tables(&one, old)?, tables(&other, new)?);
     let functions = match_builds(&one, &old.build, &other, &new.build)?;
     let functions: HashMap<u64, u64> = (functions.matches.iter())
         .filter_map(|m| Some((m.old_rva.into(), m.new_rva?.into())))
         .collect();
-    let pairs = pair(&ours, &theirs, &functions);
+    let pairs = pair(&ours, &theirs, &functions, [&our_cut, &their_cut]);
     eprintln!(
         "{} functions and {} of {} tables found again in the program file",
         functions.len(),
-        pairs.len(),
+        pairs.there.len(),
         ours.len()
     );
     Ok(pairs)

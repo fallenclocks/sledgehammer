@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::map::{KindSeen, Map};
 use super::memory::in_parallel;
+use super::tables::Pairs;
 use super::values::{Field, Role};
 
 /// Schema of [`Carried`].
@@ -101,16 +102,16 @@ type Candidate = (f64, usize);
 /// Finds the kinds of `old` in `new`.
 #[must_use]
 pub fn carry(old: &Map, new: &Map) -> Carried {
-    carry_with(old, new, &HashMap::new())
+    carry_with(old, new, &Pairs::default())
 }
 
 /// The same, with tables of virtual functions of the old program that are known in the new one,
 /// as [`super::tables::pair`] tells them.
 #[must_use]
-pub fn carry_with(old: &Map, new: &Map, tables: &HashMap<u64, u64>) -> Carried {
+pub fn carry_with(old: &Map, new: &Map, tables: &Pairs) -> Carried {
     let names = by_name(old, new);
     let mut named = names.clone();
-    let known = Tables::new(old, new, tables);
+    let known = Tables::new(old, new, &tables.there);
     known.add_single(&mut named);
     let taken: HashSet<usize> = named.values().copied().collect();
     let (one, other) = (Side::new(old), Side::new(new));
@@ -165,7 +166,18 @@ pub fn carry_with(old: &Map, new: &Map, tables: &HashMap<u64, u64>) -> Carried {
         order = order.or(&one, &other, &found);
     }
 
-    let led = follow(old, new, &mut found, &known);
+    let mut sure: HashSet<usize> = (named.iter())
+        .filter(|&(k, &j)| {
+            let (one, other) = (&old.kinds[*k], &new.kinds[j]);
+            let (small, large) = (one.size.min(other.size), one.size.max(other.size));
+            let cut = one.table.is_some_and(|t| tables.unsure.contains(&t));
+            // No update makes a thing several times as large.
+            names.contains_key(k) || (!cut && large <= 3 * small)
+        })
+        .map(|n| *n.0)
+        .collect();
+    sure.extend(leads.iter().filter(|l| *l.1 >= SURE).map(|l| *l.0));
+    let led = follow(old, new, &mut found, &mut sure, &known);
     let rest = the_rest(old, new, &found);
     let mut pairs: Vec<(usize, usize)> = found
         .iter()
@@ -178,11 +190,6 @@ pub fn carry_with(old: &Map, new: &Map, tables: &HashMap<u64, u64>) -> Carried {
         let lead = leads.get(&from).copied();
         let (one, other) = (&old.kinds[from], &new.kinds[to]);
         let fields = pair_values(one, other, &found);
-        let (small, large) = (one.size.min(other.size), one.size.max(other.size));
-        // An object looks much like the part of it that starts a little further on. Then
-        // the tables, which both start with, do not match each other.
-        let starts = old.kinds[from].table.is_none()
-            || fields.first().is_some_and(|f| (f.from, f.to) == (0, 0));
         KindMoved {
             from,
             to,
@@ -194,15 +201,7 @@ pub fn carry_with(old: &Map, new: &Map, tables: &HashMap<u64, u64>) -> Carried {
                 None => By::Code,
             },
             lead: lead.unwrap_or(1.0),
-            sure: match lead {
-                Some(lead) => lead >= SURE && starts,
-                // No update makes a thing several times as large.
-                None => {
-                    !rest.contains(&(from, to))
-                        && !led.contains(&from)
-                        && (names.contains_key(&from) || large <= 3 * small)
-                }
-            },
+            sure: sure.contains(&from) && (lead.is_none() || starts(one, &fields)),
             fields,
         }
     });
@@ -277,34 +276,52 @@ fn pair_values(one: &KindSeen, other: &KindSeen, found: &HashMap<usize, usize>) 
     align(&one.fields, &other.fields, &leads_there).1
 }
 
+/// Whether two kinds start with the same. An object looks much like the part of it that starts
+/// a little further on. Then the tables, which both start with, do not match each other.
+fn starts(kind: &KindSeen, fields: &[FieldMoved]) -> bool {
+    kind.table.is_none() || fields.first().is_some_and(|f| (f.from, f.to) == (0, 0))
+}
+
 /// Adds the kinds that the ones found lead to in the same place in both maps, however much an
 /// update changed them, and what those lead to. One is only added when no other place speaks
 /// against it. Returns which they are.
+///
+/// Such a kind is as sure as one that always leads there, when it kept about its size.
 fn follow(
     old: &Map,
     new: &Map,
     found: &mut HashMap<usize, usize>,
+    sure: &mut HashSet<usize>,
     tables: &Tables<'_>,
 ) -> HashSet<usize> {
-    let mut led = HashSet::new();
+    let (mut led, mut always) = (HashSet::new(), HashSet::new());
     let mut said: [BTreeMap<usize, BTreeSet<usize>>; 2] = Default::default();
     let mut ask: Vec<(usize, usize)> = found.iter().map(|(&k, &j)| (k, j)).collect();
     for _ in 0..ROUNDS {
         let told = in_parallel(ask.len(), |i| {
             let (one, other) = (&old.kinds[ask[i].0], &new.kinds[ask[i].1]);
-            let to = |kind: &KindSeen| -> HashMap<u32, usize> {
+            let to = |kind: &KindSeen| -> HashMap<u32, (usize, bool)> {
                 let most = kind.fields.iter().filter(|f| f.share >= 0.5);
-                most.filter_map(|f| Some((f.offset, f.to?))).collect()
+                most.filter_map(|f| Some((f.offset, (f.to?, f.share >= 1.0))))
+                    .collect()
             };
             let (here, there) = (to(one), to(other));
             if here.is_empty() || there.is_empty() {
                 return Vec::new();
             }
-            (pair_values(one, other, found).iter())
-                .filter_map(|f| Some((*here.get(&f.from)?, *there.get(&f.to)?)))
+            let fields = pair_values(one, other, found);
+            let sure = sure.contains(&ask[i].0) && starts(one, &fields);
+            (fields.iter())
+                .filter_map(|f| {
+                    let (k, j) = (here.get(&f.from)?, there.get(&f.to)?);
+                    Some((k.0, j.0, sure && k.1 && j.1))
+                })
                 .collect()
         });
-        for (k, j) in told.into_iter().flatten() {
+        for (k, j, sure) in told.into_iter().flatten() {
+            if sure {
+                always.insert((k, j));
+            }
             said[0].entry(k).or_default().insert(j);
             said[1].entry(j).or_default().insert(k);
         }
@@ -325,6 +342,11 @@ fn follow(
         }
         found.extend(ask.iter().copied());
         led.extend(ask.iter().map(|a| a.0));
+        let kept = |&&(k, j): &&(usize, usize)| {
+            let (a, b) = (old.kinds[k].size, new.kinds[j].size);
+            always.contains(&(k, j)) && 3 * a.abs_diff(b) < a.max(b)
+        };
+        sure.extend(ask.iter().filter(kept).map(|a| a.0));
     }
     led
 }
