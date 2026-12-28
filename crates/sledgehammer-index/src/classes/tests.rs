@@ -1,6 +1,6 @@
 //! Small programs, assembled here, for the rules of the class pass.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use iced_x86::code_asm::*;
 use iced_x86::{Code, Instruction, MemoryOperand, Register};
@@ -173,6 +173,17 @@ fn functions_of_one_class_use_the_same_member() {
     assert_eq!(ways, [(false, true), (true, true)]);
     let around: Vec<_> = answer.around.iter().map(|m| m.offset.as_str()).collect();
     assert_eq!(around, ["0x48", "0x50", "0x58"]);
+}
+
+#[test]
+fn the_instructions_that_use_a_member_are_told() {
+    let sites = one_class().classes().member_sites(table(0), 0x48);
+    let functions: BTreeSet<u32> = sites.iter().map(|s| s.function).collect();
+    assert_eq!(functions, [f(0), f(1), f(2)].into());
+    assert!(sites
+        .iter()
+        .all(|s| s.grade == Grade::Sure && s.at >= s.function));
+    assert_eq!(one_class().classes().member_sites(table(0), 0x4c), []);
 }
 
 #[test]
