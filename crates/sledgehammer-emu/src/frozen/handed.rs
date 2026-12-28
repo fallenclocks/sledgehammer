@@ -155,7 +155,12 @@ pub(super) fn handed(
     let mixed = way.mixed;
     (functions.iter().zip(way.given).zip(mixed))
         .map(|((f, mut given), mixed)| {
-            for (things, _) in given.things.iter_mut().zip(mixed).filter(|(_, mixed)| *mixed) {
+            for (things, _) in given
+                .things
+                .iter_mut()
+                .zip(mixed)
+                .filter(|(_, mixed)| *mixed)
+            {
                 things.clear();
             }
             (f.start, given)
@@ -256,7 +261,12 @@ fn follow<'r>(
                             continue;
                         }
                         let given = &way.given[to].things[k];
-                        up.extend(given.iter().filter(|&&at| is_ours(at)).map(|&at| (f, own, at)));
+                        up.extend(
+                            given
+                                .iter()
+                                .filter(|&&at| is_ours(at))
+                                .map(|&at| (f, own, at)),
+                        );
                     }
                 }
             }
@@ -329,7 +339,10 @@ fn read(world: &World<'_>, function: Function, factory: &mut InstructionInfoFact
         }
         if ins.op_count() == 0
             || ins.op0_kind() != OpKind::Register
-            || matches!(ins.mnemonic(), Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push)
+            || matches!(
+                ins.mnemonic(),
+                Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push
+            )
         {
             continue;
         }
@@ -350,9 +363,7 @@ fn read(world: &World<'_>, function: Function, factory: &mut InstructionInfoFact
                     let offset = u32::try_from(ins.memory_displacement64()).ok()?;
                     Some(From::Field(k, offset))
                 }
-                From::Place(at) => {
-                    Some(From::Place(at.wrapping_add(ins.memory_displacement64())))
-                }
+                From::Place(at) => Some(From::Place(at.wrapping_add(ins.memory_displacement64()))),
                 _ => None,
             }
         };

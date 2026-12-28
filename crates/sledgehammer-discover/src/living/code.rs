@@ -148,7 +148,8 @@ pub fn chosen(map: &Map, members: &[Vec<u64>], about: &[String]) -> Vec<usize> {
     // One of a kind, such as the player: only there because others are tied to it.
     let few = |k: usize| {
         let ties = map.kinds[k].ties.iter().map(|t| t.to);
-        ties.filter(|&to| map.kinds[to].members < 6).collect::<Vec<_>>()
+        ties.filter(|&to| map.kinds[to].members < 6)
+            .collect::<Vec<_>>()
     };
     for k in all.flat_map(|k| [k].into_iter().chain(few(k)).collect::<Vec<_>>()) {
         let kind = &map.kinds[k];
@@ -225,7 +226,8 @@ fn reach(size: usize, members: &[u64]) -> u64 {
         return size as u64;
     }
     let next = members.windows(2).map(|w| w[1] - w[0]).min();
-    next.unwrap_or(0).clamp(size as u64, FARTHEST.max(size as u64))
+    next.unwrap_or(0)
+        .clamp(size as u64, FARTHEST.max(size as u64))
 }
 
 /// Some objects of every class of the game, by their virtual table.
@@ -368,7 +370,11 @@ pub fn code(
         let mut writers: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
         for (offset, functions) in written {
             let value = kind.fields.iter().find(|f| {
-                let width = if f.role == Role::List { 24 } else { u32::from(f.width) };
+                let width = if f.role == Role::List {
+                    24
+                } else {
+                    u32::from(f.width)
+                };
                 (f.offset..f.offset + width).contains(&offset)
             });
             let at = value.map_or(offset, |f| f.offset);
@@ -605,9 +611,10 @@ impl Code {
                 }
                 let what = field.map_or("not in the map", |f| role(f.role));
                 let _ = write!(out, "  +{:#x} {what}", value.offset);
-                let ties = seen.ties.iter().filter(|t| {
-                    t.path.first().is_some_and(|s| s.offset == value.offset)
-                });
+                let ties = seen
+                    .ties
+                    .iter()
+                    .filter(|t| t.path.first().is_some_and(|s| s.offset == value.offset));
                 let mut ties: Vec<String> = ties
                     .map(|t| format!("{} {}", sort(t.sort), map.call(t.to)))
                     .collect();

@@ -28,8 +28,8 @@ With --code it also finds the functions of the game that change those values and
 every function on the things of the map, in the copy, and reads the program file.
 
 `show` prints a map, or one kind of it, and with --code the functions behind it. `code` finds
-functions for a map that is already there, from the program file alone. `carry` finds the kinds of an old map again in the map
-of another version of the game. These read files only.
+functions for a map that is already there, from the program file alone. `carry` finds the kinds
+of an old map again in the map of another version of the game. These read files only.
 
 Options:
   --process <game.exe>  The running game, by the name of its program file
@@ -42,8 +42,10 @@ Options:
                         live where Windows makes no copy)
   --no-names            Leave out class names from the program file and texts from memory
   --counts              Print counts only, safe to share
-  --code <code.json>    Find the functions too, and write them (sledgehammer.living-world-code/1)
-  --about <text>        Look for the functions of classes with this in their name first (repeatable)
+  --code <code.json>    Find the functions too, and write them (sledgehammer.living-world-code/1).
+                        Calling functions needs a copy, so with `live` only the file is read
+  --about <text>        Look for the functions of classes with this in their name first
+                        (repeatable)
   --minutes <N>         Stop calling functions after about this long (default 30)
   --out <file.json>     Write the map (sledgehammer.living-world/1) or what was carried
                         (sledgehammer.living-world-carry/1); keep both private";
@@ -193,8 +195,7 @@ fn run(request: &Request) -> Result<ExitCode, String> {
             if let Some(path) = code {
                 let bad = |e: String| format!("{}: {e}", path.display());
                 let bytes = std::fs::read(path).map_err(|e| bad(e.to_string()))?;
-                let code: Code =
-                    serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))?;
+                let code: Code = serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))?;
                 code.check(&map).map_err(bad)?;
                 print!("{}", code.summary(&map, *kind));
             }
@@ -213,7 +214,13 @@ fn run(request: &Request) -> Result<ExitCode, String> {
             let image = PeImage::from_file_bytes(&bytes).map_err(|e| e.to_string())?;
             let report = Classes::find(&image)?.report();
             let file = FromFile::new(&report);
-            let found = code(&map, &chosen(&map, &[], about), &Effects::default(), Some(&file), 0);
+            let found = code(
+                &map,
+                &chosen(&map, &[], about),
+                &Effects::default(),
+                Some(&file),
+                0,
+            );
             print!("{}", found.summary(&map, None));
             if let Some(path) = out {
                 write(path, &found)?;
@@ -343,7 +350,8 @@ fn look(request: &Request) -> Result<(), String> {
         copies => Looks::Copies(copies),
     };
     let say = |line: &str| eprintln!("{:.0} s: {line}", start.elapsed().as_secs_f64());
-    let (mut found, members) = map_with_members(&looks, game, &|table| classes.get(&table).cloned(), &say)?;
+    let (mut found, members) =
+        map_with_members(&looks, game, &|table| classes.get(&table).cloned(), &say)?;
     if !names {
         found = found.without_names();
     }
@@ -361,31 +369,36 @@ fn look(request: &Request) -> Result<(), String> {
     };
 
     let chosen = chosen(&found, &members, about);
-    let world = World::new(last)?;
     let report = PeImage::from_file_bytes(&exe)
         .map_err(|e| e.to_string())
         .and_then(|image| Ok(Classes::find(&image)?.report()));
     let report = report.map_err(|e| say(&format!("nothing about classes from the file: {e}")));
     let file = report.as_ref().ok().map(FromFile::new);
-    let hints = file
-        .as_ref()
-        .map_or_else(Vec::new, |f| f.hints(&found, &chosen, base));
-    say(&format!(
-        "calling the game's functions on things of {} kinds",
-        chosen.len()
-    ));
-    let limits = Limits {
-        time: Duration::from_secs(u64::from(*minutes) * 60),
-        ..Limits::default()
+    // Functions are called in a moment that stands still, and a running game does not.
+    let effects = if how == Copying::Live {
+        say("no copy was made, so only the program file is asked; `--copy pause` makes one, which needs free memory for all that the game holds");
+        Effects::default()
+    } else {
+        let hints = file
+            .as_ref()
+            .map_or_else(Vec::new, |f| f.hints(&found, &chosen, base));
+        say(&format!(
+            "calling the game's functions on things of {} kinds",
+            chosen.len()
+        ));
+        let limits = Limits {
+            time: Duration::from_secs(u64::from(*minutes) * 60),
+            ..Limits::default()
+        };
+        effects(
+            &World::new(last)?,
+            &groups(&found, &chosen, &members),
+            &objects(&found, &members, base),
+            &hints,
+            &limits,
+            &say,
+        )
     };
-    let effects = effects(
-        &world,
-        &groups(&found, &chosen, &members),
-        &objects(&found, &members, base),
-        &hints,
-        &limits,
-        &say,
-    );
     let behind = code(&found, &chosen, &effects, file.as_ref(), base);
     say("done");
     if *counts {

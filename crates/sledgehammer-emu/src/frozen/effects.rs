@@ -7,7 +7,8 @@
 //!
 //! - what the game's own code hands to it, seen by following the calls of virtual functions;
 //! - what the program file says about its arguments ([`Hint`]);
-//! - and if nothing is known, one thing of each kind. What comes of that is unsure.
+//! - and if nothing is known, numbers only, as many functions find the player by themselves,
+//!   and then one thing of each kind. What comes of the last is unsure.
 //!
 //! Then the arguments are changed one at a time. A value that follows a number is one that
 //! the function adds, subtracts or sets; a value that follows a thing is a tie to it.
@@ -294,7 +295,12 @@ struct Starts {
 impl Starts {
     fn new(groups: &[Group]) -> Self {
         let mut all: Vec<(u64, u64, u32)> = (groups.iter().enumerate())
-            .flat_map(|(g, group)| group.members.iter().map(move |&m| (m, group.size, g as u32)))
+            .flat_map(|(g, group)| {
+                group
+                    .members
+                    .iter()
+                    .map(move |&m| (m, group.size, g as u32))
+            })
             .collect();
         all.sort_unstable();
         all.dedup_by_key(|m| m.0);
@@ -380,7 +386,10 @@ impl Tester<'_> {
             }
             add(values, Some(0));
             // The same on another thing of the kind.
-            let first = args.whole.iter().position(|&at| self.starts.at(at).is_some());
+            let first = args
+                .whole
+                .iter()
+                .position(|&at| self.starts.at(at).is_some());
             if let Some(k) = first {
                 if let Some(other) = self.other(args.whole[k]) {
                     values[k] = Value::Object(other);
@@ -406,7 +415,9 @@ impl Tester<'_> {
                     at.is_some_and(|&at| self.starts.at(at).is_some())
                 });
                 if let Some(k) = first {
-                    let Value::Object(at) = values[k] else { continue };
+                    let Value::Object(at) = values[k] else {
+                        continue;
+                    };
                     if let Some(other) = self.other(at) {
                         values[k] = Value::Object(other);
                         add(values, Some(guesses));
@@ -429,6 +440,8 @@ impl Tester<'_> {
             }
         }
         if known.is_empty() && hints.is_empty() && !self.handed.contains_key(&function) {
+            // Numbers only: what it changes then, it found by itself.
+            add(LOW.map(Value::Number), Some(0));
             for group in 0..self.groups.len() {
                 for at in self.some(group, OTHER_MEMBERS) {
                     let mut values = LOW.map(Value::Number);
@@ -456,7 +469,11 @@ impl Tester<'_> {
         let fitting = open.iter().any(is_ours);
         let mut seen: Vec<Seen> = Vec::new();
         let (mut long, mut budget) = (0, self.budget);
-        while let Some(Try { mut values, fitting }) = open.pop() {
+        while let Some(Try {
+            mut values,
+            fitting,
+        }) = open.pop()
+        {
             let mut blanks = Vec::new();
             let end = loop {
                 let args = arguments(runner, &values);
@@ -475,6 +492,8 @@ impl Tester<'_> {
                 values[k] = Value::Blank;
                 blanks.push(k);
             };
+            let finds = !values.iter().any(|v| matches!(v, Value::Object(_)));
+            let fitting = fitting.filter(|_| !finds || blanks.is_empty() && end == End::Returned);
             long += usize::from(end == End::Budget);
             if long == LONG {
                 budget = self.budget / 8;
@@ -686,7 +705,9 @@ impl Tester<'_> {
                     let args = arguments(runner, values);
                     self.calls.fetch_add(1, Ordering::Relaxed);
                     let other = match width {
-                        4 if f32::from_le_bytes([now[0], now[1], now[2], now[3]]) == LOW[k] as f32 => {
+                        4 if f32::from_le_bytes([now[0], now[1], now[2], now[3]])
+                            == LOW[k] as f32 =>
+                        {
                             3f32.to_bits()
                         }
                         _ => 3,
@@ -704,6 +725,11 @@ impl Tester<'_> {
                 }
                 _ => does,
             };
+            // A function that was only given numbers found the thing by itself. That it does so
+            // for whoever calls it only shows in a number that arrives there.
+            if handed.is_empty() && does.argument().is_none() {
+                continue;
+            }
             let passed = does
                 .argument()
                 .filter(|_| !matches!(does, Does::Ties(_)))
@@ -721,9 +747,9 @@ impl Tester<'_> {
                     }
                 });
             let makes = thing.is_some()
-                && *makes.entry(m.member).or_insert_with(|| {
-                    self.makes(runner, function, values, m.member, budget)
-                });
+                && *makes
+                    .entry(m.member)
+                    .or_insert_with(|| self.makes(runner, function, values, m.member, budget));
             let effect = Effect {
                 function,
                 group: m.group,
@@ -870,7 +896,8 @@ fn alone(before: [u8; 8], now: [u8; 8], width: usize) -> Does {
 fn note(seen: &mut Vec<Seen>, effect: Effect, member: u64) {
     let same = seen.iter_mut().find(|s| {
         let e = &s.effect;
-        (e.group, e.offset, e.does, e.thing) == (effect.group, effect.offset, effect.does, effect.thing)
+        (e.group, e.offset, e.does, e.thing)
+            == (effect.group, effect.offset, effect.does, effect.thing)
     });
     match same {
         Some(s) => {

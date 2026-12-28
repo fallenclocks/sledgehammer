@@ -3,6 +3,7 @@
 
 use iced_x86::code_asm::*;
 use iced_x86::{Code, Instruction, MemoryOperand, Register};
+use sledgehammer_emu::frozen::effects::{effects, Does, Group, Hint, Slot};
 use sledgehammer_emu::frozen::hunt::{hunt, Change, Limits, Passed};
 use sledgehammer_emu::frozen::survey::{survey, Number, Survey};
 use sledgehammer_emu::frozen::{Args, End, Region, Runner, Source, World};
@@ -23,8 +24,18 @@ const MAX_HEALTH: i32 = 0xC;
 const STAMINA: i32 = 0x10;
 const GOLD: i32 = 0x100;
 
+// More of the player, for a game with several of them and with houses.
+const HOME: i32 = 0x20;
+const FRIENDS: i32 = 0x30;
+const MOOD: i32 = 0x50;
+/// How many live in a house.
+const RESIDENTS: i32 = 0x8;
+/// Where the program keeps the address 8 bytes before the player's table, for the function
+/// that makes one. The address itself would look like a player.
+const TABLE_GLOBAL: u64 = PLAYER_GLOBAL + 8;
+
 /// The functions of the game, in the order they are laid out.
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 20] = [
     "Player::heal",
     "Player::tire",
     "give_gold",
@@ -37,6 +48,14 @@ const NAMES: [&str; 12] = [
     "crash",
     "nothing",
     "Player::greet",
+    "Player::move_in",
+    "Player::befriend",
+    "Player::remake",
+    "Player::visit",
+    "clean",
+    "insult",
+    "any_text",
+    "write_text",
 ];
 
 struct Game {
@@ -92,13 +111,18 @@ impl Game {
 
 /// `mov register, [rip + the global]`.
 fn load_player(register: Register) -> Instruction {
-    let global = MemoryOperand::with_base_displ(Register::RIP, PLAYER_GLOBAL as i64);
+    load(register, PLAYER_GLOBAL)
+}
+
+fn load(register: Register, global: u64) -> Instruction {
+    let global = MemoryOperand::with_base_displ(Register::RIP, global as i64);
     Instruction::with2(Code::Mov_r64_rm64, register, global).unwrap()
 }
 
 fn code(name: &str, others: &[u64]) -> Vec<u8> {
     let mut a = CodeAssembler::new(64).unwrap();
-    let ip = others[NAMES.iter().position(|n| *n == name).unwrap()];
+    let place = |name: &str| others[NAMES.iter().position(|n| *n == name).unwrap()];
+    let ip = place(name);
     (|| -> Result<(), IcedError> {
         match name {
             // Adds, and stops at the maximum.
@@ -145,6 +169,46 @@ fn code(name: &str, others: &[u64]) -> Vec<u8> {
                 a.mov(dword_ptr(rax), ecx)?;
             }
             "Player::greet" => a.mov(rax, qword_ptr(rcx))?,
+            "Player::move_in" => {
+                a.inc(dword_ptr(rdx + RESIDENTS))?;
+                a.mov(qword_ptr(rcx + HOME), rdx)?;
+            }
+            "Player::befriend" => {
+                a.mov(rax, qword_ptr(rcx + FRIENDS + 8))?;
+                a.mov(r8, qword_ptr(rdx))?;
+                a.mov(qword_ptr(rax), rdx)?;
+                a.add(qword_ptr(rcx + FRIENDS + 8), 8)?;
+            }
+            "Player::remake" => {
+                a.add_instruction(load(Register::RAX, TABLE_GLOBAL))?;
+                a.add(rax, 8)?;
+                a.mov(qword_ptr(rcx), rax)?;
+                a.mov(dword_ptr(rcx + GOLD), 9)?;
+            }
+            // What it calls is hidden behind a condition that is never true here.
+            "Player::visit" => {
+                let mut out = a.create_label();
+                a.sub(rsp, 0x28)?;
+                a.cmp(edx, 0x7777)?;
+                a.jne(out)?;
+                a.mov(rbx, rcx)?;
+                a.call(place("insult"))?;
+                a.mov(rcx, rbx)?;
+                a.call(place("any_text"))?;
+                a.mov(rcx, qword_ptr(rbx + HOME))?;
+                a.call(place("clean"))?;
+                a.set_label(&mut out)?;
+                a.add(rsp, 0x28)?;
+            }
+            // Takes a house, and nothing in the game's tables says so.
+            "clean" => a.mov(dword_ptr(rcx + 0x10), edx)?,
+            "insult" => a.sub(dword_ptr(rcx + MOOD), edx)?,
+            // Anything goes in here: a player and a stream.
+            "any_text" => a.mov(dword_ptr(rcx + 0x70), edx)?,
+            "write_text" => {
+                a.add(dword_ptr(rcx + HEALTH), 0)?;
+                a.call(place("any_text"))?;
+            }
             _ => a.xor(eax, eax)?,
         }
         a.ret()
@@ -185,13 +249,26 @@ fn game(health: u32) -> Game {
             "Player::heal",
             "Player::tire",
             "Player::set_gold",
+            "Player::move_in",
+            "Player::befriend",
+            "Player::remake",
+            "Player::visit",
         ]),
     );
-    let stream = tables.put_rtti_vtable(0x200, BASE, ".?AVStream@@", &of(&["Stream::advance"]));
+    let stream = tables.put_rtti_vtable(
+        0x200,
+        BASE,
+        ".?AVStream@@",
+        &of(&["Stream::advance", "write_text"]),
+    );
     let mut data = Blob::data(section_rva(2), 0x1000);
     data.put_u64(
         (PLAYER_GLOBAL - BASE) as usize - section_rva(2) as usize,
         PLAYER,
+    );
+    data.put_u64(
+        (TABLE_GLOBAL - BASE) as usize - section_rva(2) as usize,
+        BASE + u64::from(player) - 8,
     );
 
     let image = PeBuilder::new()
@@ -423,4 +500,142 @@ fn packed_code_stays_closed() {
     };
     let refused = World::new(&game).err().expect("refused");
     assert!(refused.contains("packed or encrypted"), "{refused}");
+}
+
+/// The game with three players and three houses, and what the functions do to them.
+fn effects_on_players_and_houses(hints: &[(&str, usize, Option<usize>)]) -> Vec<String> {
+    const PLAYERS: [u64; 3] = [PLAYER, HEAP + 0x1240, HEAP + 0x1440];
+    const HOUSES: [u64; 3] = [HEAP + 0x2000, HEAP + 0x2040, HEAP + 0x2080];
+    let mut game = game(50);
+    let mut table = [0; 8];
+    assert!(game.read(PLAYER, &mut table));
+    for (i, (&player, house)) in PLAYERS.iter().zip(HOUSES).enumerate() {
+        game.put(player, &table);
+        game.put(player + HEALTH as u64, &50u32.to_le_bytes());
+        game.put(player + MAX_HEALTH as u64, &120u32.to_le_bytes());
+        game.put(player + STAMINA as u64, &64.5f32.to_le_bytes());
+        // Setting 0 to a number looks like adding it.
+        game.put(player + GOLD as u64, &0u32.to_le_bytes());
+        game.put(player + HOME as u64, &house.to_le_bytes());
+        game.put(player + MOOD as u64, &40u32.to_le_bytes());
+        // A list with one friend and room for three more.
+        let list = HEAP + 0x4000 + i as u64 * 0x100;
+        game.put(list, &PLAYERS[(i + 1) % 3].to_le_bytes());
+        for (k, word) in [list, list + 8, list + 32].into_iter().enumerate() {
+            game.put(player + FRIENDS as u64 + k as u64 * 8, &word.to_le_bytes());
+        }
+        game.put(house + RESIDENTS as u64, &1u32.to_le_bytes());
+    }
+    let world = World::new(&game).unwrap();
+    let slot = |offset: i32, width, list| Slot {
+        offset: offset as u32,
+        width,
+        list,
+    };
+    let groups = [
+        Group {
+            members: PLAYERS.into(),
+            size: 0x200,
+            id: None,
+            fields: vec![
+                slot(0, 8, false),
+                slot(HEALTH, 4, false),
+                slot(STAMINA, 4, false),
+                slot(HOME, 8, false),
+                slot(FRIENDS, 24, true),
+                slot(MOOD, 4, false),
+                slot(GOLD, 4, false),
+            ],
+        },
+        Group {
+            members: HOUSES.into(),
+            size: 0x20,
+            id: None,
+            fields: vec![slot(RESIDENTS, 4, false)],
+        },
+    ];
+    let classes = survey(&world, &screen(50)).classes;
+    let hints: Vec<Hint> = hints
+        .iter()
+        .map(|&(name, argument, group)| Hint {
+            function: game.at(name),
+            argument,
+            group,
+        })
+        .collect();
+    let found = effects(
+        &world,
+        &groups,
+        &classes,
+        &hints,
+        &Limits::default(),
+        &|_| (),
+    );
+    assert_eq!(found.tried, NAMES.len());
+    let mut out: Vec<String> = found
+        .effects
+        .iter()
+        .map(|e| {
+            let passed = match e.passed {
+                Some(Passed::Whole) => " whole",
+                Some(Passed::Decimal) => " decimal",
+                None => "",
+            };
+            let does = match e.does {
+                Does::Adds(k) => format!("adds {k}{passed}"),
+                Does::Subtracts(k) => format!("subtracts {k}{passed}"),
+                Does::Sets(k) => format!("sets {k}{passed}"),
+                Does::Ties(k) => format!("ties {k}"),
+                other => format!("{other:?}").to_lowercase(),
+            };
+            format!(
+                "{} {} +{:#x} {does}{}{}",
+                game.name(e.function),
+                ["player", "house"][e.group],
+                e.offset,
+                match (e.fitting, e.guesses) {
+                    (false, _) => ", unsure".into(),
+                    (true, 0) => String::new(),
+                    (true, n) => format!(", {n} guesses"),
+                },
+                if e.makes { ", makes one" } else { "" },
+            )
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// What the functions do, by what is known without the program file.
+const DONE: [&str; 13] = [
+    "Player::befriend player +0x30 grows",
+    "Player::heal player +0x8 adds 1 whole",
+    "Player::hurt player +0x8 subtracts 1 whole, 1 guesses",
+    "Player::move_in house +0x8 raises",
+    // Nothing says that somebody moves into a house, so moving into a player is tried too.
+    "Player::move_in player +0x20 changes",
+    "Player::move_in player +0x20 ties 1",
+    "Player::move_in player +0x8 raises",
+    "Player::remake player +0x100 raises, makes one",
+    "Player::set_gold player +0x100 sets 1 whole",
+    "Player::tire player +0x10 subtracts 1 decimal",
+    "clean house +0x10 sets 1 whole, 1 guesses",
+    "give_gold player +0x100 adds 0 whole",
+    "insult player +0x50 subtracts 1 whole",
+];
+
+#[test]
+fn calling_functions_on_people_tells_what_each_one_does_to_them() {
+    // `any_text` is left out: it is given players and streams, so it is for neither.
+    assert_eq!(effects_on_players_and_houses(&[]), DONE);
+}
+
+#[test]
+fn what_the_program_file_says_about_an_argument_is_no_guess() {
+    let found = effects_on_players_and_houses(&[("clean", 0, Some(1))]);
+    assert!(
+        found.contains(&"clean house +0x10 sets 1 whole".to_owned()),
+        "{found:#?}"
+    );
 }
