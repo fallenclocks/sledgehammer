@@ -123,7 +123,7 @@ Calls need a copy. When Windows makes none, only the file is read; `--copy pause
 8. When a tie stands in a record of its own, the other numbers of the record are told with it: a rank, or how strong the tie is.
 9. Classes with fewer than 6 objects, such as the player, are told when at least 8 others are tied to one of them. How people feel about the player shows up in this way.
 
-`carry` uses class names when both versions have them. Otherwise it compares the order of the values, the size, the number of members, the kinds it is tied to and the order of the tables in the program. A match is `sure` when each side fits the other clearly better than anything else. Check the others by hand.
+`carry` uses class names when both versions have them. Otherwise it compares the order of the values, the size, the number of members, the kinds it is tied to and the order of the tables in the program. A match is `sure` when each side fits the other clearly better than anything else. Check the others by hand. When all but one of the types that share a class in the program are found, the last one is told too, never as `sure`: the player is one of a kind and has little to compare.
 
 Some games keep a label for each class, such as a hash of its name, at a place that leads from every object. `--label` writes it to the map, as bytes in hex from address to address. `carry` does not use the labels to find anything. It counts how many of its finds have the same label in both versions, which tells how far it can be trusted.
 
@@ -159,8 +159,8 @@ The method was made while looking at Cataclysm. The first run on Dungeon Crawl d
 
 | Versions | Could be found | Said | Right | Of the sure ones |
 | --- | --- | --- | --- | --- |
-| 0.47.04 to 0.47.05, a small update | 279 | 213 | 201 | 172 of 174 |
-| 0.44.12 to 0.47.04, about two years | 246 | 145 | 126 | 90 of 94 |
+| 0.47.04 to 0.47.05, a small update | 279 | 232 | 223 | 196 of 196 |
+| 0.44.12 to 0.47.04, about two years | 246 | 157 | 139 | 94 of 98 |
 
 People were found again, as sure, both times.
 

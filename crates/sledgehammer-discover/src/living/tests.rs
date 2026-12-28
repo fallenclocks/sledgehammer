@@ -493,6 +493,24 @@ fn people_are_found_again_in_the_next_version() {
     old.kinds[from].name = None;
     let again = carry(&old, &new).summary(&old, &new);
     assert!(again.contains("1 of 1 "), "{again}");
+
+    // A second type of the same class in the program, with one member.
+    old.kinds[from].name = Some("House".into());
+    let mut worlds = [old, new];
+    for map in &mut worlds {
+        let mut second = map.kinds[house(map)].clone();
+        (second.members, second.name) = (1, None);
+        second.fields.clear();
+        map.kinds.push(second);
+    }
+    let [old, new] = worlds;
+    let last = (old.kinds.len() - 1, new.kinds.len() - 1);
+    let carried = carry(&old, &new);
+    let second = carried.kinds.iter().find(|m| m.from == last.0).unwrap();
+    assert_eq!(
+        (second.to, second.by, second.sure),
+        (last.1, By::Rest, false)
+    );
 }
 
 #[test]

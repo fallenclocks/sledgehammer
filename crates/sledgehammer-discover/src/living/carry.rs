@@ -52,6 +52,9 @@ pub enum By {
     Name,
     /// By its looks and what it leads to.
     Looks,
+    /// It is the only one left of the types that share a class in the program, such as the
+    /// player beside all other people.
+    Rest,
 }
 
 /// A kind that was found again.
@@ -141,7 +144,8 @@ pub fn carry(old: &Map, new: &Map) -> Carried {
         }
     }
 
-    let mut pairs: Vec<(usize, usize)> = found.into_iter().collect();
+    let rest = the_rest(old, new, &found);
+    let mut pairs: Vec<(usize, usize)> = found.into_iter().chain(rest.iter().copied()).collect();
     pairs.sort_unstable();
     let kinds = in_parallel(pairs.len(), |i| {
         let (from, to) = pairs[i];
@@ -154,9 +158,13 @@ pub fn carry(old: &Map, new: &Map) -> Carried {
         KindMoved {
             from,
             to,
-            by: if lead.is_some() { By::Looks } else { By::Name },
+            by: match lead {
+                Some(_) => By::Looks,
+                None if rest.contains(&(from, to)) => By::Rest,
+                None => By::Name,
+            },
             lead: lead.unwrap_or(1.0),
-            sure: lead.is_none_or(|l| l >= SURE && starts),
+            sure: lead.is_none_or(|l| l >= SURE && starts) && !rest.contains(&(from, to)),
             fields,
         }
     });
@@ -170,6 +178,33 @@ pub fn carry(old: &Map, new: &Map) -> Carried {
         kinds,
         lost,
     }
+}
+
+/// Kinds that are the only one left on both sides of those with the same table, when another
+/// of them was found.
+fn the_rest(old: &Map, new: &Map, found: &HashMap<usize, usize>) -> Vec<(usize, usize)> {
+    let left = |map: &Map, taken: &HashSet<usize>| {
+        let mut left: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (k, kind) in map.kinds.iter().enumerate() {
+            if let Some(table) = kind.table.filter(|_| !taken.contains(&k)) {
+                left.entry(table).or_default().push(k);
+            }
+        }
+        left
+    };
+    let ours = left(old, &found.keys().copied().collect());
+    let theirs = left(new, &found.values().copied().collect());
+    let mut tables: BTreeMap<u64, Option<u64>> = BTreeMap::new();
+    for (&k, &j) in found {
+        if let (Some(from), Some(to)) = (old.kinds[k].table, new.kinds[j].table) {
+            let same = tables.entry(from).or_insert(Some(to));
+            *same = same.filter(|&t| t == to);
+        }
+    }
+    let one = |left: Option<&Vec<usize>>| left.filter(|l| l.len() == 1).map(|l| l[0]);
+    (tables.iter())
+        .filter_map(|(from, to)| Some((one(ours.get(from))?, one(theirs.get(&(*to)?))?)))
+        .collect()
 }
 
 /// Kinds with a name that only one kind has in either map.
@@ -203,7 +238,7 @@ fn candidates(old: &Map, new: &Map, k: usize, open: &[usize]) -> Vec<Candidate> 
             let (a, b) = (kind.fields.len(), other.fields.len());
             let apart = kind.size.abs_diff(other.size);
             if home(kind) != home(other)
-                || a.abs_diff(b) > 3.max(a / 10)
+                || a.abs_diff(b) > 3.max(a.max(b) / 3)
                 || apart as f64 > (0.15 * kind.size as f64).max(32.0)
             {
                 return None;
