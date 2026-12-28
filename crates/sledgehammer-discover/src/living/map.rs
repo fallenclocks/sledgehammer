@@ -186,10 +186,13 @@ pub fn map_with_members(
     let hubs = hubs(&kinds, &values);
 
     let ties = Ties::new(last, &kinds, &values);
+    // Types derive from each other, but they are no people.
+    let is_type = |k: usize| kinds.record.is_some() && kinds.kinds[k].table == kinds.record;
     let mut societies: Vec<usize> = ties
         .societies()
         .into_iter()
         .map(|s| s.0)
+        .filter(|&k| !is_type(k))
         .take(TOLD)
         .collect();
     let mut told: Vec<usize> = (societies.iter().chain(&world).chain(&world_objects))

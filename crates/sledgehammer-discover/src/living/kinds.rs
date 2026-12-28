@@ -81,6 +81,8 @@ pub struct Kinds {
     targets: Targets,
     /// Bytes of an object with that table, where the program file tells them.
     told: HashMap<u64, usize>,
+    /// The table of the records that say what type an object is, if the game has them.
+    pub(super) record: Option<u64>,
 }
 
 #[derive(Default)]
@@ -283,11 +285,14 @@ impl Kinds {
             others: HashMap::new(),
             targets,
             told,
+            record: None,
         };
         objects.sort_unstable();
-        let objects = with_types(moment, &objects, &|w| {
+        let typed = with_types(moment, &objects, &|w| {
             !matches!(moment.place(w), Place::Nowhere | Place::Heap) && tables.has(w)
         });
+        kinds.record = typed.record;
+        let objects = typed.objects;
         kinds.add_classes(&objects, FEWEST..=MOST);
         say(&format!("{} classes of objects", kinds.kinds.len()));
         kinds.size_all();

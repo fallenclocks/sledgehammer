@@ -12,6 +12,8 @@ use super::memory::Moment;
 
 /// Fewest types for a place to be the one that leads to them.
 const TYPES: usize = 100;
+/// Fewest of them whose records have the same table.
+const ALIKE: usize = 5;
 /// Fewest objects of a class that tell something.
 const FEWEST: usize = 6;
 /// Places that are looked at, from the start of an object.
@@ -19,17 +21,27 @@ const PLACES: std::ops::RangeInclusive<usize> = 1..=12;
 /// Reads that are made at a time.
 const BATCH: usize = 1 << 16;
 
-/// Puts the record of its type behind the table of each object, where one class of the
-/// program stands for several of the game, and 0 for all others. `objects` has the table and
-/// address of each, sorted, and `is_table` tells a table of functions.
+/// Objects by class: the table of each, the record of its type where the class of the program
+/// stands for several of the game and 0 for all others, and its address, sorted.
+pub(super) struct Typed {
+    pub(super) objects: Vec<(u64, u64, u64)>,
+    /// The table of the records of the types.
+    pub(super) record: Option<u64>,
+}
+
+/// Looks for the types. `objects` has the table and address of each, sorted, and `is_table`
+/// tells a table of functions.
 pub(super) fn with_types(
     moment: &Moment<'_>,
     objects: &[(u64, u64)],
     is_table: &dyn Fn(u64) -> bool,
-) -> Vec<(u64, u64, u64)> {
+) -> Typed {
     let mut out: Vec<(u64, u64, u64)> = objects.iter().map(|&(t, a)| (t, 0, a)).collect();
     let Some((place, sort)) = place(moment, objects, is_table) else {
-        return out;
+        return Typed {
+            objects: out,
+            record: None,
+        };
     };
     let mut known: HashMap<u64, bool> = HashMap::new();
     for part in out.chunks_mut(BATCH) {
@@ -56,11 +68,16 @@ pub(super) fn with_types(
         }
     }
     out.sort_unstable();
-    out
+    Typed {
+        objects: out,
+        record: Some(sort),
+    }
 }
 
-/// Where objects lead to the record of their type, and the table that those records have. All
-/// objects of most classes lead to the same record there, and other classes to others.
+/// Where objects lead to the record of their type, and the table that the records of scripted
+/// types have. All objects of most classes lead to the same record there, and other classes
+/// to others. The records of the program's own classes can have a table each. What classes
+/// have in common is then the few that stand for one scripted type.
 fn place(
     moment: &Moment<'_>,
     objects: &[(u64, u64)],
@@ -90,11 +107,12 @@ fn place(
         }
         let same: Vec<u64> = same.into_iter().collect();
         let mut sorts: HashMap<u64, usize> = HashMap::new();
-        for sort in moment.words_at(&same) {
+        for sort in moment.words_at(&same).into_iter().filter(|&w| is_table(w)) {
             *sorts.entry(sort).or_default() += 1;
         }
-        let most = sorts.into_iter().filter(|&(sort, _)| is_table(sort));
-        let Some((sort, types)) = most.max_by_key(|&(sort, n)| (n, sort)) else {
+        let types: usize = sorts.values().sum();
+        let most = sorts.into_iter().max_by_key(|&(sort, n)| (n, sort));
+        let Some((sort, _)) = most.filter(|m| m.1 >= ALIKE) else {
             continue;
         };
         if types >= TYPES && types * 2 >= same.len() && best.is_none_or(|b| types > b.0) {
@@ -138,7 +156,8 @@ mod tests {
 
     /// Classes of six objects with a type each, and one of 60 objects with three. Objects
     /// lead to their type at 0x30, and all of a class to one more thing at 0x20.
-    fn split(classes: u64) -> Vec<(u64, u64, u64)> {
+    /// Only `alike` of the records have a table that others have too.
+    fn split(classes: u64, alike: u64) -> Vec<(u64, u64, u64)> {
         let mut heap = vec![0; 0x20000];
         let mut put = |at: u64, word: u64| {
             let at = (at - HEAP) as usize;
@@ -146,7 +165,8 @@ mod tests {
         };
         let record = |i: u64| HEAP + i * 0x20;
         for i in 0..classes + 3 {
-            put(record(i), RECORD);
+            let own = i >= alike && i < classes;
+            put(record(i), if own { RECORD + i * 8 } else { RECORD });
         }
         let mut objects = Vec::new();
         for n in 0..classes * 6 + 60 {
@@ -174,19 +194,21 @@ mod tests {
         with_types(&Moment::with_images(&heap, &[]), &objects, &|w| {
             (TABLE..HEAP).contains(&w)
         })
+        .objects
     }
 
     #[test]
     fn a_class_that_stands_for_several_is_taken_apart() {
-        let sizes = |classes| {
-            let all = split(classes);
+        let sizes = |classes, alike| {
+            let all = split(classes, alike);
             let kinds = all.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1));
             kinds
                 .map(<[_]>::len)
                 .filter(|&n| n != 6)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(sizes(120), [1, 19, 20, 20]);
-        assert_eq!(sizes(50), [60], "too few to tell what a type is");
+        assert_eq!(sizes(120, 120), [1, 19, 20, 20]);
+        assert_eq!(sizes(120, 10), [1, 19, 20, 20]);
+        assert_eq!(sizes(50, 50), [60], "too few to tell what a type is");
     }
 }

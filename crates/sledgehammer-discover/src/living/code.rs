@@ -22,7 +22,9 @@ use super::values::{Field, Role};
 /// Schema of [`Code`].
 pub const LIVING_CODE_SCHEMA: &str = "sledgehammer.living-world-code/1";
 /// Kinds that functions are looked for.
-const KINDS: usize = 48;
+const KINDS: usize = 64;
+/// How many of them can be there because others are tied to one of its few members.
+const SINGLE: usize = 8;
 /// Objects of each class that show what goes with what.
 const SHOWN: usize = 3;
 /// Functions told for one value.
@@ -151,12 +153,18 @@ pub fn chosen(map: &Map, members: &[Vec<u64>], about: &[String]) -> Vec<usize> {
         ties.filter(|&to| map.kinds[to].members < 6)
             .collect::<Vec<_>>()
     };
+    let mut single = 0;
     for k in all.flat_map(|k| [k].into_iter().chain(few(k)).collect::<Vec<_>>()) {
         let kind = &map.kinds[k];
+        let is_single = kind.members < 6;
+        if is_single && single == SINGLE {
+            continue;
+        }
         if kind.inside.is_none() && kind.members > 0 && kind.size > 0 && !out.contains(&k) {
             let whole = around(map, members, k).filter(|j| !out.contains(j));
             out.extend(whole);
             out.push(k);
+            single += usize::from(is_single);
         }
     }
     out.truncate(KINDS);
@@ -280,6 +288,16 @@ impl<'r> FromFile<'r> {
             Some((base + table, size))
         };
         self.classes.iter().filter_map(size).collect()
+    }
+
+    /// The name of each class that has one, by the address of its table.
+    #[must_use]
+    pub fn names(&self, base: u64) -> HashMap<u64, String> {
+        let name = |(label, class): (&&str, &&ClassReport)| {
+            let table = number(label.strip_prefix("vtable ")?)?;
+            Some((base + table, class.name.clone()?))
+        };
+        self.classes.iter().filter_map(name).collect()
     }
 
     /// The class with the table at `table`, and those above it.

@@ -2,7 +2,7 @@
 
 `sledgehammer-discover living-world` works out what a game's world is made of without anybody playing: the kinds of things the game keeps, what each of their values does, and who belongs to whom. It looks at the running game's memory a few times, some seconds apart, and compares what it sees. After a patch, it finds the same things in the new version.
 
-It needs no names from the game. Where the program file has class names, they are added.
+It needs no names from the game. Where the program file has class names or its own list of types, those names are added.
 
 Windows only, for single-player games. The game is only read. Developer only: nothing here ships to players.
 
@@ -106,7 +106,7 @@ Each line is one function and one value:
 
 Two roads lead there:
 
-1. **Calls.** Every function of the game is called on things of up to 48 kinds in the copy, as [`frozen`](FROZEN.md) does it. Nothing is written to the game. The arguments are then changed one at a time: a value that follows a number is one that the function adds, subtracts or sets, and one that follows a thing is a tie. Which function is for which kind is learned from the tables of virtual functions and by following things through the code, from one call to the next. An argument that receives things of unrelated classes is left out.
+1. **Calls.** Every function of the game is called on things of up to 64 kinds in the copy, as [`frozen`](FROZEN.md) does it. Nothing is written to the game. The arguments are then changed one at a time: a value that follows a number is one that the function adds, subtracts or sets, and one that follows a thing is a tie. Which function is for which kind is learned from the tables of virtual functions and by following things through the code, from one call to the next. An argument that receives things of unrelated classes is left out.
 2. **The program file.** For programs built with Microsoft's compiler, [the classes](CLASSES.md) say which arguments are of which class and which functions write to a member.
 
 Calls need a copy. When Windows makes none, only the file is read; `--copy pause` holds a copy in memory, for as much free memory as the game uses.

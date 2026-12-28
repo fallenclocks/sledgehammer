@@ -37,13 +37,14 @@ pub(super) fn world(kinds: &[KindSeen], most: usize) -> [Vec<usize>; 2] {
             }
         }
     }
+    let placed = placed(kinds);
     // What things with a place lead to, and what others with an ID and a name do.
     let mut score = [vec![0.0; kinds.len()], vec![0.0; kinds.len()]];
     for (seed, kind) in kinds.iter().enumerate() {
         if kind.members < FEWEST || kind.inside.is_some() || !has_id(kind) {
             continue;
         }
-        let score = match (has_position(kind), has_name(kind)) {
+        let score = match (placed[seed], has_name(kind)) {
             (true, _) => &mut score[0],
             (false, true) => &mut score[1],
             (false, false) => continue,
@@ -145,8 +146,64 @@ fn has_name(kind: &KindSeen) -> bool {
 
 /// Whether the value is another one for at least `part` of the members.
 fn differs(kind: &KindSeen, field: &Field, part: f64) -> bool {
-    let most = kind.fields.iter().map(|f| f.distinct).max().unwrap_or(0);
-    field.distinct as f64 >= part * most.min(kind.members) as f64
+    field.distinct as f64 >= part * most_distinct(kind).min(kind.members) as f64
+}
+
+/// About as many members as were looked at.
+fn most_distinct(kind: &KindSeen) -> usize {
+    kind.fields.iter().map(|f| f.distinct).max().unwrap_or(0)
+}
+
+/// Which kinds have a place in the world: their own, or that of a part that each of them has
+/// one of, and that leads back to it.
+fn placed(kinds: &[KindSeen]) -> Vec<bool> {
+    let own: Vec<bool> = kinds.iter().map(has_position).collect();
+    let mut all = own.clone();
+    for part in (0..kinds.len()).filter(|&k| own[k]) {
+        let seen = most_distinct(&kinds[part]);
+        for f in (kinds[part].fields.iter()).filter(|f| f.role == Role::Pointer) {
+            let Some(whole) = leads_to(f).filter(|&to| to != part) else {
+                continue;
+            };
+            let (parts, wholes) = (kinds[part].members, kinds[whole].members);
+            let each = |of: usize| f.distinct * 10 >= of.min(seen) * 8;
+            if parts * 2 <= wholes * 3 && each(parts) && each(wholes) {
+                all[whole] = true;
+            }
+        }
+    }
+    all
+}
+
+/// Three whole numbers and then a direction: a place on a map that is too large for decimals.
+fn has_fixed_position(kind: &KindSeen) -> bool {
+    let is_number = |f: &Field| {
+        f.width == 4
+            && matches!(
+                f.role,
+                Role::Packed | Role::Number | Role::Id | Role::Decimal
+            )
+    };
+    kind.fields.windows(3).any(|f| {
+        let row = f.iter().all(is_number)
+            && f[1].offset == f[0].offset + 4
+            && f[2].offset == f[1].offset + 4;
+        let turn = |f: &&Field| {
+            matches!(f.role, Role::Decimal | Role::Leftover)
+                && f.range
+                    .is_some_and(|(low, high)| low >= -1.01 && high <= 1.01)
+        };
+        let behind = |start: u32| {
+            let all = kind.fields.iter().filter(turn);
+            all.filter(|t| (start..start + 16).contains(&t.offset))
+                .count()
+        };
+        let far = f.iter().filter(|f| differs(kind, f, 0.5)).count() >= 2;
+        row && far
+            && (12..=16)
+                .step_by(4)
+                .any(|gap| behind(f[0].offset + gap) >= 3)
+    })
 }
 
 /// Three decimals in a row that differ from member to member and are more than a direction
@@ -170,13 +227,13 @@ fn has_position(kind: &KindSeen) -> bool {
         })
     };
     let pair = |f: &&Field| f.role == Role::Pair && spread_out(f);
-    triple || (kind.fields.iter().filter(pair)).any(|f| !is_length(f))
+    triple || has_fixed_position(kind) || (kind.fields.iter().filter(pair)).any(|f| !is_length(f))
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::map::KindSeen;
-    use super::{is_someone, world};
+    use super::{is_someone, placed, world};
 
     fn kind(members: usize, fields: &str) -> KindSeen {
         let json = format!(
@@ -210,6 +267,20 @@ mod tests {
         ];
         assert_eq!(world(&kinds, 10), [vec![1, 2, 3], vec![]]);
         assert_eq!(world(&kinds, 1), [vec![1], vec![]]);
+        // A place in whole numbers, in a part that leads back to the one it belongs to.
+        let field = |at, width, role: &str, more: &str| {
+            format!("{{'offset':{at},'width':{width},'role':'{role}','distinct':90{more}}}")
+        };
+        let part = [
+            vec![field(80, 8, "pointer", ",'to':1,'share':1.0")],
+            [96, 100, 104].map(|at| field(at, 4, "packed", "")).to_vec(),
+            [112, 116, 120, 124]
+                .map(|at| field(at, 4, "decimal", ",'range':[-1.0,1.0]"))
+                .to_vec(),
+        ];
+        let part = part.concat().join(",");
+        assert_eq!(placed(&[kind(100, &part), kind(90, id)]), [true, true]);
+        assert_eq!(placed(&[kind(9000, &part), kind(90, id)]), [true, false]);
         assert!(is_someone(&kinds[0]) && !is_someone(&kinds[5]));
     }
 
