@@ -234,7 +234,6 @@ fn signatures(
         return Err("no code was found that surely uses it".into());
     }
     let (mut found, mut functions) = (Vec::new(), BTreeSet::new());
-    let mut last = String::new();
     for site in sure.into_iter().take(TRIED) {
         if functions.contains(&site.function) {
             continue;
@@ -247,12 +246,12 @@ fn signatures(
                     break;
                 }
             }
-            Ok(_) => {}
-            Err(why) => last = why,
+            // The reason can hold bytes of the game.
+            Ok(_) | Err(_) => {}
         }
     }
     if found.is_empty() {
-        return Err(last);
+        return Err("no instruction that uses it can be told from others for sure".into());
     }
     Ok(found)
 }
