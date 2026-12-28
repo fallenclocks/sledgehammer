@@ -218,10 +218,10 @@ Most of the changed ones had grown too much for the limits, so `carry` now follo
 
 | Update, both program files | Right | Wrong | Not found | Of the sure ones | Changed classes found |
 | --- | --- | --- | --- | --- | --- |
-| 2.21 to 2.31 | 1,519 of 1,698 (89%) | 6 | 173 | 1,396 of 1,397 | 10 of 24, before 5 |
+| 2.21 to 2.31 | 1,519 of 1,698 (89%) | 6 | 173 | 1,396 of 1,397 | 10 of 24 |
 | 2.21 to 2.51 | 1,420 of 1,685 (84%) | 15 | 250 | 1,204 of 1,204 | 75 of 103, before 53 |
-| 2.31 to 2.51 | 1,418 of 1,656 (86%) | 7 | 231 | 1,199 of 1,199 | 65 of 94, before 48 |
-| 2.21 to 2.51, no function matched by text | 1,157 (69%) | 22 | 506 | 829 of 830 | 71 of 103, before 49 |
+| 2.31 to 2.51 | 1,418 of 1,656 (86%) | 7 | 231 | 1,199 of 1,199 | 65 of 94 |
+| 2.21 to 2.51, no function matched by text | 1,157 (69%) | 22 | 506 | 829 of 830 | 71 of 103 |
 
 A few more sure finds are wrong among classes with fewer than 12 members and among those without a name in both, which the table leaves out.
 
