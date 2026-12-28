@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use super::run::{base_register, Args, End, Runner};
 use super::space::page_of;
-use super::survey::{Cell, Survey, OBJECT_REACH};
+use super::survey::{Cell, Class, Survey, OBJECT_REACH};
 use super::world::World;
 use super::{in_parallel, FastMap, FastSet};
 
@@ -100,10 +100,10 @@ pub struct Hunt {
 }
 
 /// Test numbers for the arguments, all different and small enough that no game caps them.
-const LOW: [u32; 4] = [5, 7, 11, 13];
+pub(super) const LOW: [u32; 4] = [5, 7, 11, 13];
 /// What they change to, to see which one the function follows. Not much more, or a function
 /// that stops at a maximum would stop at it here.
-const HIGH: [u32; 4] = [6, 9, 14, 17];
+pub(super) const HIGH: [u32; 4] = [6, 9, 14, 17];
 
 /// Objects tried with every function, of each origin.
 const CAST: usize = 100;
@@ -116,17 +116,17 @@ const FOLLOWED: usize = 20_000;
 /// Runs of one function that may use up the whole budget. Wrong objects send many functions
 /// into long loops, so after this many the runs get an eighth of it. That is still enough
 /// for most functions on the right object.
-const LONG: usize = 8;
+pub(super) const LONG: usize = 8;
 /// Runs that may use up their budget before the function is left alone.
-const MAX_LONG: usize = 48;
+pub(super) const MAX_LONG: usize = 48;
 /// Different moves kept for one function in one pass.
 const MAX_MOVES: usize = 1_000;
 /// Pointers that a plain number may be replaced with in one call.
-const MAX_BLANKS: usize = 3;
+pub(super) const MAX_BLANKS: usize = 3;
 
 /// An argument to try.
-#[derive(Clone, Copy, PartialEq)]
-enum Value {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Value {
     Object(u64),
     Number(u32),
     /// Writable memory with nothing in it.
@@ -146,7 +146,7 @@ pub fn hunt(
     if survey.cells.is_empty() {
         return out;
     }
-    let known = wander(world, survey, limits, progress);
+    let known = objects(world, &wander(world, &survey.classes, limits, progress));
     let cast = cast(world, survey, &known);
     progress(&format!(
         "trying {} functions with {} objects",
@@ -416,16 +416,16 @@ fn cast(world: &World<'_>, survey: &Survey, known: &Known) -> Vec<u64> {
 type Known = FastMap<u64, Vec<u64>>;
 
 /// Calls every virtual function on objects of its class and follows the calls they make, to
-/// learn which objects go with which functions.
-fn wander(
+/// learn which arguments go with which functions.
+pub(super) fn wander(
     world: &World<'_>,
-    survey: &Survey,
+    classes: &BTreeMap<u64, Class>,
     limits: &Limits,
     progress: &(dyn Fn(&str) + Sync),
-) -> Known {
+) -> FastMap<u64, Vec<Args>> {
     let deadline = Instant::now() + limits.time / 6;
     let mut todo: Vec<(u64, Args)> = Vec::new();
-    for (&table, class) in &survey.classes {
+    for (&table, class) in classes {
         for &object in &class.objects {
             let mut args = Args::default();
             args.whole[0] = object;
@@ -484,8 +484,13 @@ fn wander(
         }
         todo = next;
     }
-    seen.into_iter()
-        .map(|(function, args)| {
+    seen
+}
+
+/// The first arguments among them that are objects of the game.
+fn objects(world: &World<'_>, seen: &FastMap<u64, Vec<Args>>) -> Known {
+    seen.iter()
+        .map(|(&function, args)| {
             let mut objects: Vec<u64> = args
                 .iter()
                 .map(|a| a.whole[0])
@@ -721,7 +726,7 @@ impl Pass<'_> {
 }
 
 /// The registers for `values`: a number goes in both, as a whole and as a decimal one.
-fn arguments(runner: &Runner<'_>, values: &[Value; 4]) -> Args {
+pub(super) fn arguments(runner: &Runner<'_>, values: &[Value; 4]) -> Args {
     let mut args = Args::default();
     for (k, value) in values.iter().enumerate() {
         match *value {

@@ -81,7 +81,7 @@ Start with the [read-only investigation workflow](docs/INVESTIGATIONS.md), inclu
 
 [`frozen`](docs/FROZEN.md) takes one copy of a running game's memory, calls every function of the game in that copy, and lists the ones that change the numbers on the screen. It needs one paused screen and no play, and the game itself is only read.
 
-[`living-world`](docs/LIVING-WORLD.md) copies a running game's memory a few times while nobody plays and works out what its world is made of: the kinds of things, what each of their values does, and who belongs to whom, such as families and homes. It finds the same things again after a patch.
+[`living-world`](docs/LIVING-WORLD.md) copies a running game's memory a few times while nobody plays and works out what its world is made of: the kinds of things, what each of their values does, and who belongs to whom, such as families and homes. It finds the same things again after a patch. With `--code` it also finds the functions that change those values, such as what somebody feels, owns or belongs to.
 
 [`types`](docs/GAME-TYPES.md) reads the game's own list of types from such a copy, as many engines keep one for scripts and saves: the names, places and kinds of the fields of its objects. It also calls the simple functions that types offer to scripts in the copy, and tells which member each one returns. No layout is given. With a program file in place of the game, `types Game.exe` reads the [lists that lie in the file](docs/GAME-TYPES.md#from-the-program-file), as tables or as code that builds them, with no game running. It says for each field whether its place is sure or a lead.
 

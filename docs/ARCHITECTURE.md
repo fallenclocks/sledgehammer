@@ -283,7 +283,7 @@ Much of an engine's structure can be learned offline from a snapshot of the runn
 | Names of types | Offline | From the program file, when it has type information: [every type](TYPE-NAMES.md), also those inside the names of templates, and the engine's own list of types with choices and members |
 | Classes without type names | Offline | From the program file alone: which functions work on the same class, sizes, parents and members, and [who else reads or writes a member](CLASSES.md) |
 | Emulation | Offline (`emu`) | Behaviour of functions run in isolation, or in a [frozen copy of the running game](FROZEN.md) with its real objects |
-| World map | A few copies some seconds apart, then offline | [Kinds of things, what their values do and who belongs to whom](LIVING-WORLD.md), without names or play, and the same found again after a patch |
+| World map | A few copies some seconds apart, then offline | [Kinds of things, what their values do, who belongs to whom and which functions change it](LIVING-WORLD.md), without names or play, and the same found again after a patch |
 | Live probes | Live, developer build only | Facts that only exist at run time: singleton roots, thread affinity, frame ordering |
 
 The emulator is `sledgehammer-emu`, our own interpreter on the `iced-x86` decoder. `unicorn-engine` is GPL-2.0 and could only be used in a tool that no framework links.
