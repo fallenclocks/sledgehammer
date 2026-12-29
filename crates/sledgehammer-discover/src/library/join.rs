@@ -489,9 +489,11 @@ impl Known {
             return Vec::new();
         };
         // Who was let walk, such as the player, is often one of the people.
-        let walked: Vec<u64> = (walks.values().flat_map(|w| &w.ways))
-            .filter_map(|w| w.table)
-            .chain(walks.values().flat_map(|w| w.tables.iter().copied()))
+        let walked: Vec<u64> = (walks.values())
+            .flat_map(|walk| {
+                let first = walk.ways.iter().filter(|w| w.spot == 0);
+                first.filter_map(|w| w.table).chain(walk.table)
+            })
             .collect();
         let mut out = Vec::new();
         for (kind, k) in map.kinds.iter().enumerate() {

@@ -33,6 +33,8 @@ pub struct Pool {
     pub first: u64,
     /// Bytes from one place to the next.
     pub step: u32,
+    /// How many places it has.
+    pub room: u32,
     /// Where the rest of its description is.
     pub slots: Slots,
     /// The places that are taken.
@@ -46,6 +48,12 @@ impl Pool {
         let i = self.things.partition_point(|&t| t <= address);
         let thing = self.things[i.checked_sub(1)?];
         (address - thing < u64::from(self.step)).then_some(thing)
+    }
+
+    /// The number of the place that a thing is in.
+    #[must_use]
+    pub fn number(&self, thing: u64) -> u32 {
+        ((thing - self.first) / u64::from(self.step)) as u32
     }
 
     /// The kind that nearly all of its things are of.
@@ -161,6 +169,7 @@ fn taken(moment: &Moment<'_>, told: &Told) -> Option<Pool> {
             at: told.at,
             first: told.first,
             step: told.step as u32,
+            room: told.count as u32,
             slots: Slots {
                 flags: told.flags_at,
                 count: told.count_at,

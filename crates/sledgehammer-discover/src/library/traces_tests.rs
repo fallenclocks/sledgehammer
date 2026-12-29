@@ -303,3 +303,44 @@ fn an_amount_is_followed_through_all_memory_and_its_way_through_a_restart() {
     let shown = Shown::parse("37.24").unwrap();
     assert!(shown.fits(3724.0, 100, false));
 }
+
+#[test]
+fn who_has_the_same_number_in_more_pools_is_the_one() {
+    use super::traces::one_of;
+    use crate::living::pools::Pool;
+    use crate::living::trace::Walker;
+    use crate::living::ways::Slots;
+    let pool = |first: u64, step: u32| Pool {
+        at: 0,
+        first: HEAP + first,
+        step,
+        room: 50,
+        slots: Slots {
+            flags: 8,
+            count: 16,
+            free: 0x80,
+        },
+        things: (0..50)
+            .map(|i| HEAP + first + i * u64::from(step))
+            .collect(),
+    };
+    let pools = [
+        pool(0x1000, 0x100),
+        pool(0x1_0000, 0x200),
+        pool(0x3_0000, 0x100),
+    ];
+    let at = |address: u64| Walker {
+        address: HEAP + address,
+        at: [100.0, 200.0, 30.0],
+        speed: 1.0,
+        by: [0.8, 0.6, 0.0],
+    };
+    // Four places in one pool, and three and one at the same number of two pools.
+    let mut spot: Vec<Walker> = (0..4).map(|i| at(0x3_0000 + 7 * 0x100 + i * 16)).collect();
+    spot.extend((0..3).map(|i| at(0x1_0000 + 29 * 0x200 + i * 16)));
+    spot.push(at(0x1000 + 29 * 0x100 + 0x20));
+    let mut game = game(1, 0.0, 0.0, 0);
+    game.put(HEAP + 0x1_0000 + 29 * 0x200, 0x77_u64.to_le_bytes());
+    let one = one_of(&moments(&[game])[0], &pools, &spot).unwrap();
+    assert_eq!(one.table, 0x77);
+}
