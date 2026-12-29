@@ -1034,3 +1034,71 @@ fn a_way_over_the_end_of_an_object_is_noticed() {
     assert!(path(0x140).leaves(0x1000, &word, &sizes));
     assert!(!path(0x40).leaves(0x1000, &word, &sizes));
 }
+
+/// Where the pool of cars is described, in an object that a global leads to.
+const CARS_GLOBAL: u64 = 0x2200;
+
+/// The world, and a pool with room for 40 cars.
+fn with_cars(taken: impl Fn(u64) -> bool) -> World {
+    let mut w = world(false, 0);
+    let heap = |at: u64| (at - HEAP) as usize;
+    let (first, step, count) = (HEAP + HEAP_LEN as u64 - 0x6_0000, 0x2100_u64, 40_u64);
+    let mut put = |at: u64, bytes: &[u8]| {
+        w.heap[heap(at)..heap(at) + bytes.len()].copy_from_slice(bytes);
+    };
+    let flags = first + count * step;
+    for i in 0..count {
+        let at = first + i * step;
+        // A car of its own class. What was there before leaves other things in a free place.
+        let table = if taken(i) { SIGN } else { i };
+        put(at, &table.to_le_bytes());
+        put(at + 8, &(i as u32 * 3).to_le_bytes());
+        let used = 7 + i as u8 % 5;
+        put(flags + i, &[if taken(i) { used } else { used | 0x80 }]);
+    }
+    let hub = first - 0x400;
+    for (at, value) in [(0x48, first), (0x50, flags), (0x58, step << 32 | count)] {
+        put(hub + at, &value.to_le_bytes());
+    }
+    let at = CARS_GLOBAL as usize;
+    w.program[at..at + 8].copy_from_slice(&hub.to_le_bytes());
+    w
+}
+
+#[test]
+fn a_pool_tells_who_is_there() {
+    use super::pools::pools;
+    use super::ways::{ways, Goal};
+    let w = with_cars(|i| i % 3 != 1);
+    let image = [(PROGRAM, PROGRAM + 0x3000)];
+    let moments = [Moment::with_images(&w, &image)];
+    let kinds = super::Kinds::find(&moments[0], HashMap::new(), &|_| {});
+    let found = pools(&moments[0]);
+    let [pool] = found.as_slice() else {
+        panic!("{found:?}")
+    };
+    assert_eq!((pool.step, pool.things.len()), (0x2100, 27));
+    assert_eq!(
+        pool.thing(pool.first + 0x2100 * 2 + 9),
+        Some(pool.first + 0x2100 * 2)
+    );
+    assert_eq!(pool.thing(pool.first + 0x2100 + 9), None, "a free place");
+    let kind = pool.kind(&kinds).expect("cars");
+    let slots = pool.slots;
+    assert_eq!((slots.flags, slots.count, slots.free), (8, 16, 0x80));
+
+    let looks = Looks::Copies(&moments);
+    let goals = [Goal::All(kind)];
+    let found = [(kind, pool.clone())];
+    let to = ways(&looks, &kinds, PROGRAM, &goals, &found, &|_| None);
+    let [way] = to[0].as_slice() else {
+        panic!("{to:?}")
+    };
+    assert_eq!((way.global, way.steps[0].offset), (CARS_GLOBAL, 0x48));
+    let list = way.list.expect("a list");
+    assert_eq!(
+        (list.at, list.length, list.step),
+        (Some(0x48), Length::Slots, 0x2100)
+    );
+    assert_eq!(list.slots, Some(slots));
+}

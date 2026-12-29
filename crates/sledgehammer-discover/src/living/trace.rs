@@ -382,11 +382,11 @@ fn three(a: u64, b: u64, odd: bool) -> [f32; 3] {
     [all[from], all[from + 1], all[from + 2]].map(f32::from_bits)
 }
 
-fn apart(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(crate) fn apart(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
 }
 
-fn length(a: [f32; 3]) -> f32 {
+pub(crate) fn length(a: [f32; 3]) -> f32 {
     a.iter().map(|x| x * x).sum::<f32>().sqrt()
 }
 

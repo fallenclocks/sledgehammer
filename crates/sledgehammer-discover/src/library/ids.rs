@@ -436,6 +436,7 @@ impl Maker<'_> {
                 Length::End => ("end", id("end"), at + 8),
                 Length::Count => ("count", id("count"), at + 8),
                 Length::RoomCount => ("count", id("count"), at + 12),
+                Length::Slots => ("count", id("count"), at + list.slots?.count),
             };
             if key == "end" {
                 self.pointer(&part, of, table, offset, thing.need, restart);
@@ -447,6 +448,13 @@ impl Maker<'_> {
             entry[key] = json!(part);
             if list.in_place {
                 entry["stride"] = json!(list.step);
+            }
+            if let Some(slots) = list.slots {
+                let flags = id("flags");
+                let offset = at + slots.flags;
+                self.pointer(&flags, of, table, offset, thing.need, restart);
+                entry["flags"] = json!(flags);
+                entry["free"] = json!(slots.free);
             }
             self.records
                 .insert(name.into(), json!({ "list": entry, "fields": {} }));

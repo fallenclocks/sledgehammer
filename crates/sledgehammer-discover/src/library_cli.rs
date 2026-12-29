@@ -312,7 +312,7 @@ fn run(request: Request) -> Result<ExitCode, String> {
         work.state.next(&wanted, &answers, &made, now)
     };
     let known = known(&work)?;
-    let candidates = known.candidates(&wanted, &answers, &work.state.build);
+    let candidates = known.candidates(&wanted, &answers, &work.state.walks, &work.state.build);
     let next = next.sorted(&candidates, &wanted, &work.state.numbers, &work.state.walks);
     write_json(&work.file("candidates.json"), &candidates)?;
     write_text(

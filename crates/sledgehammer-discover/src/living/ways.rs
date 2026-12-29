@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::kinds::{Kinds, LARGEST};
 use super::map::Map;
 use super::memory::{Moment, Place};
+use super::pools::Pool;
 use super::watch::Looks;
 
 /// Pointers that are followed from the global, at most, besides the first.
@@ -64,6 +65,21 @@ pub enum Length {
     Count,
     /// The room stands there, and then the number, each in 4 bytes.
     RoomCount,
+    /// It is a pool: there is room for a fixed number of things, and [`Slots`] tells which of
+    /// the places are free.
+    Slots,
+}
+
+/// Where the description of a pool has the rest, in bytes behind the address of its first place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Slots {
+    /// The address of a row of bytes, one for each place.
+    pub flags: u32,
+    /// The number of places, in 4 bytes.
+    pub count: u32,
+    /// The bit that the byte of a free place has.
+    pub free: u8,
 }
 
 /// A list at the end of a way.
@@ -81,6 +97,9 @@ pub struct Entries {
     /// The entries are the things themselves and not their addresses.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_place: bool,
+    /// The rest of the description of a pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots: Option<Slots>,
 }
 
 /// One pointer that is followed.
@@ -131,6 +150,7 @@ impl Way {
                     (_, Length::End) => "its end behind it",
                     (_, Length::Count) => "its number behind it",
                     (_, Length::RoomCount) => "its room and its number behind it",
+                    (_, Length::Slots) => "places that can be free, a pool",
                 },
                 list.step
             );
@@ -191,6 +211,7 @@ pub fn ways(
     kinds: &Kinds,
     base: u64,
     goals: &[Goal],
+    pools: &[(usize, Pool)],
     name: &dyn Fn(u64) -> Option<String>,
 ) -> Vec<Vec<Way>> {
     let mut out: Vec<Vec<Way>> = vec![Vec::new(); goals.len()];
@@ -211,6 +232,22 @@ pub fn ways(
                 after: Vec::new(),
             }));
         }
+    }
+    for (kind, pool) in pools {
+        let goal = goals.iter().position(|g| *g == Goal::All(*kind));
+        wanted.extend(goal.map(|goal| Wanted {
+            address: pool.first,
+            slack: 0,
+            goal,
+            list: Some(Entries {
+                at: None,
+                length: Length::Slots,
+                step: pool.step,
+                in_place: true,
+                slots: Some(pool.slots),
+            }),
+            after: Vec::new(),
+        }));
     }
     let mut finder = Finder {
         moment,
@@ -281,7 +318,7 @@ impl Finder<'_, '_> {
                         });
                     } else if go_on
                         && self.moment.place(hit.at) == Place::Heap
-                        && !self.is_one_of_many(hit.at)
+                        && !(self.is_one_of_many(hit.at) && !is_pool(what))
                         && *on.entry((what.goal, what.list)).or_default() < WIDEST
                         && self.seen.insert((what.goal, what.list, hit.at))
                     {
@@ -305,6 +342,11 @@ impl Finder<'_, '_> {
             .around(address)
             .is_some_and(|(_, k)| self.kinds.kinds[k].members.len() > FEW)
     }
+}
+
+/// Whether this is the description of a pool. A game has many pools, and each is one of a kind.
+fn is_pool(what: &Wanted) -> bool {
+    what.slack == 0 && what.list.is_some_and(|l| l.slots.is_some())
 }
 
 /// A pointer `to` something wanted, and where it stands.
@@ -367,6 +409,7 @@ fn lists(moment: &Moment<'_>, kinds: &Kinds, goals: &[Goal]) -> Vec<Wanted> {
                         length,
                         step: kind.size as u32,
                         in_place: true,
+                        slots: None,
                     }),
                     after: Vec::new(),
                 });
@@ -410,6 +453,7 @@ fn lists(moment: &Moment<'_>, kinds: &Kinds, goals: &[Goal]) -> Vec<Wanted> {
                                 length,
                                 step: step as u32,
                                 in_place: false,
+                                slots: None,
                             }),
                             after: Vec::new(),
                         });
@@ -448,6 +492,17 @@ pub(super) fn holds(
             place = read(place)?.checked_add(step.offset.into())?;
         }
         let (first, second) = (read(place)?, read(place + 8)?);
+        if let Some(slots) = list.slots {
+            let count = read(place + u64::from(slots.count))? & 0xFFFF_FFFF;
+            let flags = read(place + u64::from(slots.flags))?;
+            (flags == first + count * u64::from(list.step) && count <= 1 << 20).then_some(())?;
+            let mut bytes = vec![0; count as usize];
+            moment.read(flags, &mut bytes).then_some(())?;
+            let taken = (0..count).filter(|&i| bytes[i as usize] & slots.free == 0);
+            let things: Vec<_> = taken.map(|i| first + i * u64::from(list.step)).collect();
+            let right = things.iter().filter(|&&t| kinds.of(t) == Some(goal.kind()));
+            return Some(!things.is_empty() && right.count() * 10 >= things.len() * 9);
+        }
         let count = match list.length {
             Length::End => {
                 let bytes = second.checked_sub(first)?;
@@ -456,6 +511,7 @@ pub(super) fn holds(
             }
             Length::Count => second & 0xFFFF_FFFF,
             Length::RoomCount => second >> 32,
+            Length::Slots => return None,
         };
         // A list has no use for more, and a wrong one can tell any number.
         let all = kind.members.len() as u64;

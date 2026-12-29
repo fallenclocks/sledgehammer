@@ -455,7 +455,13 @@ impl Known {
 
     /// What could be what, for everything that is wanted and has no answer yet.
     #[must_use]
-    pub fn candidates(&self, wanted: &Wanted, answers: &Answers, build: &str) -> Candidates {
+    pub fn candidates(
+        &self,
+        wanted: &Wanted,
+        answers: &Answers,
+        walks: &BTreeMap<String, Walk>,
+        build: &str,
+    ) -> Candidates {
         let open = |name: &String| !answers.has(name);
         let things = wanted.things.iter().filter(|(n, _)| open(n));
         let values = wanted.values.iter().filter(|(n, _)| open(n));
@@ -463,7 +469,9 @@ impl Known {
         Candidates {
             schema: CANDIDATES_SCHEMA.into(),
             build: build.into(),
-            things: things.map(|(n, t)| (n.clone(), self.things(t))).collect(),
+            things: things
+                .map(|(n, t)| (n.clone(), self.things(t, walks)))
+                .collect(),
             values: values
                 .map(|(n, v)| {
                     let whose = answers.things.get(&v.of).and_then(|a| a.kind);
@@ -476,10 +484,15 @@ impl Known {
         }
     }
 
-    fn things(&self, thing: &super::Thing) -> Vec<ThingCandidate> {
+    fn things(&self, thing: &super::Thing, walks: &BTreeMap<String, Walk>) -> Vec<ThingCandidate> {
         let Some(map) = &self.map else {
             return Vec::new();
         };
+        // Who was let walk, such as the player, is often one of the people.
+        let walked: Vec<u64> = (walks.values().flat_map(|w| &w.ways))
+            .filter_map(|w| w.table)
+            .chain(walks.values().flat_map(|w| w.tables.iter().copied()))
+            .collect();
         let mut out = Vec::new();
         for (kind, k) in map.kinds.iter().enumerate() {
             let name = self.name_of(kind);
@@ -499,6 +512,8 @@ impl Known {
                 score += led;
                 why.push(format!("{class}.{} leads there", field.name));
             }
+            let is_walker = k.table.is_some_and(|t| walked.contains(&t));
+            let one_of_them = thing.moves == Some(true) && k.members >= 6 && is_walker;
             let beside = thing.one && k.members == 1 && self.is_beside_everyone(k);
             if beside {
                 score += 10;
@@ -517,6 +532,10 @@ impl Known {
                 if let Some(place) = place {
                     score += 15 - place.min(10) as i32;
                     why.push("it stands in the world".into());
+                }
+                if one_of_them {
+                    score += 25;
+                    why.push("one of them walked and stood when somebody moved it".into());
                 }
                 if k.members < 6 {
                     score -= 20;
@@ -549,7 +568,9 @@ impl Known {
             if named + led == 0 && !beside {
                 why.push("no name speaks for it".into());
             }
-            let leads = named + led > 0 || beside || (!thing.one && (society || place.is_some()));
+            let leads = named + led > 0
+                || beside
+                || (!thing.one && (society || one_of_them || place.is_some()));
             if score > 0 && leads {
                 out.push(ThingCandidate {
                     score,

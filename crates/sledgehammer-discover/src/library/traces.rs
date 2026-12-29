@@ -6,6 +6,7 @@
 //! searched as well. That leaves addresses, which are of no use in the next start, and the ways
 //! from the program to them, which are.
 
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,8 @@ use super::ids::number;
 use super::numbers::{Found, Numbers, Shown, Spot};
 use crate::living::memory::Moment;
 use crate::living::names::ValueType;
-use crate::living::trace::{paths, places, spots, Does, Eyes, Path, Walker};
+use crate::living::pools::{pools, Pool};
+use crate::living::trace::{apart, length, paths, places, spots, Does, Eyes, Path, Walker};
 
 /// Places that a first number may leave.
 const MOST: usize = 2_000_000;
@@ -26,6 +28,8 @@ const SPOT: usize = 1000;
 const DEEP: [usize; 2] = [3, 2];
 /// Spots that ways are looked for, as more than the thing can move when it does.
 const SPOTS: usize = 3;
+/// Places of a spot that a thing in a pool has, or it is only there by chance.
+const COPIES: usize = 2;
 /// Ways to each spot that are kept.
 const WAYS: usize = 60;
 
@@ -249,6 +253,9 @@ pub struct Walk {
     /// The ways to it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ways: Vec<WayTo>,
+    /// Tables of what it is one of many of, from the start of the program.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<u64>,
     /// The ways were right after the game was started again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restarted: bool,
@@ -337,10 +344,20 @@ impl Walk {
         if !self.did.contains(&Does::Stands) || self.did.len() < 3 {
             return Ok(count);
         }
+        self.tables.clear();
+        let pools = pools(eyes.now());
         for (n, spot) in spots.iter().enumerate() {
-            let ways = ways_to(eyes.now(), base, spot, sizes).into_iter();
+            let one = one_of(eyes.now(), &pools, spot);
+            let table = one
+                .map(|one| one.table)
+                .filter(|&t| eyes.now().is_in(base, t));
+            self.tables.extend(table.map(|t| t - base));
+            let at = one.map(|one| one.at);
+            let ways = ways_to(eyes.now(), base, spot, at, sizes).into_iter();
             self.ways.extend(ways.map(|w| WayTo { spot: n, ..w }));
         }
+        self.tables.sort_unstable();
+        self.tables.dedup();
         Ok(match self.ways.len() {
             0 => count,
             n => Moved::Ways(n),
@@ -354,10 +371,45 @@ impl Walk {
     }
 }
 
+/// The thing in a pool that a spot is about.
+#[derive(Debug, Clone, Copy)]
+struct One {
+    table: u64,
+    /// Where it is.
+    at: [f32; 3],
+}
+
+/// The thing in a pool that has the most places of a spot. The player is often one of the people
+/// there.
+fn one_of(moment: &Moment<'_>, pools: &[Pool], spot: &[Walker]) -> Option<One> {
+    let mut has: BTreeMap<u64, Vec<[f32; 3]>> = BTreeMap::new();
+    for walker in spot {
+        for thing in pools.iter().filter_map(|p| p.thing(walker.address)) {
+            has.entry(thing).or_default().push(walker.at);
+        }
+    }
+    let (thing, all) = (has.into_iter()).max_by_key(|(t, all)| (all.len(), Reverse(*t)))?;
+    // The place that the others are nearest to.
+    let far = |at: &[f32; 3]| all.iter().map(|to| length(apart(*at, *to))).sum::<f32>();
+    let at = (all.iter()).min_by(|a, b| far(a).total_cmp(&far(b)))?;
+    (all.len() >= COPIES).then(|| One {
+        table: moment.words_at(&[thing])[0],
+        at: *at,
+    })
+}
+
 /// The ways to the object that has a position, the short ones first. Of those, the ones to an
 /// object with a table and with more copies of the position are better. Those that leave an object
-/// on the way come last.
-fn ways_to(moment: &Moment<'_>, base: u64, spot: &[Walker], sizes: &Sizes) -> Vec<WayTo> {
+/// on the way come last. What is nearest to `at` comes first: something that only follows the thing
+/// is behind it while it walks.
+fn ways_to(
+    moment: &Moment<'_>,
+    base: u64,
+    spot: &[Walker],
+    at: Option<[f32; 3]>,
+    sizes: &Sizes,
+) -> Vec<WayTo> {
+    let there: BTreeMap<u64, [f32; 3]> = spot.iter().map(|w| (w.address, w.at)).collect();
     let goals: Vec<u64> = spot.iter().take(SPOT).map(|w| w.address).collect();
     let mut objects: BTreeMap<(u64, Vec<u32>), Vec<u32>> = BTreeMap::new();
     for path in paths(moment, base, &goals, DEEP[1]).into_iter().flatten() {
@@ -365,7 +417,7 @@ fn ways_to(moment: &Moment<'_>, base: u64, spot: &[Walker], sizes: &Sizes) -> Ve
         offsets.push(path.offset);
     }
     let word = |at: u64| Some(moment.words_at(&[at])[0]);
-    let mut out: Vec<(bool, WayTo)> = (objects.into_iter())
+    let mut out: Vec<(bool, f32, WayTo)> = (objects.into_iter())
         .map(|((global, steps), mut offsets)| {
             offsets.sort_unstable();
             offsets.dedup();
@@ -381,12 +433,18 @@ fn ways_to(moment: &Moment<'_>, base: u64, spot: &[Walker], sizes: &Sizes) -> Ve
                 copies: offsets.len(),
                 path,
             };
-            (way.path.leaves(base, &word, sizes), way)
+            let object = way.path.object(base, &word);
+            let here = object.and_then(|o| {
+                let of = |offset: &u32| there.get(&(o + u64::from(*offset)));
+                offsets.iter().find_map(of)
+            });
+            let far = at.zip(here).map_or(0.0, |(a, b)| length(apart(a, *b)));
+            (way.path.leaves(base, &word, sizes), far, way)
         })
         .collect();
-    out.sort_by_key(|(leaves, w)| {
+    out.sort_by_key(|(leaves, _, w)| {
         let steps = w.path.steps.len();
-        let copies = std::cmp::Reverse(w.copies);
+        let copies = Reverse(w.copies);
         (
             *leaves,
             w.table.is_none(),
@@ -396,8 +454,13 @@ fn ways_to(moment: &Moment<'_>, base: u64, spot: &[Walker], sizes: &Sizes) -> Ve
             w.path.global,
         )
     });
+    out.sort_by(|a, b| {
+        (a.0, a.1)
+            .partial_cmp(&(b.0, b.1))
+            .unwrap_or(Ordering::Equal)
+    });
     out.truncate(WAYS);
-    out.into_iter().map(|w| w.1).collect()
+    out.into_iter().map(|w| w.2).collect()
 }
 
 /// Joins what the search of all memory found with what the map led to.

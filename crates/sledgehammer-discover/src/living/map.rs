@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::alone::alone;
 use super::kinds::{spread, Found, Kind, Kinds};
 use super::memory::{in_parallel, Moment};
+use super::pools::{pools, Pool};
 use super::ties::{is_society, Sort, Tie, Ties};
 use super::values::{Change, Field, Role, Values};
 use super::watch::Looks;
@@ -250,6 +251,12 @@ pub fn map_with_members(
         .filter(|&k| k < few)
         .map(Goal::All)
         .collect();
+    // Who is in a pool is worth a way, whatever is known about them.
+    let pools: Vec<(usize, Pool)> = (pools(last).into_iter())
+        .filter_map(|p| Some((p.kind(&kinds).filter(|&k| k < few)?, p)))
+        .collect();
+    say(&format!("{} pools", pools.len()));
+    goals.extend(pools.iter().map(|p| Goal::All(p.0)));
     goals.sort_unstable_by_key(|g| g.kind());
     goals.dedup_by_key(|g| g.kind());
     let ones: BTreeSet<usize> = led.iter().chain(&asked_for).copied().collect();
@@ -257,7 +264,7 @@ pub fn map_with_members(
         .into_iter()
         .filter(|&k| kinds.kinds[k].members.len() == 1);
     goals.extend(ones.map(Goal::One));
-    let found = ways(looks, &kinds, about.base, &goals, name);
+    let found = ways(looks, &kinds, about.base, &goals, &pools, name);
     for (goal, ways) in goals.iter().zip(found) {
         seen[goal.kind()].ways = ways;
     }
