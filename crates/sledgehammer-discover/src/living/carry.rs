@@ -108,7 +108,7 @@ impl KindMoved {
     pub fn kept(&self, field: &FieldMoved) -> bool {
         let far = |f: &FieldMoved| i64::from(f.to) - i64::from(f.from);
         let same = || self.fields.iter().filter(|f| f.same);
-        let before = same().filter(|f| f.from < field.from).next_back();
+        let before = same().rfind(|f| f.from < field.from);
         let behind = same().find(|f| f.from > field.from);
         field.same
             || before.is_some_and(|f| far(f) == far(field))
@@ -208,7 +208,16 @@ pub fn carry_with(old: &Map, new: &Map, tables: &Pairs) -> Carried {
         })
         .collect();
     let same_size = |k: usize, j: usize| old.kinds[k].size == new.kinds[j].size;
-    let agreed = Agreed::new(old, new, &found, tables);
+    let how = |k: usize| {
+        if leads.contains_key(&k) {
+            By::Looks
+        } else if named.contains_key(&k) {
+            By::Code
+        } else {
+            By::Led
+        }
+    };
+    let agreed = Agreed::new(old, new, &found, tables, &how);
     loop {
         let before = sure.len();
         agreed.confirm(&mut sure);
@@ -391,7 +400,13 @@ struct Agreed {
 }
 
 impl Agreed {
-    fn new(old: &Map, new: &Map, found: &HashMap<usize, usize>, tables: &Pairs) -> Self {
+    fn new(
+        old: &Map,
+        new: &Map,
+        found: &HashMap<usize, usize>,
+        tables: &Pairs,
+        by: &dyn Fn(usize) -> By,
+    ) -> Self {
         let all: Vec<(usize, usize)> = found.iter().map(|(&k, &j)| (k, j)).collect();
         let leads: Vec<Vec<(usize, usize, bool)>> = in_parallel(all.len(), |i| {
             let (one, other) = (&old.kinds[all[i].0], &new.kinds[all[i].1]);
@@ -421,11 +436,21 @@ impl Agreed {
         }
         let fits = |k: usize, j: usize| {
             let (a, b) = (old.kinds[k].size, new.kinds[j].size);
-            found.get(&k) == Some(&j) && !against.contains(&k) && 3 * a.abs_diff(b) < a.max(b)
+            // A table that was cut can be the wrong one. Another size speaks for that.
+            let kept = by(k) != By::Code || a == b;
+            found.get(&k) == Some(&j)
+                && !against.contains(&k)
+                && kept
+                && 3 * a.abs_diff(b) < a.max(b)
         };
         let by_table = |&&(k, j): &&(usize, usize)| {
             let table = old.kinds[k].table.and_then(|t| tables.likely.get(&t));
-            table.is_some() && table.copied() == new.kinds[j].table && fits(k, j)
+            // Sister classes share the functions of their parent, and are led to from the same
+            // place. Only the looks tell them apart.
+            by(k) == By::Looks
+                && table.is_some()
+                && table.copied() == new.kinds[j].table
+                && fits(k, j)
         };
         Self {
             by_table: all.iter().filter(by_table).map(|p| p.0).collect(),
