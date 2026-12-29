@@ -154,9 +154,11 @@ A framework keeps this file. It holds no addresses and nothing from a game, so i
 **A second try, with somebody playing in a town, found the clock.** Two times from the screen were enough for the command to offer the right place, and it was the same place after a restart. The money it missed, and it could not tell the player from 134 others. That is why it now [follows numbers through all memory](#when-a-step-finds-nothing) and [asks for a walk](#a-player-without-a-name). On a copy of that game's memory, with the player's true place known from work by hand:
 
 - **Money:** one amount left 445 places in 6 seconds, all 8 true ones among them. From those 8, the right way came first of 22.
-- **The player:** the copy has only one stretch of walking, eight seconds long, where a running game gives seven short ones. 739,083 places seemed to move. The player's spot came first by a small lead, and the third of the 60 ways to it leads to an object of the player and held in every look. The walk took 11 seconds and 1.3 GB. **Two of the rules for this were made on this copy.**
+- **The player:** the copy has only one stretch of walking, eight seconds long, where a running game gives seven short ones. 739,083 places seemed to move. The player's spot came first by a small lead, and the second of the 60 ways to it leads to an object of the player, stays inside its objects and held in every look. The three steps took 4, 1 and 14 seconds and 1.3 GB.
+- **The people:** the player is one of 135 in a pool, one of 159 pools in the game. That pool was the first suggestion for the people. Without the walk it was the fourth.
+- **Several of the rules for this were made on this copy**, so another game can turn out worse.
 
-**Neither was tried in the running game yet, nor after a restart of it.**
+**None of the three was tried in the running game yet, nor after a restart of it.**
 
 The rest was measured on small games that were made for this test and run under Wine, so that every answer could be checked against its source. They have a player, 640 residents, 40 settlements and a clock among other things, and a list of types like that of a large commercial game. **The rules were tuned on them.**
 
