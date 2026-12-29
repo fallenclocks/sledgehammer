@@ -17,6 +17,8 @@ use super::{Found, Layout, Member, Type};
 const CANDIDATES: usize = 40;
 /// Lists of each kind that are kept from one stretch of memory, to judge the kind by.
 const SAMPLE: usize = 1024;
+/// Bytes for each member that few types exceed.
+const WIDEST: usize = 200;
 /// Bytes of a record that are searched for a place and for a hash.
 const RECORD: u64 = 128;
 
@@ -185,8 +187,6 @@ impl<'h, 'b> Hashed<'h, 'b> {
                 (at < part.bytes.len() / 8).then(|| part.at(at))?
             }
         };
-        let first = self.record(shape.form, list, 0)?;
-        self.hash(first, shape.hash)?;
         let len = self.len(part, i, (shape.form, shape.length), list);
         let owner = Owner {
             at: part.start + i as u64 * 8,
@@ -474,6 +474,17 @@ impl<'h, 'b> Hashed<'h, 'b> {
         }
         if different.len() * 100 > halves.len() * 98 {
             return Err("no name comes back in another type".into());
+        }
+        // Members stand close together, however large the type before them is.
+        let long = || owners.iter().filter(|o| o.len >= 4);
+        let wide = long().filter(|o| {
+            let places = || (0..o.len).filter_map(|i| self.place(shape, o, i));
+            let (first, last) = (places().min(), places().max());
+            last.zip(first)
+                .is_some_and(|(l, f)| (l - f) as usize > WIDEST * o.len)
+        });
+        if wide.count() * 2 > long().count() {
+            return Err("the numbers are too far apart for places".into());
         }
         Ok(Checked {
             shape,

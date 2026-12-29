@@ -125,7 +125,7 @@ A running game also tells the sizes, which often stand only in memory.
 6. **Places in functions.** Some engines ask a small function for a member and leave the place out. When that function only returns a member, and stands in the program file in the open, its one instruction tells the place.
 7. **Refusals.** A way to read the lists is left out when the sizes do not look like sizes, when many members would share a place, when the same few names stand everywhere, or when the numbers only count, as in an enumeration. A list without sizes has to pass more: nearly every type needs a different place for each member.
 
-For lists with nothing but hashes, the places come first: four or more records, or a list with a second one of places beside it, where the places rise. Then the hashes have to spread evenly over all numbers in each of their bytes, some member hashes have to come back in other types, and nearly every type needs a hash of its own near the pointer to its list. Only then are short lists read too.
+For lists with nothing but hashes, the places come first: four or more records, or a list with a second one of places beside it, where the places rise. Then the hashes have to spread evenly over all numbers in each of their bytes, some member hashes have to come back in other types, nearly every type needs a hash of its own near the pointer to its list, and the places must not lie far apart. Only then are short lists read too.
 
 ### Measured on data
 

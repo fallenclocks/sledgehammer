@@ -536,3 +536,14 @@ fn lists_that_stand_ready_in_the_program_file_need_no_game() {
     assert_eq!(fields, wanted);
     assert!(read_file(&image, None, "abc", &|_| {}).is_none());
 }
+
+#[test]
+fn hashes_with_other_numbers_beside_them_are_no_types() {
+    let mut m = Memory::new();
+    let mut truth = plain_truth(&mut m);
+    for member in truth.iter_mut().flat_map(|t| &mut t.members) {
+        member.1 *= 64;
+    }
+    only_hashes(&mut m, &truth, false);
+    assert_eq!(m.find(None).len(), 0);
+}
