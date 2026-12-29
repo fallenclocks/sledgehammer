@@ -1,6 +1,7 @@
 //! IDs out of answers, and what each of them rests on.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map as Json, Value as Any};
@@ -503,6 +504,48 @@ impl Maker<'_> {
         })
     }
 
+    /// How to read a value that stands in the program's own data.
+    fn global_recipe(
+        &mut self,
+        id: &str,
+        value: &super::Value,
+        answer: &super::ValueAnswer,
+        place: &Place,
+        global: u64,
+    ) {
+        let part = |id: &str, divide: u32| {
+            let kind = format!("{:?}", place.value).to_lowercase();
+            let mut part = json!({ "data": id, "type": kind });
+            if divide > 1 {
+                part["divide"] = json!(divide);
+            }
+            part
+        };
+        let mut parts = vec![part(id, place.divide)];
+        if answer.minutes_behind {
+            let minute = format!("{id}_minute");
+            let at = global + place.value.size() as u64;
+            let entry = json!({
+                "kind": "data",
+                "description": format!("The minute of `{id}`"),
+                "signatures": self.global_signatures(at),
+            });
+            let mut proof = self.made.proofs[id].clone();
+            proof.signatures = entry["signatures"].as_array().map_or(0, Vec::len);
+            self.add(&minute, entry, at, proof);
+            parts.push(part(&minute, 60));
+        }
+        if let Some(function) = &value.reads {
+            let recipe = json!({ "kind": "global", "parts": parts });
+            self.gameplay.insert(function.clone(), recipe);
+        }
+        if value.item.is_some() {
+            let why = "it is in the program's own data, and an item needs an object that has it. \
+                       Look for the same number in what the player leads to";
+            self.made.left_out.insert(format!("{id} item"), why.into());
+        }
+    }
+
     fn value(
         &mut self,
         id: &str,
@@ -519,12 +562,14 @@ impl Maker<'_> {
         };
         let seen = place.kind.and_then(|k| known.seen(k, place.offset));
         let mut on_screen = self.from.on_screen.get(id).cloned().unwrap_or_default();
-        // It was found by its numbers. When no other place had them, they speak for this one.
+        // It was found by its numbers. When no other place had them, or only copies of it, they
+        // speak for this one.
         let spot = self.from.numbers.get(id).filter(|n| {
-            n.sure().is_some_and(|s| {
-                (s.kind, s.global, s.offset) == (place.kind, place.global, place.offset)
-                    && (s.value, s.divide) == (place.value, place.divide)
-            })
+            n.best().is_some()
+                && n.places.iter().any(|s| {
+                    (s.kind, s.global, s.offset) == (place.kind, place.global, place.offset)
+                        && (s.value, s.divide) == (place.value, place.divide)
+                })
         });
         on_screen.extend(spot.into_iter().flat_map(|n| n.shown.clone()));
         let proof = Proof {
@@ -553,18 +598,21 @@ impl Maker<'_> {
                 here: true,
             };
             self.made.reads.insert(id.into(), read);
-            let kind = format!("{:?}", place.value).to_lowercase();
-            let why = format!(
-                "it is a value of type {kind} in the program's own data. The ID says where, and a \
-                 table has no recipe that reads a value there yet"
-            );
-            self.made.left_out.insert(format!("{id} recipe"), why);
+            self.global_recipe(id, value, answer, &place, global);
             return Ok(());
         }
         let made = entry(&place.class, place.value, signatures, &value.about);
         self.add(id, made, place.offset.into(), proof);
 
         let Some((root, kind)) = root.zip(place.kind) else {
+            let mut why = format!(
+                "nothing leads there yet: `{}` has no answer with a way to it",
+                value.of
+            );
+            if place.divide > 1 {
+                let _ = write!(why, ". The game keeps it {} times as large", place.divide);
+            }
+            self.made.left_out.insert(format!("{id} way"), why);
             return Ok(());
         };
         let Some(path) = known.path(root.kind, kind) else {

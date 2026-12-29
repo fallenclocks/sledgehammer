@@ -303,12 +303,17 @@ impl Next {
             return self;
         }
         for name in std::mem::take(&mut self.about) {
-            let sure = numbers.get(&name).is_some_and(|n| n.sure().is_some());
+            let sure = numbers.get(&name).is_some_and(|n| n.best().is_some());
+            // What the screen showed can lead to a thing that has no name.
+            let led = wanted.things.contains_key(&name)
+                && numbers.iter().any(|(id, n)| {
+                    wanted.values.get(id).is_some_and(|v| v.of == name) && !n.led_by().is_empty()
+                });
             let some = found.things.get(&name).is_some_and(|c| !c.is_empty())
                 || found.values.get(&name).is_some_and(|c| !c.is_empty())
                 || found.functions.get(&name).is_some_and(|c| !c.is_empty());
             let value = wanted.values.get(&name);
-            if some || sure {
+            if some || sure || led {
                 self.about.push(name);
             } else if value.is_some_and(|v| wanted.things[&v.of].one) {
                 self.by_screen.push(name);
@@ -375,7 +380,13 @@ pub fn report(state: &State, wanted: &Wanted, made: &Made) -> String {
         count(Trust::Proven),
         count(Trust::PlaceProven),
         count(Trust::Lead),
-        made.left_out.len()
+        (made.left_out.keys())
+            .filter(|id| {
+                wanted.values.contains_key(*id)
+                    || wanted.functions.contains_key(*id)
+                    || wanted.things.contains_key(*id)
+            })
+            .count()
     );
     let must = |n: &Need| *n == Need::Must;
     let missing: Vec<&String> = (made.left_out.keys())

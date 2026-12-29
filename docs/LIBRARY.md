@@ -71,8 +71,9 @@ A step that found nothing does not end the work. The command says what it means 
 - **The number has to change.** The same number again tells nothing new. Spend some money or let a minute pass first.
 - **A number that no place has takes nothing away.** The numbers before it stay. If one of those was wrong, begin again with `--forget`.
 - **Money can be kept in cents.** Pass the amount as the screen shows it, `41.25`. If the game has 4125 there, the answer says `"divide": 100`.
-- **Pass a time as the screen shows it.** A clock of 12 hours is fine, and so is a clock that runs on for up to ten minutes while you type. An hour with its minute behind it is listed first.
-- **Some values stand in the program's own data**, often the clock. No thing leads to them, so the answer has a `global` in place of a kind: `"world.time_of_day": { "global": "0x23960", "type": "i32", "why": "..." }`. The ID says where the value is. FableExt's table has no recipe yet that reads a value there directly.
+- **Pass a time as the screen shows it, while time runs.** The command then watches the places for up to 24 seconds and keeps those that run on together like a clock. A clock of 12 hours is fine, and so is one that runs on for up to ten minutes while you type. An hour with its minute behind it is listed first and has `"minutes_behind": true` in its answer.
+- **A game can keep copies of a value.** When a few places always agree, the command offers the first.
+- **Some values stand in the program's own data**, often the clock. No thing leads to them, so the answer has a `global` in place of a kind: `"world.time_of_day": { "global": "0x23960", "type": "i32", "why": "..." }`. FableExt can read such a number, but not write it, and an item such as the gold needs a place in an object.
 
 This reads the game while it runs, without a copy of its memory. The first number looks at everything that the player could be, and later ones only at the places that are left.
 
@@ -120,7 +121,7 @@ A framework keeps this file. It holds no addresses and nothing from a game, so i
 
 ## Measured
 
-**On a large commercial game with scrambled code, the first try gave no ID.** The steps ran without trouble: the names took 142 seconds and the world 97, with 9,100 kinds of things, ways to 342 of them and at most 5.5 GB of memory. But the game's names were not read, and the search by screen numbers did not look at the program's own data, where the clock is, nor for money in cents. It does now. **That was not tried again on a commercial game yet.**
+**On a large commercial game with scrambled code, the first try gave no ID.** The steps ran without trouble: the names took 142 seconds and the world 97, with 9,100 kinds of things, ways to 342 of them and at most 5.5 GB of memory. But the game's names were not read, and the search by screen numbers did not look at the program's own data, where the clock is, nor for money in cents. It does now. In a copy of that game's memory, one amount of money left 7 places, with both known ones among them. The time alone fitted 51,755 places, and that is why the command now watches a clock run. **The whole command was not tried again on a commercial game yet.**
 
 The rest was measured on small games that were made for this test and run under Wine, so that every answer could be checked against its source. They have a player, 640 residents, 40 settlements and a clock among other things, and a list of types like that of a large commercial game. **The rules were tuned on them.**
 
@@ -132,7 +133,7 @@ The rest was measured on small games that were made for this test and run under 
 | Health and gold | Proven by two numbers from the screen | Two numbers left one place each, and both were right |
 | Ways after a restart | All held | All held |
 
-A third one has scrambled code, no names, money in cents and a clock of 12 hours in the program's own data. Two or three numbers each left one place for health, money and the clock, all three right, and they were right again after a restart. A number took under half a second.
+A third one has scrambled code, no names, money in cents and a clock of 12 hours in the program's own data. Two numbers each left one place for health and money and one time was enough for the clock, all three right. The same places were right again after a restart. A number took under half a second, and watching the clock 6.
 
 ## Limits
 

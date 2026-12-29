@@ -109,6 +109,7 @@ fn at<'a>(
         program: &[],
         base: PROGRAM,
         word,
+        wait: None,
     }
 }
 
@@ -465,7 +466,10 @@ fn a_clock_in_the_programs_own_data_is_found_and_becomes_an_id() {
     assert_eq!(look("1:05", [13, 5, 2]), Found::Left(1));
     let clock = numbers.sure().expect("it moved");
     assert_eq!((clock.global, clock.minutes_behind), (Some(0x1004), true));
-    assert_eq!(clock.answer(), "\"global\": \"0x1004\", \"type\": \"i32\"");
+    assert_eq!(
+        clock.answer(),
+        "\"global\": \"0x1004\", \"type\": \"i32\", \"minutes_behind\": true"
+    );
 
     let mut state = State::default();
     let answer = format!("{{ {}, \"why\": \"the screen\" }}", clock.answer());
@@ -500,7 +504,14 @@ fn a_clock_in_the_programs_own_data_is_found_and_becomes_an_id() {
     assert_eq!(made.table["ids"]["world.time"]["kind"], "data");
     assert_eq!(made.proofs["world.time"].trust(), Trust::Proven);
     assert!(made.reads["world.time"].here);
-    assert!(made.left_out["world.time recipe"].contains("no recipe"));
+    assert_eq!(made.table["ids"]["world.time_minute"]["kind"], "data");
+    assert_eq!(
+        made.table["gameplay"]["functions"]["world.hours"],
+        json!({ "kind": "global", "parts": [
+            { "data": "world.time", "type": "i32" },
+            { "data": "world.time_minute", "type": "i32", "divide": 60 },
+        ] })
+    );
     // Nobody has to say what the clock is then.
     state.live_refused = Some("a test".into());
     let next = state.next(&wanted, &answers, &made, Now::default());
@@ -509,6 +520,65 @@ fn a_clock_in_the_programs_own_data_is_found_and_becomes_an_id() {
         "{:?}",
         next.about
     );
+}
+
+#[test]
+fn a_clock_is_found_by_watching_it_run() {
+    let known = known(None);
+    let time = std::cell::Cell::new(0_i32);
+    // 12:10 can also be 0:10, so every 0 with a small number behind it fits at first.
+    let words = || {
+        let (now, seconds) = (12 * 60 + 10 + time.get(), time.get() * 60);
+        let mut words = vec![0, 10, 12, 15, 0, 14];
+        words.extend([now / 60, now % 60, seconds % 60]);
+        // A decimal copy, a counter that runs too fast, and one that runs backwards.
+        #[allow(clippy::cast_precision_loss)]
+        let decimal = |minutes: i32| (minutes as f32 / 60.0).to_bits().cast_signed();
+        words.extend([decimal(now), decimal(735 + 4 * time.get()), 5]);
+        words.extend([decimal(738 - time.get()), 5]);
+        words
+    };
+    let bytes = || -> Vec<u8> { words().iter().flat_map(|w| w.to_le_bytes()).collect() };
+    let word = |at: u64| {
+        let from = usize::try_from(at.checked_sub(PROGRAM + 0x1000)?).ok()?;
+        let mut out = [0; 8];
+        let all = bytes();
+        let rest = all.get(from..).filter(|r| !r.is_empty())?;
+        let n = rest.len().min(8);
+        out[..n].copy_from_slice(&rest[..n]);
+        Some(out)
+    };
+    let runs = std::cell::Cell::new(true);
+    let wait = || {
+        time.set(time.get() + i32::from(runs.get()));
+        true
+    };
+    let look = |numbers: &mut Numbers, shown: &str| {
+        let program = [(0x1000, bytes())];
+        let at = Where {
+            program: &program,
+            wait: Some(&wait),
+            ..at(&[], &word)
+        };
+        numbers.look(&known, &at, shown).unwrap()
+    };
+    let mut numbers = Numbers::default();
+    assert_eq!(look(&mut numbers, "12:10"), Found::Left(2));
+    assert!(numbers.ran);
+    assert_eq!(numbers.places[0].global, Some(0x1018));
+    assert!(numbers.places[0].minutes_behind);
+    assert!(numbers.best().is_none(), "one time can still be chance");
+    // Both are copies of one clock, so no time ever leaves one alone.
+    let now = 10 + time.get();
+    assert_eq!(look(&mut numbers, &format!("12:{now}")), Found::Left(2));
+    assert_eq!(numbers.best().unwrap().global, Some(0x1018));
+
+    // While time stands still, only the screen can tell them apart.
+    runs.set(false);
+    time.set(0);
+    let mut numbers = Numbers::default();
+    assert!(matches!(look(&mut numbers, "12:10"), Found::Left(n) if n > 4));
+    assert!(!numbers.ran && numbers.best().is_none());
 }
 
 #[test]

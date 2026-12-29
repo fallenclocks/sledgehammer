@@ -20,6 +20,14 @@ const FROM: usize = 4;
 const LARGEST: usize = 0x4000;
 /// Minutes that a game's clock may have gone on since somebody read it.
 const LATE: u32 = 10;
+/// Minutes of a day.
+const DAY: f64 = 1440.0;
+/// A minute, and what a decimal can be off.
+const MINUTE: f64 = 1.01;
+/// How often a clock is looked at.
+const LOOKS: usize = 8;
+/// More places than this are no copies of one value.
+const COPIES: usize = 20;
 /// Minutes in half a day.
 const NOON: u32 = 12 * 60;
 
@@ -105,6 +113,9 @@ pub struct Numbers {
     pub shown: Vec<String>,
     /// The places that had them all.
     pub places: Vec<Spot>,
+    /// They were watched for a while, and ran on together like a clock.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ran: bool,
 }
 
 /// A place in what a thing leads to, or in the program's own data.
@@ -158,6 +169,18 @@ impl Spot {
         shown.fits(number(bytes, self.value), self.divide, false)
     }
 
+    /// Minutes from midnight, when what is there can be a time.
+    fn minutes(&self, bytes: [u8; 8]) -> Option<f64> {
+        let minutes = if self.minutes_behind {
+            let [hours, minutes] = halves(bytes);
+            let time = (0..24).contains(&hours) && (0..60).contains(&minutes);
+            f64::from(time.then_some(hours * 60 + minutes)?)
+        } else {
+            number(bytes, self.value) / f64::from(self.divide.max(1)) * 60.0
+        };
+        (0.0..=DAY).contains(&minutes).then_some(minutes)
+    }
+
     /// What to write into `answers.json` for it.
     #[must_use]
     pub fn answer(&self) -> String {
@@ -174,7 +197,11 @@ impl Spot {
             1 => String::new(),
             n => format!(", \"divide\": {n}"),
         };
-        format!("{place}, \"type\": \"{value}\"{divide}")
+        let minutes = match self.minutes_behind {
+            true => ", \"minutes_behind\": true",
+            false => "",
+        };
+        format!("{place}, \"type\": \"{value}\"{divide}{minutes}")
     }
 
     /// What speaks for it more than for others.
@@ -217,6 +244,8 @@ pub struct Where<'a> {
     pub base: u64,
     /// Reads 8 bytes at an address.
     pub word: &'a dyn Fn(u64) -> Option<[u8; 8]>,
+    /// Lets the game run on for some seconds. False when it does not run.
+    pub wait: Option<&'a dyn Fn() -> bool>,
 }
 
 impl Where<'_> {
@@ -250,6 +279,31 @@ impl Numbers {
         }
     }
 
+    /// The place to take: the only one that is left, or the first of a few that stayed together
+    /// so often that they must be copies of one value.
+    #[must_use]
+    pub fn best(&self) -> Option<&Spot> {
+        let enough = if self.ran { 2 } else { 3 };
+        let copies = self.shown.len() >= enough
+            && self.places.len() <= COPIES
+            && self.places.iter().all(|p| p.moved);
+        self.sure()
+            .or_else(|| self.places.first().filter(|_| copies))
+    }
+
+    /// Things that lead to the places that are left, those that lead to the most of them first,
+    /// by their place in the map.
+    #[must_use]
+    pub fn led_by(&self) -> Vec<usize> {
+        let mut led: BTreeMap<usize, usize> = BTreeMap::new();
+        for (thing, _) in self.places.iter().flat_map(|p| &p.from) {
+            *led.entry(*thing).or_default() += 1;
+        }
+        let mut led: Vec<(usize, usize)> = led.into_iter().collect();
+        led.sort_by_key(|&(thing, places)| (std::cmp::Reverse(places), thing));
+        led.into_iter().map(|(thing, _)| thing).collect()
+    }
+
     /// Looks for what the screen shows. The first time everywhere in the things at the end of the
     /// roots, in what they lead to and in the program's data, and after that only at the places
     /// that are left.
@@ -263,6 +317,7 @@ impl Numbers {
             if left.is_empty() {
                 return Ok(Found::Nowhere(0));
             }
+            let (left, ran) = running(at, left, shown);
             if left.len() > KEPT {
                 return Err(format!(
                     "{} places have this number. Take a rarer one",
@@ -271,6 +326,7 @@ impl Numbers {
             }
             self.shown.push(text.into());
             self.places = left;
+            self.ran = ran;
             return Ok(Found::Left(self.places.len()));
         }
         let before: Vec<Shown> = self.shown.iter().filter_map(|s| Shown::parse(s)).collect();
@@ -286,6 +342,9 @@ impl Numbers {
         if left.is_empty() {
             return Ok(Found::Nowhere(self.places.len()));
         }
+        if !self.ran {
+            (left, self.ran) = running(at, left, shown);
+        }
         let new = !self.shown.iter().any(|s| s == text);
         if new {
             self.shown.push(text.into());
@@ -298,6 +357,70 @@ impl Numbers {
             Found::Same(count)
         })
     }
+}
+
+/// Watches places that can be a clock for a while. Keeps those that run on together, and says
+/// whether any did. When none did, time may stand still, and only those that moved like no clock
+/// are gone.
+fn running(at: &Where, spots: Vec<Spot>, shown: Shown) -> (Vec<Spot>, bool) {
+    let (Shown::Time(_), Some(wait)) = (shown, at.wait) else {
+        return (spots, false);
+    };
+    let now = |spot: &Spot| at.bytes(spot).and_then(|b| spot.minutes(b));
+    // Each with its last time, and how far it ran.
+    let mut watched: Vec<(Spot, f64, f64)> = (spots.into_iter())
+        .filter_map(|spot| now(&spot).map(|time| (spot, time, 0.0)))
+        .collect();
+    let mut pace = 0.0;
+    for _ in 0..LOOKS {
+        if !wait() {
+            break;
+        }
+        watched.retain_mut(|(spot, last, ran)| {
+            let Some(time) = now(spot) else {
+                return false;
+            };
+            // Backwards is nearly a day forwards, and no clock runs that far meanwhile.
+            let step = (time - *last).rem_euclid(DAY);
+            *last = time;
+            *ran += step;
+            step <= f64::from(LATE)
+        });
+        pace = together(&watched);
+        if pace >= 2.0 * MINUTE {
+            break;
+        }
+    }
+    let ran = pace > 0.0;
+    // One that only counts whole minutes may not have had its turn yet.
+    let slow = pace <= MINUTE;
+    let whole = |s: &Spot| s.minutes_behind || (s.value == ValueType::I32 && s.divide == 60);
+    let (mut kept, mut later) = (Vec::new(), Vec::new());
+    for (mut spot, _, far) in watched {
+        if far > 0.0 && (far - pace).abs() <= MINUTE {
+            spot.moved = true;
+            kept.push(spot);
+        } else if !ran || (slow && far == 0.0 && whole(&spot)) {
+            later.push(spot);
+        }
+    }
+    if kept.len() + later.len() <= KEPT || !ran {
+        kept.append(&mut later);
+    }
+    (hours_first(kept), ran)
+}
+
+/// How far most of those that moved came, in minutes.
+fn together(watched: &[(Spot, f64, f64)]) -> f64 {
+    let mut far: Vec<f64> = watched.iter().map(|w| w.2).filter(|f| *f > 0.0).collect();
+    far.sort_by(f64::total_cmp);
+    let near = |pace: f64| {
+        let from = far.partition_point(|f| *f < pace - MINUTE);
+        far.partition_point(|f| *f <= pace + MINUTE) - from
+    };
+    (far.iter().copied())
+        .max_by_key(|&pace| near(pace))
+        .unwrap_or_default()
 }
 
 /// Puts an hour with its minute behind it before all others, and leaves out that minute: read

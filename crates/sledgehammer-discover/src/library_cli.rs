@@ -764,6 +764,10 @@ fn compare(
                 program: &program,
                 base,
                 word: &word,
+                wait: Some(&|| {
+                    std::thread::sleep(CLOCK);
+                    true
+                }),
             };
             let some = |left| match left {
                 1 => "1 place has".into(),
@@ -777,8 +781,12 @@ fn compare(
                      an earlier one was wrong, begin again with --forget {id}",
                     some(left).replace(" have", "").replace(" has", "")
                 ),
-                Ok(_) if numbers.sure().is_some() => println!(
-                    "{id}: one place is left. Answer: {}",
+                Ok(_) if numbers.best().is_some() => println!(
+                    "{id}: {}. Answer: {}",
+                    match numbers.places.len() {
+                        1 => "one place is left".into(),
+                        n => format!("{n} places are left that always agree, so take the first"),
+                    },
                     numbers.places[0].answer()
                 ),
                 Ok(Found::Same(left)) => println!(
@@ -787,12 +795,13 @@ fn compare(
                     some(left)
                 ),
                 Ok(Found::Left(left)) => {
-                    println!(
-                        "{id}: {} this number. Change it in the game and pass the new one",
-                        some(left)
-                    );
-                    if left <= 5 {
-                        for spot in &numbers.places {
+                    let (what, then) = match numbers.ran {
+                        true => (" and ran on like this clock", "Pass the time again later"),
+                        false => ("", "Change it in the game and pass the new one"),
+                    };
+                    println!("{id}: {} this number{what}. {then}", some(left));
+                    if left <= 5 || numbers.ran {
+                        for spot in numbers.places.iter().take(5) {
                             println!("  {}{}", spot.answer(), spot.hint());
                         }
                     }
@@ -821,6 +830,9 @@ fn compare(
     }
     work.keep()
 }
+
+/// How long to wait between two looks at a clock.
+const CLOCK: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Reads bytes of the game.
 type Reads = Box<dyn Fn(u64, &mut [u8]) -> bool>;

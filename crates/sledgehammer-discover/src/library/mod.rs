@@ -211,6 +211,9 @@ pub struct ValueAnswer {
     /// How much the game has for one that mods see, such as 100 for an amount in cents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub divide: Option<u32>,
+    /// The value is the hour, and the minute stands behind it as another whole number.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub minutes_behind: bool,
     /// Its type. Needed where the game's list does not tell it.
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub value: Option<ValueType>,

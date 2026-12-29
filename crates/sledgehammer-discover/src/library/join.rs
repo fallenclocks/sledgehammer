@@ -835,6 +835,18 @@ impl Candidates {
                     );
                 }
                 none(&mut out, all.is_empty());
+                for (id, found) in numbers {
+                    let led = found.led_by();
+                    if led.is_empty() || wanted.values.get(id).is_none_or(|v| v.of != *name) {
+                        continue;
+                    }
+                    let kinds: Vec<_> = led.iter().take(TOLD).map(usize::to_string).collect();
+                    let _ = writeln!(
+                        out,
+                        "       leads to what the screen showed for `{id}`: kind {}",
+                        kinds.join(", or ")
+                    );
+                }
             }
             for (name, all) in &self.values {
                 let value = &wanted.values[name];
