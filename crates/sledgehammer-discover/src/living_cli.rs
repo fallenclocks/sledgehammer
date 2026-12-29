@@ -55,6 +55,8 @@ Options:
                         which needs the least memory), pause (the game stands still for each
                         copy, and all of them are held in memory), or auto (default: clone, and
                         live where Windows makes no copy)
+  --data-only           For a game whose code is scrambled: read its data while it runs, and
+                        never its code. Goes without --copy and --code
   --label <way>         Also keep the game's own label for each class, to judge a carry by:
                         bytes in hex from an object to the next address, and so on, and last to
                         the label, such as 30,18
@@ -82,6 +84,7 @@ Options:
 enum Request {
     Look {
         game: Game,
+        data_only: bool,
         copies: u32,
         gap: u32,
         label: Vec<u32>,
@@ -139,6 +142,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
     let (mut copies, mut gap, mut kind) = (3, 5, None);
     let (mut names, mut counts, mut out) = (true, false, None);
     let mut label = Vec::new();
+    let (mut data_only, mut copy_named) = (false, false);
     let (mut old_exe, mut new_exe, mut decided) = (None, None, None);
     let (mut names_in, mut names_out, mut title) = (None, None, "fable".to_owned());
     let (mut code, mut minutes, mut about) = (None, 30, Vec::new());
@@ -153,6 +157,10 @@ fn parse(args: &[String]) -> Result<Request, String> {
                 names = false;
                 continue;
             }
+            "--data-only" if command.is_empty() => {
+                data_only = true;
+                continue;
+            }
             "--counts" if command.is_empty() => {
                 counts = true;
                 continue;
@@ -162,6 +170,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
         }
         let value = rest.next().ok_or(format!("{flag} needs a value"))?;
         if command.is_empty() && game.option(flag, value)? {
+            copy_named |= flag == "--copy";
             continue;
         }
         match (command, flag.as_str()) {
@@ -230,8 +239,12 @@ fn parse(args: &[String]) -> Result<Request, String> {
         },
         _ => {
             game.check()?;
+            if data_only && (copy_named || code.is_some()) {
+                return Err("--data-only goes without --copy and --code".into());
+            }
             Request::Look {
                 game,
+                data_only,
                 copies,
                 gap,
                 label,
@@ -537,13 +550,14 @@ fn look(request: &Request) -> Result<(), String> {
     use sledgehammer_discover::living::code::{classes as objects, groups};
     use sledgehammer_discover::living::map::{map_with_members, About};
     use sledgehammer_discover::living::{Looks, Moment};
-    use sledgehammer_emu::frozen::{effects::effects, hunt::Limits, Source as _, World};
-    use sledgehammer_emu::process::{Copying, FrozenProcess, Refusal};
+    use sledgehammer_emu::frozen::{effects::effects, hunt::Limits, Source, World};
+    use sledgehammer_emu::process::{Copying, FrozenProcess, Refusal, RunningData};
     use sledgehammer_index::type_list;
     use sledgehammer_scan::enumerate_classes;
 
     let Request::Look {
         game,
+        data_only,
         copies,
         gap,
         label,
@@ -561,7 +575,13 @@ fn look(request: &Request) -> Result<(), String> {
     let say = |line: &str| eprintln!("{:.0} s: {line}", start.elapsed().as_secs_f64());
     let wait = || std::thread::sleep(Duration::from_secs((*gap).into()));
     let pid = game.find()?;
-    let mut how = game.how().unwrap_or(Copying::Clone);
+    // Code that is scrambled stays closed, so nothing is copied that it could be read from.
+    let data =
+        (data_only.then(|| RunningData::open(pid)).transpose()).map_err(|e| e.to_string())?;
+    let mut how = match data {
+        Some(_) => Copying::Live,
+        None => game.how().unwrap_or(Copying::Clone),
+    };
     let (mut taken, mut moments) = (Vec::new(), Vec::new());
     while how != Copying::Live && taken.len() < *copies as usize {
         if !taken.is_empty() {
@@ -582,7 +602,9 @@ fn look(request: &Request) -> Result<(), String> {
     if how == Copying::Live {
         taken.clear();
         moments.clear();
-        taken.push(FrozenProcess::take(pid, Some(how)).map_err(|e| e.to_string())?);
+        if data.is_none() {
+            taken.push(FrozenProcess::take(pid, Some(how)).map_err(|e| e.to_string())?);
+        }
         eprintln!("the game has to run until this is done");
     } else {
         eprintln!("copies taken; the game is no longer needed");
@@ -590,12 +612,25 @@ fn look(request: &Request) -> Result<(), String> {
     let first = moments.first().copied().unwrap_or_default();
     moments.iter_mut().for_each(|m| *m -= first);
 
-    let last = taken.last().ok_or("no copy")?;
-    let exe = std::fs::read(last.exe()).map_err(|e| format!("reading the program file: {e}"))?;
+    let mut sources: Vec<&dyn Source> = taken.iter().map(|copy| copy as _).collect();
+    sources.extend(data.iter().map(|data| data as &dyn Source));
+    let last = *sources.last().ok_or("no copy")?;
+    let path = match (&data, taken.last()) {
+        (Some(data), _) => data.exe.as_path(),
+        (None, Some(copy)) => copy.exe(),
+        (None, None) => return Err("no copy".into()),
+    };
+    let exe = std::fs::read(path).map_err(|e| format!("reading the program file: {e}"))?;
     let base = last.modules().first().copied().ok_or("no program")?;
     let mut classes: HashMap<u64, String> = HashMap::new();
     if *names {
-        let image = PeImage::from_file_bytes(&exe).map_err(|e| e.to_string())?;
+        // A file that is scrambled as a whole says nothing before the game has started.
+        let running = data.as_ref().map(|data| data.image(&exe));
+        let image = match &running {
+            Some(image) => PeImage::from_mapped(image, base),
+            None => PeImage::from_file_bytes(&exe),
+        }
+        .map_err(|e| e.to_string())?;
         for class in enumerate_classes(&image, 1) {
             for table in &class.vtables {
                 let name = match table.offset {
@@ -630,13 +665,16 @@ fn look(request: &Request) -> Result<(), String> {
     ));
     let game = About {
         build: file_sha256(&exe),
-        copied_by: how.name().into(),
+        copied_by: if *data_only { "data" } else { how.name() }.into(),
         moments,
         base,
         label: label.clone(),
         sizes,
     };
-    let seen: Vec<Moment<'_>> = taken.iter().map(|copy| Moment::new(copy)).collect();
+    let seen: Vec<Moment<'_>> = match &data {
+        Some(data) => vec![Moment::with_images(data, &data.images)],
+        None => sources.iter().map(|copy| Moment::new(*copy)).collect(),
+    };
     let looks = match seen.as_slice() {
         [game] if how == Copying::Live => Looks::Running {
             game,
@@ -712,9 +750,19 @@ mod tests {
         let good = parse(&args(
             "--process game.exe --copy live --copies 4 --gap 10 --label 30,0x18 --counts --code a.json --minutes 5 --about npc",
         ));
+        let data = parse(&args("--pid 4 --data-only --copies 2 --out a.json"));
+        assert!(matches!(
+            data,
+            Ok(Request::Look {
+                data_only: true,
+                copies: 2,
+                ..
+            })
+        ));
         assert!(matches!(
             good,
             Ok(Request::Look {
+                data_only: false,
                 ref label,
                 copies: 4,
                 gap: 10,
@@ -735,6 +783,9 @@ mod tests {
             "--pid 4 --kind 3",
             "--pid 4 --label 30,x",
             "--pid 4 map.json",
+            "--pid 4 --data-only --copy live",
+            "--pid 4 --data-only --code code.json",
+            "show map.json --data-only",
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad}");
         }

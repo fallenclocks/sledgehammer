@@ -4,10 +4,10 @@
 use std::collections::BTreeMap;
 
 use sledgehammer_scan::pe::PeImage;
-use sledgehammer_scan::testing::{section_rva, Blob, PeBuilder, SCN_CODE};
+use sledgehammer_scan::testing::{section_rva, Blob, PeBuilder, SCN_CODE, SCN_DATA, SCN_RDATA};
 
 use super::slots::fnv;
-use super::{counts, find, report, Found, Held, Member, Part, Program};
+use super::{counts, find, read_file, report, Found, Held, Member, Part, Program};
 use crate::frozen_types::FieldSeen;
 
 const TEXTS: u64 = 0x7FF6_0000_0000;
@@ -111,7 +111,7 @@ impl Memory {
                 program: true,
             },
         ]);
-        find(&held, program, &|_| {})
+        find(&held, program, Some(&[]), &|_| {})
     }
 }
 
@@ -147,10 +147,20 @@ fn read(found: &[Found]) -> Places {
         .collect()
 }
 
+/// Some types get members with names of one letter, as places in a world have.
+fn with_letters(mut truth: Vec<Truth>) -> Vec<Truth> {
+    for of in truth.iter_mut().step_by(5) {
+        for (member, letter) in of.members.iter_mut().zip(["x", "y", "z"]) {
+            member.0 = letter.into();
+        }
+    }
+    truth
+}
+
 #[test]
 fn rows_with_their_names_as_text_are_found() {
     let mut memory = Memory::new();
-    let truth = memory.truth();
+    let truth = with_letters(memory.truth());
     for t in &truth {
         let rows = memory.room(t.members.len() * 40);
         for (i, (name, place, _)) in t.members.iter().enumerate() {
@@ -176,7 +186,7 @@ fn rows_with_their_names_as_text_are_found() {
 #[test]
 fn records_behind_pointers_are_found() {
     let mut memory = Memory::new();
-    let truth = memory.truth();
+    let truth = with_letters(memory.truth());
     for t in &truth {
         let list = memory.room(t.members.len() * 8 + 16);
         for (i, (name, place, _)) in t.members.iter().enumerate() {
@@ -307,7 +317,7 @@ fn hashed_names_and_places_in_functions_are_found() {
 fn other_lists_are_left_alone() {
     // Names with numbers that are no places, and types whose size is the length of the name.
     let mut memory = Memory::new();
-    let truth = memory.truth();
+    let truth = with_letters(memory.truth());
     for t in &truth {
         let rows = memory.room(t.members.len() * 24);
         for (i, (name, _, _)) in t.members.iter().enumerate() {
@@ -354,4 +364,214 @@ fn the_report_says_which_places_are_sure() {
     let text = counts(&report);
     assert!(text.contains(&format!("types: {TYPES}\n")), "{text}");
     assert!(text.contains("leads outside the type: 0"), "{text}");
+}
+
+/// The 32-bit hash that some engines use for names.
+fn joaat(text: &str) -> u32 {
+    let mut h = text.bytes().fold(0_u32, |h, b| {
+        let h = h.wrapping_add(b.into());
+        let h = h.wrapping_add(h << 10);
+        h ^ h >> 6
+    });
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+/// A list with hashes for names, places in a second row, and an empty entry at the end. Only
+/// the names of every third type are texts of the program.
+fn only_hashes(m: &mut Memory, truth: &[Truth], with_sizes: bool) {
+    let table = m.table(0);
+    for (t, of) in truth.iter().enumerate() {
+        if t % 3 == 0 {
+            m.text(&of.name);
+        }
+        let entry = m.room(64);
+        let records = m.room(8 * of.members.len() + 8);
+        let places = m.room(4 * of.members.len());
+        m.put_half(entry, joaat(&of.name));
+        m.put(entry + 24, records);
+        m.put(entry + 32, places);
+        for (i, (name, place, kind)) in of.members.iter().enumerate() {
+            if t % 3 == 0 {
+                m.text(name);
+            }
+            let record = m.room(24);
+            m.put_half(record, joaat(name));
+            m.put_half(record + 16, *kind as u32);
+            m.put(records + i as u64 * 8, record);
+            m.put_half(places + i as u64 * 4, *place);
+        }
+        if with_sizes {
+            let object = m.room(128);
+            m.put(object, table);
+            m.put_half(object + 48, joaat(&of.name));
+            m.put_half(object + 72, of.size);
+        }
+    }
+}
+
+/// Types whose members have names that come back, as in a real program.
+fn plain_truth(m: &mut Memory) -> Vec<Truth> {
+    let mut truth = m.truth();
+    for of in &mut truth {
+        let used = m.roll(9) as usize;
+        for (i, member) in of.members.iter_mut().enumerate() {
+            if i % 2 == 0 {
+                member.0 = format!("Common{}", used + i);
+            }
+        }
+        // A few lists do not keep the order of the places.
+        if used == 4 {
+            of.members.reverse();
+        }
+    }
+    truth
+}
+
+#[test]
+fn names_that_are_only_hashes_are_found_by_everything_else() {
+    for with_sizes in [true, false] {
+        let mut m = Memory::new();
+        let truth = plain_truth(&mut m);
+        only_hashes(&mut m, &truth, with_sizes);
+        let found = m.find(None);
+        assert_eq!(found.len(), 1);
+        let shown = |name: &str, texts: &[String]| {
+            if texts.iter().any(|t| t == name) {
+                name.to_owned()
+            } else {
+                format!("#{:08X}", joaat(name))
+            }
+        };
+        let mut texts = Vec::new();
+        for of in truth.iter().step_by(3) {
+            texts.push(of.name.clone());
+            texts.extend(of.members.iter().map(|m| m.0.clone()));
+        }
+        let mut wanted = BTreeMap::new();
+        for of in &truth {
+            for (name, place, _) in &of.members {
+                let size = if with_sizes { of.size } else { 0 };
+                wanted.insert(
+                    (shown(&of.name, &texts), shown(name, &texts)),
+                    (*place, size),
+                );
+            }
+        }
+        let mut seen = BTreeMap::new();
+        for of in &found[0].types {
+            for member in &of.members {
+                let key = (of.name.clone(), member.name.clone());
+                seen.insert(key, (member.place.expect("placed"), of.size));
+            }
+        }
+        let missing = wanted.iter().find(|(k, v)| seen.get(*k) != Some(*v));
+        let extra = seen.iter().find(|(k, v)| wanted.get(*k) != Some(*v));
+        assert_eq!((missing, extra), (None, None));
+    }
+}
+
+#[test]
+fn lists_that_end_with_an_empty_entry_are_found() {
+    let mut memory = Memory::new();
+    let truth = with_letters(memory.truth());
+    for t in &truth {
+        let rows = memory.room((t.members.len() + 1) * 32);
+        for (i, (name, place, _)) in t.members.iter().enumerate() {
+            let row = rows + i as u64 * 32;
+            let name = memory.text(name);
+            memory.put(row, name);
+            memory.put_half(row + 16, *place);
+        }
+        let owner = memory.room(64);
+        let name = memory.text(&t.name);
+        memory.put(owner + 8, name);
+        memory.put(owner + 40, rows);
+    }
+    let found = memory.find(None);
+    assert_eq!(found.len(), 1, "one way to read them");
+    let without_size = truth.into_iter().map(|t| Truth { size: 0, ..t });
+    same(&read(&found), &wanted(&without_size.collect::<Vec<_>>()));
+}
+
+#[test]
+fn enumerations_are_no_types() {
+    let mut memory = Memory::new();
+    let truth = memory.truth();
+    for t in &truth {
+        let rows = memory.room((2 * t.members.len() + 1) * 24);
+        for i in 0..2 * t.members.len() as u64 {
+            let name = memory.text(&format!("{}_VALUE_{i}", t.name));
+            memory.put(rows + i * 24, i);
+            memory.put(rows + i * 24 + 8, name);
+            memory.put(rows + i * 24 + 16, name + 4);
+        }
+        let owner = memory.room(48);
+        let name = memory.text(&t.name);
+        memory.put(owner, name);
+        memory.put(owner + 32, rows);
+    }
+    assert_eq!(memory.find(None).len(), 0);
+}
+
+#[test]
+fn lists_that_stand_ready_in_the_program_file_need_no_game() {
+    let mut m = Memory::new();
+    let truth = plain_truth(&mut m);
+    only_hashes(&mut m, &truth[..60], false);
+    let file = PeBuilder::new()
+        .image_base(HEAP - u64::from(section_rva(0)))
+        .section(".data", SCN_DATA, m.heap)
+        .section(".rdata", SCN_RDATA, m.texts)
+        .build_file();
+    let image = PeImage::from_file_bytes(&file).unwrap();
+    let words = [truth[1].name.clone()];
+    let report = read_file(&image, Some(&words), "abc", &|_| {}).expect("found");
+    assert_eq!(report.types.len(), 60);
+    let known = |n: usize| report.types.iter().any(|t| t.name == truth[n].name);
+    assert_eq!([known(0), known(1), known(2)], [true, true, false]);
+    let fields: usize = report.types.iter().map(|t| t.fields.len()).sum();
+    let wanted: usize = truth[..60].iter().map(|t| t.members.len()).sum();
+    assert_eq!(fields, wanted);
+    assert!(read_file(&image, None, "abc", &|_| {}).is_none());
+}
+
+#[test]
+fn hashes_with_other_numbers_beside_them_are_no_types() {
+    let far_apart: fn(u32) -> u32 = |place| place * 64;
+    let often_odd: fn(u32) -> u32 = |place| place + place / 4 % 2;
+    for change in [far_apart, often_odd] {
+        let mut m = Memory::new();
+        let mut truth = plain_truth(&mut m);
+        for member in truth.iter_mut().flat_map(|t| &mut t.members) {
+            member.1 = change(member.1);
+        }
+        only_hashes(&mut m, &truth, false);
+        assert_eq!(m.find(None).len(), 0);
+    }
+}
+
+#[test]
+fn a_small_weak_list_does_not_hide_the_real_one() {
+    let mut m = Memory::new();
+    let truth = plain_truth(&mut m);
+    // Tables of texts with numbers, of a library that is part of the game.
+    for t in 0..40 {
+        let rows = m.room(6 * 32);
+        for i in 0..5 {
+            let name = m.text(&format!("option{i}Of{t}"));
+            m.put(rows + i * 32, name);
+            let number = [0, 4, 8, 20, 24][i as usize];
+            m.put_half(rows + i * 32 + 16, number);
+        }
+        let owner = m.room(64);
+        let name = m.text(&format!("Library{t}"));
+        m.put(owner + 8, name);
+        m.put(owner + 40, rows);
+    }
+    only_hashes(&mut m, &truth, true);
+    let found = m.find(None);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].types.len(), TYPES);
 }

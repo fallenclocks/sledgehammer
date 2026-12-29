@@ -79,7 +79,7 @@ pub fn counts(report: &FrozenTypes) -> String {
         (
             "fields with a name and a sure place",
             fields()
-                .filter(|f| !f.name.is_empty() && f.grade.as_deref() == Some("sure"))
+                .filter(|f| is_known(&f.name) && f.grade.as_deref() == Some("sure"))
                 .count(),
         ),
         (
@@ -95,7 +95,11 @@ pub fn counts(report: &FrozenTypes) -> String {
         ),
         (
             "fields without a name",
-            fields().filter(|f| f.name.is_empty()).count(),
+            fields().filter(|f| !is_known(&f.name)).count(),
+        ),
+        (
+            "types without a name",
+            report.types.iter().filter(|t| !is_known(&t.name)).count(),
         ),
         (
             "fields with a kind",
@@ -105,4 +109,9 @@ pub fn counts(report: &FrozenTypes) -> String {
         let _ = writeln!(out, "{what}: {count}");
     }
     out
+}
+
+/// Whether a name was found, and not only its hash.
+fn is_known(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('#')
 }

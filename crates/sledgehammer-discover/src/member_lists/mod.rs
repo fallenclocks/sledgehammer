@@ -11,11 +11,13 @@
 
 mod find;
 mod getters;
+mod hashed;
 mod held;
 mod report;
 mod slots;
 #[cfg(test)]
 mod tests;
+mod words;
 
 use sledgehammer_scan::pe::PeImage;
 
@@ -35,10 +37,17 @@ pub struct Layout {
     pub length: String,
     /// Where the type's name stands, from the pointer that leads to the list.
     pub type_name: i64,
-    /// Where its size stands, from there.
+    /// Where its size stands, from there; 0 when nothing tells it.
     pub type_size: i64,
     /// Where a record points to the kind of its value, and where the kind has its name.
     pub kind: Option<(i64, i64)>,
+}
+
+impl Layout {
+    /// Whether only an empty entry tells where a list ends. Many other things look like that.
+    fn is_weak(&self) -> bool {
+        self.length == "Empty"
+    }
 }
 
 /// One member.
@@ -92,11 +101,56 @@ pub struct Program<'b> {
 /// Finds the lists in `held`. With the program, places that only a small function tells
 /// are read from there, as far as it holds the function in the open. `tell` gets a line for every
 /// step, with counts and no names.
+///
+/// When there is no list with names, or only one whose end is told by an empty entry, lists that keep hashes in their place are looked for, unless `words`
+/// is `None`: this takes several times as long. `words` are further texts that such a hash can
+/// stand for. A name that stays unknown is given as `#` and
+/// its hash, which is the same in every version of the program.
 #[must_use]
-pub fn find(held: &Held<'_>, program: Option<Program<'_>>, tell: &dyn Fn(String)) -> Vec<Found> {
+pub fn find(
+    held: &Held<'_>,
+    program: Option<Program<'_>>,
+    words: Option<&[String]>,
+    tell: &dyn Fn(String),
+) -> Vec<Found> {
     let slots = slots::Slots::new(held);
     tell("names and pointers marked".into());
-    find::Finder::new(slots, program).find(tell)
+    let found = find::Finder::new(slots, program).find(tell);
+    match words {
+        // A weak find must not hide a better one, and the smaller of the two is mostly a mistake.
+        Some(words) if found.iter().all(|f| f.layout.is_weak()) => {
+            let good = found.iter().map(|f| f.good).max().unwrap_or(0);
+            match hashed::Hashed::new(held).find(words, tell) {
+                Some(hashed) if hashed.good > good => vec![hashed],
+                _ => found,
+            }
+        }
+        _ => found,
+    }
+}
+
+/// Finds the lists that stand ready in the program file itself, so no game has to run. What the
+/// game puts together only when it starts is not in there.
+#[must_use]
+pub fn read_file(
+    image: &PeImage<'_>,
+    words: Option<&[String]>,
+    build: &str,
+    tell: &dyn Fn(String),
+) -> Option<crate::frozen_types::FrozenTypes> {
+    let parts = (image.data_sections())
+        .filter(|(s, _)| s.virtual_address.is_multiple_of(4096))
+        .map(|(s, bytes)| Part {
+            start: image.preferred_image_base() + u64::from(s.virtual_address),
+            bytes,
+            program: true,
+        });
+    let held = Held::new(parts.collect());
+    let program = Program {
+        base: image.preferred_image_base(),
+        image,
+    };
+    told(find(&held, Some(program), words, tell), build, tell)
 }
 
 /// Finds the lists in the copied `data` of a game. `image` is the program, on disk or as the
@@ -106,6 +160,7 @@ pub fn find(held: &Held<'_>, program: Option<Program<'_>>, tell: &dyn Fn(String)
 pub fn read(
     data: &sledgehammer_emu::process::GameData,
     image: &PeImage<'_>,
+    words: Option<&[String]>,
     build: &str,
     tell: &dyn Fn(String),
 ) -> Option<crate::frozen_types::FrozenTypes> {
@@ -119,9 +174,19 @@ pub fn read(
         base: data.base,
         image,
     };
-    let found = find(&held, Some(program), tell);
+    told(find(&held, Some(program), words, tell), build, tell)
+}
+
+fn told(
+    found: Vec<Found>,
+    build: &str,
+    tell: &dyn Fn(String),
+) -> Option<crate::frozen_types::FrozenTypes> {
     for f in &found {
         tell(format!("{} types, {:?}", f.types.len(), f.layout));
+    }
+    if !found.is_empty() && found.iter().all(|f| f.types.iter().all(|t| t.size == 0)) {
+        tell("no size confirms these places, so take each one as a lead".into());
     }
     (!found.is_empty()).then(|| report(build, found))
 }
