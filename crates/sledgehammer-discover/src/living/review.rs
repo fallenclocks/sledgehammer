@@ -252,8 +252,8 @@ impl Page<'_> {
         }
         out.push_str("  Values, old | new:\n");
         self.fields(moved, out);
-        let first = mine.iter().find(|c| !taken.contains_key(&c.1));
-        if let Some(&(_, rival)) = first {
+        let open = mine.iter().filter(|c| !taken.contains_key(&c.1));
+        for &(_, rival) in open.take(RIVALS) {
             self.apart(j, rival, out);
         }
     }
@@ -273,8 +273,8 @@ impl Page<'_> {
                 ("it leads to", to(self.old, k, a), to(self.new, j, b)),
             ] {
                 if !here.is_empty() || !there.is_empty() {
-                    let name = self.old.call(a);
-                    let _ = writeln!(out, "  {what}: {name} at {here:x?} | at {there:x?}");
+                    let (name, now) = (self.old.call(a), self.new.call(b));
+                    let _ = writeln!(out, "  {what}: {name} at {here:x?} | {now} at {there:x?}");
                 }
             }
         }
@@ -317,19 +317,23 @@ impl Page<'_> {
             self.new.call(j),
             self.new.call(rival)
         );
-        let mut shown = 0;
+        // What never varies within a kind tells most, so all of that is shown first.
+        let (mut fixed, mut others) = (Vec::new(), Vec::new());
         for f in &one.fields {
             let there = other.fields.iter().find(|g| g.offset == f.offset);
-            let there = there.map_or("-".to_owned(), |g| self.new.value(g));
-            let here = self.new.value(f);
-            if here != there {
-                let _ = writeln!(out, "    {here} | {there}");
-                shown += 1;
-                if shown == SHOWN {
-                    out.push_str("    and so on\n");
-                    break;
-                }
+            let line = |g: Option<&Field>| g.map_or("-".to_owned(), |g| self.new.value(g));
+            let (here, seen) = (line(Some(f)), line(there));
+            if here != seen {
+                let constant = f.distinct == 1 && there.is_some_and(|g| g.distinct == 1);
+                let lines = if constant { &mut fixed } else { &mut others };
+                lines.push(format!("    {here} | {seen}\n"));
             }
+        }
+        let more = others.len() > SHOWN;
+        others.truncate(SHOWN);
+        out.extend(fixed.into_iter().chain(others));
+        if more {
+            out.push_str("    and so on\n");
         }
     }
 

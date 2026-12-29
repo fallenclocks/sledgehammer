@@ -35,6 +35,8 @@ const LIKE: f64 = 0.6;
 const WELL: f64 = 0.8;
 /// Lead that it needs before they are.
 const CLOSE: f64 = 0.1;
+/// Values in a row that moved as far, from which they are not doubted.
+const TOGETHER: usize = 4;
 /// Lead from which a find is sure.
 pub const SURE: f64 = 0.3;
 
@@ -154,6 +156,17 @@ pub(super) fn carry_scored(
     let mut names = by_name(old, new);
     names.retain(|k, j| !told.contains_key(k) && !there.contains(j) && !wrong.contains(&(*k, *j)));
     names.extend(&told);
+    // An answer adds to what is sure, and takes nothing from it that it does not speak of.
+    let mut before: HashMap<usize, KindMoved> = HashMap::new();
+    if !answers.kinds.is_empty() {
+        let kinds = carry_with(old, new, tables).kinds.into_iter();
+        let stays = |m: &KindMoved| {
+            let spoken_of = told.contains_key(&m.from) || there.contains(&m.to);
+            m.sure && !spoken_of && !wrong.contains(&(m.from, m.to))
+        };
+        before.extend(kinds.filter(stays).map(|m| (m.from, m)));
+        names.extend(before.values().map(|m| (m.from, m.to)));
+    }
     let mut named = names.clone();
     let known = Tables::new(old, new, &tables.there);
     known.add_single(&mut named);
@@ -265,6 +278,12 @@ pub(super) fn carry_scored(
         let lead = leads.get(&from).copied();
         let (one, other) = (&old.kinds[from], &new.kinds[to]);
         let fields = pair_values(one, other, &found);
+        if let Some(moved) = before.get(&from) {
+            return KindMoved {
+                fields,
+                ..moved.clone()
+            };
+        }
         KindMoved {
             from,
             to,
@@ -350,7 +369,59 @@ fn pair_values(one: &KindSeen, other: &KindSeen, found: &HashMap<usize, usize>) 
         (Some(_), Some(_)) => -0.5,
         _ => 0.0,
     };
-    align(&one.fields, &other.fields, &leads_there).1
+    let kept_size = one.size == other.size;
+    let proof = |a: &Field, b: &Field| {
+        leads_there(a, b) > 0.0 || a.range.is_some_and(|r| telling(r) && b.range == Some(r))
+    };
+    let more = |a: &Field, b: &Field| {
+        let mut more = leads_there(a, b);
+        if a.range.is_some_and(telling) && a.range == b.range {
+            more += 0.5;
+        }
+        // An object of the same size mostly still has everything in its place.
+        if kept_size && a.offset == b.offset {
+            more += 0.5;
+        }
+        // The same decimal can look like a plain number in a world with few of them.
+        if matches!(
+            (a.role, b.role),
+            (Role::Number, Role::Decimal) | (Role::Decimal, Role::Number)
+        ) {
+            more += 0.4;
+        }
+        more
+    };
+    let mut pairs = align(&one.fields, &other.fields, &more).1;
+    if kept_size {
+        // One that moved all the same needs more than a look that many have, or some beside it
+        // that moved just as far, as when a new one took room that was left at the end.
+        let at = |kind: &KindSeen, offset: u32| kind.fields.iter().position(|f| f.offset == offset);
+        let far = |p: &FieldMoved| i64::from(p.to) - i64::from(p.from);
+        let mut start = 0;
+        while start < pairs.len() {
+            let moved = far(&pairs[start]);
+            let run = pairs[start..].iter().take_while(|p| far(p) == moved);
+            let end = start + run.count();
+            let alike = pairs[start..end].iter().filter(|p| p.same).count();
+            if moved != 0 && alike < TOGETHER {
+                for pair in &mut pairs[start..end] {
+                    let (a, b) = (at(one, pair.from), at(other, pair.to));
+                    let sure =
+                        (a.zip(b)).is_some_and(|(a, b)| proof(&one.fields[a], &other.fields[b]));
+                    pair.same &= sure;
+                }
+            }
+            start = end;
+        }
+    }
+    pairs
+}
+
+/// Whether a smallest and a largest number say something. Many values go from 0 to a small one.
+fn telling((low, high): (f64, f64)) -> bool {
+    [low, high]
+        .iter()
+        .any(|x| x.abs() >= 16.0 || x.fract() != 0.0)
 }
 
 /// Whether two kinds start with the same. An object looks much like the part of it that starts
@@ -530,13 +601,7 @@ pub(super) fn by_numbers(old: &Map, new: &Map, found: &HashMap<usize, usize>) ->
         let of = |kind: &KindSeen| {
             let mut all: BTreeMap<Range, usize> = BTreeMap::new();
             for f in kind.fields.iter().filter(|f| f.distinct >= 3) {
-                // Many values go from 0 to a small number.
-                let telling = |r: &(f64, f64)| {
-                    [r.0, r.1]
-                        .iter()
-                        .any(|x| x.abs() >= 16.0 || x.fract() != 0.0)
-                };
-                if let Some((low, high)) = f.range.filter(telling) {
+                if let Some((low, high)) = f.range.filter(|&r| telling(r)) {
                     let range = (f.width, low.to_bits(), high.to_bits());
                     *all.entry(range).or_default() += 1;
                 }

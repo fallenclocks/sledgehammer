@@ -634,6 +634,12 @@ fn an_answer_settles_a_kind_and_its_values() {
     };
     let told = answers(Some(there), &[]);
     assert_eq!(find(&told), Some((there, By::Told, true)));
+    // An answer takes nothing away from what was sure without it.
+    let more = carry_told(&old, &new, &Pairs::default(), &told);
+    for sure in carried.kinds.iter().filter(|m| m.sure && m.from != person) {
+        let still = more.kinds.iter().find(|m| m.from == sure.from);
+        assert_eq!(still, Some(sure));
+    }
     // Even a sure find goes when somebody says it is wrong, whatever it was found by.
     let refused = answers(None, &[there]);
     assert_ne!(find(&refused).map(|f| f.0), Some(there));
@@ -683,6 +689,37 @@ fn an_answer_settles_a_kind_and_its_values() {
         open.contains(&new.build) && open.contains("Values, old | new:"),
         "{open}"
     );
+}
+
+#[test]
+fn values_stay_in_place_when_the_size_did() {
+    let old = look(false);
+    let person = old.societies[0];
+    let fields = |new: &Map| {
+        let carried = carry(&old, new);
+        let kind = carried.kinds.into_iter().find(|m| m.from == person);
+        kind.unwrap().fields
+    };
+    // Another role in one place does not push the ones behind it along.
+    let mut new = old.clone();
+    for field in &mut new.kinds[person].fields {
+        field.range = None;
+    }
+    let place = (new.kinds[person].fields.iter())
+        .position(|f| f.offset == 0x28)
+        .unwrap();
+    new.kinds[person].fields[place].role = Role::Leftover;
+    assert!(fields(&new).iter().all(|f| f.from == f.to));
+
+    // One that alone went elsewhere is doubted.
+    new = old.clone();
+    let moved = &mut new.kinds[person].fields;
+    let last = moved.last_mut().unwrap();
+    let from = last.offset;
+    (last.offset, last.range, last.to) = (from + 4, None, None);
+    let all = fields(&new);
+    let last = all.last().unwrap();
+    assert_eq!((last.from, last.to, last.same), (from, from + 4, false));
 }
 
 #[test]
