@@ -31,6 +31,7 @@ Then do what the last lines say, and run it again:
 | `--loaded` | The game runs, a save is loaded, and time runs |
 | `--shown <id>=<number>` | What the game's screen shows for this ID right now (repeatable): a number, an amount such as `41.25` or a time such as `12:16` |
 | `--walks <thing>`, `--stands <thing>` | Somebody lets this thing walk straight ahead, or stand still, right now (only for a thing that is `one`) |
+| `--played <learned.json>` | Take in where [a session of normal play](PLAY.md) found the numbers (repeatable) |
 | `--forget <id>` | Drop the numbers that were shown for this ID, or the walks of this thing, when one of them was wrong (repeatable) |
 | `--exe`, `--pid`, `--pack` | Which program, process and [engine pack](../packs/README.md), when the choice is not clear |
 | `--copy <how>` | How to read the running game, as for [`living-world`](LIVING-WORLD.md#use-it) |
@@ -80,6 +81,8 @@ A step that found nothing does not end the work. The command says what it means 
 - **A number can be where the map does not lead**, such as in the wallet of a player who is one of many people. So the first number is also looked for in all of the game's memory, and each further one where all before it were. When few places are left, the command looks for the [ways to them](#ways-that-hold-by-chance). The answer then has a `global` with `steps`.
 
 This reads the game while it runs, without a copy of its memory. The first number looks at everything, and later ones only at the places that are left.
+
+**Nobody has to do this on command.** Play as you like while [`sledgehammer-play`](PLAY.md) records it, and pass what it learned with `--played`.
 
 ### A player without a name
 

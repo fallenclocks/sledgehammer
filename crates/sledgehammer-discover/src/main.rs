@@ -18,6 +18,7 @@ mod living_cli;
 mod marked_cli;
 mod pack_cli;
 mod pieces_cli;
+mod play_cli;
 mod self_names_cli;
 mod trace_cli;
 mod trials_cli;
@@ -51,6 +52,10 @@ From an install folder to a table of IDs (starts no game; run it again and again
         [--shown <id=number>]... [--again <step>]... [--json]
                                         does every step it can do now, and says what comes
                                         next: load a save, decide what a value is, ...
+  play <session folder> [--notes <notes.jsonl>] [--earlier <learned.json>] [--exe <path>]
+                                        what changed while somebody played, put beside notes on
+                                        what the screen showed (sledgehammer.learned/1). The
+                                        session comes from sledgehammer-play
 
 Private offline projects (share only the report's counts.json):
   guide-stream <exe_sha256>             summarize framed recorder bytes on stdin
@@ -737,6 +742,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "first-look" {
         return first_look_cli::run_first_look(rest);
+    }
+    if command == "play" {
+        return play_cli::run_play(rest);
     }
     if command == "library" {
         return library_cli::run_library(rest);

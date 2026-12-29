@@ -20,6 +20,7 @@ use sledgehammer_discover::living::map::{Map, LIVING_WORLD_SCHEMA};
 use sledgehammer_discover::living::trace::{Does, Eyes};
 use sledgehammer_discover::living::Moment;
 use sledgehammer_discover::naming::file_sha256;
+use sledgehammer_discover::play::learn::{Learned, LEARNED_SCHEMA};
 use sledgehammer_discover::program_types;
 use sledgehammer_emu::frozen::Source;
 use sledgehammer_index::classes::Classes;
@@ -58,6 +59,8 @@ Options:
                         same is the thing, and the ways to it are looked for
   --copy <how>          How to read a game with readable code: auto, clone or pause, and for the
                         world also live. See `living-world --help`
+  --played <learned.json>  Take in where `play` found the numbers of a session of normal play
+                        (repeatable, see docs/PLAY.md)
   --forget <id>         Drop the numbers that were shown for an ID, or the walks of a thing
   --again <step>        Do a step again, such as world
   --types <list.json>   Take in a list of types that `types` wrote (repeatable)
@@ -81,6 +84,7 @@ struct Request {
     forget: Vec<String>,
     moves: Vec<(String, Does)>,
     types: Vec<PathBuf>,
+    played: Vec<PathBuf>,
     world: Option<PathBuf>,
     copy: Option<String>,
     json: bool,
@@ -106,6 +110,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
         forget: Vec::new(),
         moves: Vec::new(),
         types: Vec::new(),
+        played: Vec::new(),
         world: None,
         copy: None,
         json: false,
@@ -133,6 +138,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
             }
             "--again" => request.again.push(value()?.clone()),
             "--types" => request.types.push(value()?.into()),
+            "--played" => request.played.push(value()?.into()),
             "--walks" => request.moves.push((value()?.clone(), Does::Walks)),
             "--stands" => request.moves.push((value()?.clone(), Does::Stands)),
             "--forget" => request.forget.push(value()?.clone()),
@@ -248,6 +254,7 @@ fn run(request: Request) -> Result<ExitCode, String> {
     let image = PeImage::from_file_bytes(&exe).map_err(|e| e.to_string())?;
     from_files(&mut work, &image)?;
     take_in(&mut work, &request)?;
+    take_played(&mut work, &wanted, &request.played)?;
 
     let answers_file = work.file("answers.json");
     if !answers_file.exists() {
@@ -533,6 +540,28 @@ fn take_in(work: &mut Work, request: &Request) -> Result<(), String> {
         write_compact(&work.file(to), &map)?;
         let note = format!("{} kinds, taken in", map.kinds.len());
         work.state.ended(step, Outcome::Found, note, 0.0);
+    }
+    work.keep()
+}
+
+/// Takes in what sessions of normal play told about the wanted values.
+fn take_played(work: &mut Work, wanted: &Wanted, all: &[PathBuf]) -> Result<(), String> {
+    for path in all {
+        let learned: Learned = read_json(path)?;
+        if learned.schema != LEARNED_SCHEMA || learned.build != work.state.build {
+            return Err(format!("{}: no session of this build", path.display()));
+        }
+        for (id, value) in &learned.values {
+            if !wanted.values.contains_key(id) {
+                println!("{id} is not in the list of what is wanted, so it is left out");
+            } else if value.spots.is_empty() {
+                println!("{id}: the session told no way to it");
+            } else {
+                let numbers = value.numbers();
+                println!("{id}: {} ways, taken in", numbers.places.len());
+                work.state.numbers.insert(id.clone(), numbers);
+            }
+        }
     }
     work.keep()
 }

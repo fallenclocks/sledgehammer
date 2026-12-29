@@ -339,6 +339,18 @@ impl Frame {
         Thumbnail { luma }
     }
 
+    /// How many points have clearly another colour in `other`. All of them when its size is
+    /// another one.
+    #[must_use]
+    pub fn differs(&self, other: &Self) -> usize {
+        if (self.width, self.height) != (other.width, other.height) {
+            return self.rgb.len() / 3;
+        }
+        let far = |(a, b): &(&[u8; 3], &[u8; 3])| (0..3).any(|i| a[i].abs_diff(b[i]) > 48);
+        let (a, b) = (self.rgb.as_chunks::<3>().0, other.rgb.as_chunks::<3>().0);
+        a.iter().zip(b).filter(far).count()
+    }
+
     /// Mean absolute grayscale thumbnail difference (`0.0..=255.0`) against `other`.
     #[must_use]
     pub fn diff_score(&self, other: &Self) -> f64 {

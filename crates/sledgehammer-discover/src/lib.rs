@@ -138,6 +138,7 @@ pub mod narration_trials;
 pub mod next_session;
 pub mod offline;
 pub mod package;
+pub mod play;
 pub mod program_types;
 pub mod propagate;
 pub mod readers;

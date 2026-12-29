@@ -462,6 +462,7 @@ jobs:
             -p dummy-dx12-host \
             -p sledgehammer-seh \
             -p sledgehammer-discover \
+            -p sledgehammer-recorder \
             -p sledgehammer-mcp
       - name: Run every scenario in the dummy host
         shell: pwsh
@@ -690,7 +691,7 @@ jobs:
           Copy-Item target/release/sledgehammer_core.dll, target/release/sledgehammer-crashwatch.exe "$b/bin"
           # The discovery pipeline's developer tools, so a run needs no Rust toolchain.
           New-Item -ItemType Directory -Force -Path "$b/tools" | Out-Null
-          Copy-Item target/release/sledgehammer-discover.exe, target/release/sledgehammer-mcp.exe "$b/tools"
+          Copy-Item target/release/sledgehammer-discover.exe, target/release/sledgehammer-play.exe, target/release/sledgehammer-mcp.exe "$b/tools"
           Write-Output "commit $env:GITHUB_SHA" | Set-Content "$b/BUILD.txt"
       - name: Autopilot live run in the dummy host
         shell: pwsh

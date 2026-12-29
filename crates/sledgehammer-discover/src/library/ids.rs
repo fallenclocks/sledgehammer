@@ -925,7 +925,7 @@ impl Read {
 
 /// The value at the start of these bytes.
 #[allow(clippy::cast_precision_loss)]
-pub(super) fn number(b: [u8; 8], value: ValueType) -> f64 {
+pub(crate) fn number(b: [u8; 8], value: ValueType) -> f64 {
     match value {
         ValueType::I8 => i8::from_le_bytes([b[0]]).into(),
         ValueType::U8 | ValueType::Bool => b[0].into(),

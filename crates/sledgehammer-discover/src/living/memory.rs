@@ -180,7 +180,7 @@ impl<'s> Moment<'s> {
     }
 
     /// The regions of the program and its libraries.
-    pub(super) fn programs(&self) -> &[(Region, Place)] {
+    pub(crate) fn programs(&self) -> &[(Region, Place)] {
         &self.programs
     }
 
@@ -191,7 +191,7 @@ impl<'s> Moment<'s> {
 
     /// Runs `job` on every piece of `regions`, on all cores, and returns the results by
     /// address. It gets the address of the piece and its words.
-    pub(super) fn scan<T: Send>(
+    pub(crate) fn scan<T: Send>(
         &self,
         regions: &[Region],
         job: impl Fn(u64, &[u64]) -> T + Sync,
@@ -259,7 +259,7 @@ impl<'s> Moment<'s> {
     }
 
     /// The live regions, for [`scan`](Self::scan).
-    pub(super) fn live(&self) -> &[Region] {
+    pub(crate) fn live(&self) -> &[Region] {
         &self.live
     }
 
@@ -419,7 +419,7 @@ fn image_size(source: &dyn Source, base: u64) -> Option<u64> {
 }
 
 /// Runs `job` for `0..count` on every core and returns the results in order.
-pub(super) fn in_parallel<T: Send>(count: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
+pub(crate) fn in_parallel<T: Send>(count: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
     let next = AtomicUsize::new(0);

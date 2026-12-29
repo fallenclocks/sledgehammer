@@ -12,6 +12,8 @@
 
 #![allow(unsafe_code)] // GDI and window queries are FFI.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -30,6 +32,22 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::frame::{validate_crop_norm, Frame, Thumbnail, CROP_NORM_MAX};
 
+/// The game, when it is another process than this one. 0 stands for this one.
+static GAME: AtomicU32 = AtomicU32::new(0);
+
+/// Takes the pictures of another process from now on, for a recorder that is not in the game.
+pub(crate) fn follow(pid: u32) {
+    GAME.store(pid, Ordering::Relaxed);
+}
+
+fn game() -> u32 {
+    match GAME.load(Ordering::Relaxed) {
+        // SAFETY: No preconditions.
+        0 => unsafe { GetCurrentProcessId() },
+        pid => pid,
+    }
+}
+
 /// Smallest client area worth a picture.
 const MIN_SIDE: i32 = 64;
 
@@ -44,7 +62,7 @@ pub(crate) fn is_game_window(hwnd: HWND) -> bool {
     // SAFETY: Plain queries; `pid` is a valid out pointer.
     unsafe {
         GetWindowThreadProcessId(hwnd, &raw mut pid);
-        pid == GetCurrentProcessId() && hwnd != GetConsoleWindow()
+        pid == game() && hwnd != GetConsoleWindow()
     }
 }
 
@@ -114,8 +132,7 @@ pub(crate) fn focus_game_window() -> Result<bool, String> {
     }
 
     let mut best = Best {
-        // SAFETY: Plain Win32 queries.
-        pid: unsafe { GetCurrentProcessId() },
+        pid: game(),
         // SAFETY: Plain Win32 queries.
         console: unsafe { GetConsoleWindow() },
         hwnd: std::ptr::null_mut(),

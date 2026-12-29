@@ -56,6 +56,7 @@ To let your AI model do the digging, [connect it over MCP](docs/AI-ASSISTANTS.md
 | Does it keep its data in SQLite? | [`sqlite`](docs/SQLITE.md) | No |
 | Which function changes the number on screen? | [`frozen`](docs/FROZEN.md) | One paused screen |
 | Who lives here, and who belongs to whom? | [`living-world`](docs/LIVING-WORLD.md) | Yes, nobody plays |
+| What changed while I just played? | [`play`](docs/PLAY.md) | Yes, you play as you like |
 | What code touches the values in my save? | [`goals watch marked`](docs/MARKED-SAVES.md) | Yes |
 | Where did everything go after the patch? | [`match-builds`](docs/FINDING-THINGS.md#addresses-and-patch-day), [`living-world carry`](docs/LIVING-WORLD.md#use-it) | No, once both versions are mapped |
 
