@@ -13,6 +13,7 @@ use sledgehammer_scan::{PeImage, Rva, Signature};
 
 use super::carry::Carried;
 use super::map::Map;
+use super::review::Decisions;
 
 /// Schema of [`Names`].
 pub const NAMES_SCHEMA: &str = "sledgehammer.living-world-names/1";
@@ -122,9 +123,10 @@ impl Names {
         Ok(())
     }
 
-    /// The names in the next version, where `carried` found their values.
+    /// The names in the next version, where `carried` found their values or `answers` tells
+    /// their place.
     #[must_use]
-    pub fn carry(&self, carried: &Carried, new: &Map) -> Self {
+    pub fn carry(&self, carried: &Carried, new: &Map, answers: &Decisions) -> Self {
         let mut out = Self {
             schema: NAMES_SCHEMA.into(),
             build: new.build.clone(),
@@ -136,6 +138,14 @@ impl Names {
             let mut values = BTreeMap::new();
             for (id, value) in &named.values {
                 let field = moved.and_then(|m| m.fields.iter().find(|f| f.from == value.offset));
+                if let (Some(_), Some(&offset)) = (moved, answers.values.get(id)) {
+                    let value = NamedValue {
+                        offset,
+                        ..value.clone()
+                    };
+                    values.insert(id.clone(), value);
+                    continue;
+                }
                 let (Some(moved), Some(field)) = (moved, field) else {
                     out.lost.insert(id.clone());
                     continue;

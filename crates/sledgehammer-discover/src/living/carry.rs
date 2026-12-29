@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::map::{KindSeen, Map};
 use super::memory::in_parallel;
+use super::review::Decisions;
 use super::tables::Pairs;
 use super::values::{Field, Role};
 
@@ -34,6 +35,8 @@ const LIKE: f64 = 0.6;
 const WELL: f64 = 0.8;
 /// Lead that it needs before they are.
 const CLOSE: f64 = 0.1;
+/// Values in a row that moved as far, from which they are not doubted.
+const TOGETHER: usize = 4;
 /// Lead from which a find is sure.
 pub const SURE: f64 = 0.3;
 
@@ -57,6 +60,8 @@ pub struct Carried {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum By {
+    /// Somebody said so.
+    Told,
     /// Both programs call it the same.
     Name,
     /// The two programs have the same functions in its table.
@@ -129,10 +134,43 @@ pub fn carry(old: &Map, new: &Map) -> Carried {
 /// as [`super::tables::pair`] tells them.
 #[must_use]
 pub fn carry_with(old: &Map, new: &Map, tables: &Pairs) -> Carried {
-    let names = by_name(old, new);
+    carry_scored(old, new, tables, &Decisions::default()).0
+}
+
+/// The same, with answers that count as facts.
+#[must_use]
+pub fn carry_told(old: &Map, new: &Map, tables: &Pairs, answers: &Decisions) -> Carried {
+    carry_scored(old, new, tables, answers).0
+}
+
+/// The same with answers, and how well each kind of the old map that was looked for fits the
+/// ones of the new map that are like it.
+pub(super) fn carry_scored(
+    old: &Map,
+    new: &Map,
+    tables: &Pairs,
+    answers: &Decisions,
+) -> (Carried, HashMap<usize, Vec<Candidate>>) {
+    let (told, wrong) = (answers.told(), answers.wrong());
+    let there: HashSet<usize> = told.values().copied().collect();
+    let mut names = by_name(old, new);
+    names.retain(|k, j| !told.contains_key(k) && !there.contains(j) && !wrong.contains(&(*k, *j)));
+    names.extend(&told);
+    // An answer adds to what is sure, and takes nothing from it that it does not speak of.
+    let mut before: HashMap<usize, KindMoved> = HashMap::new();
+    if !answers.kinds.is_empty() {
+        let kinds = carry_with(old, new, tables).kinds.into_iter();
+        let stays = |m: &KindMoved| {
+            let spoken_of = told.contains_key(&m.from) || there.contains(&m.to);
+            m.sure && !spoken_of && !wrong.contains(&(m.from, m.to))
+        };
+        before.extend(kinds.filter(stays).map(|m| (m.from, m)));
+        names.extend(before.values().map(|m| (m.from, m.to)));
+    }
     let mut named = names.clone();
     let known = Tables::new(old, new, &tables.there);
     known.add_single(&mut named);
+    named.retain(|k, j| !wrong.contains(&(*k, *j)));
     let taken: HashSet<usize> = named.values().copied().collect();
     let (one, other) = (Side::new(old), Side::new(new));
     let looked_for: Vec<usize> = (one.known.iter().copied())
@@ -142,7 +180,11 @@ pub fn carry_with(old: &Map, new: &Map, tables: &Pairs) -> Carried {
         .filter(|k| !taken.contains(k))
         .collect();
     let candidates = in_parallel(looked_for.len(), |i| {
-        candidates(old, new, looked_for[i], &open, &known)
+        let k = looked_for[i];
+        let open: Vec<usize> = (open.iter().copied())
+            .filter(|&j| !wrong.contains(&(k, j)))
+            .collect();
+        candidates(old, new, k, &open, &known)
     });
 
     let mut found: HashMap<usize, usize> = named.clone();
@@ -196,9 +238,11 @@ pub fn carry_with(old: &Map, new: &Map, tables: &Pairs) -> Carried {
         })
         .map(|n| *n.0)
         .collect();
+    sure.extend(told.keys());
     sure.extend(leads.iter().filter(|l| *l.1 >= SURE).map(|l| *l.0));
-    let led = follow(old, new, &mut found, &mut sure, &known);
-    let rest = the_rest(old, new, &found);
+    let led = follow(old, new, &mut found, &mut sure, &known, &wrong);
+    let mut rest = the_rest(old, new, &found);
+    rest.retain(|pair| !wrong.contains(pair));
     found.extend(rest.iter().copied());
     let scores: HashMap<usize, Vec<Candidate>> = (looked_for.iter().zip(&candidates))
         .map(|(&k, all)| {
@@ -218,6 +262,7 @@ pub fn carry_with(old: &Map, new: &Map, tables: &Pairs) -> Carried {
         }
     };
     let agreed = Agreed::new(old, new, &found, tables, &how);
+    sure.extend(by_numbers(old, new, &found));
     loop {
         let before = sure.len();
         agreed.confirm(&mut sure);
@@ -233,6 +278,12 @@ pub fn carry_with(old: &Map, new: &Map, tables: &Pairs) -> Carried {
         let lead = leads.get(&from).copied();
         let (one, other) = (&old.kinds[from], &new.kinds[to]);
         let fields = pair_values(one, other, &found);
+        if let Some(moved) = before.get(&from) {
+            return KindMoved {
+                fields,
+                ..moved.clone()
+            };
+        }
         KindMoved {
             from,
             to,
@@ -240,6 +291,7 @@ pub fn carry_with(old: &Map, new: &Map, tables: &Pairs) -> Carried {
                 Some(_) => By::Looks,
                 None if led.contains(&from) => By::Led,
                 None if rest.contains(&(from, to)) => By::Rest,
+                None if told.contains_key(&from) => By::Told,
                 None if names.contains_key(&from) => By::Name,
                 None => By::Code,
             },
@@ -251,13 +303,14 @@ pub fn carry_with(old: &Map, new: &Map, tables: &Pairs) -> Carried {
     let lost = (one.known.iter().copied())
         .filter(|k| pairs.binary_search_by_key(k, |p| p.0).is_err())
         .collect();
-    Carried {
+    let carried = Carried {
         schema: CARRIED_SCHEMA.into(),
         from: old.build.clone(),
         to: new.build.clone(),
         kinds,
         lost,
-    }
+    };
+    (carried, scores)
 }
 
 /// Which tables of virtual functions of the old program are which in the new one.
@@ -316,7 +369,59 @@ fn pair_values(one: &KindSeen, other: &KindSeen, found: &HashMap<usize, usize>) 
         (Some(_), Some(_)) => -0.5,
         _ => 0.0,
     };
-    align(&one.fields, &other.fields, &leads_there).1
+    let kept_size = one.size == other.size;
+    let proof = |a: &Field, b: &Field| {
+        leads_there(a, b) > 0.0 || a.range.is_some_and(|r| telling(r) && b.range == Some(r))
+    };
+    let more = |a: &Field, b: &Field| {
+        let mut more = leads_there(a, b);
+        if a.range.is_some_and(telling) && a.range == b.range {
+            more += 0.5;
+        }
+        // An object of the same size mostly still has everything in its place.
+        if kept_size && a.offset == b.offset {
+            more += 0.5;
+        }
+        // The same decimal can look like a plain number in a world with few of them.
+        if matches!(
+            (a.role, b.role),
+            (Role::Number, Role::Decimal) | (Role::Decimal, Role::Number)
+        ) {
+            more += 0.4;
+        }
+        more
+    };
+    let mut pairs = align(&one.fields, &other.fields, &more).1;
+    if kept_size {
+        // One that moved all the same needs more than a look that many have, or some beside it
+        // that moved just as far, as when a new one took room that was left at the end.
+        let at = |kind: &KindSeen, offset: u32| kind.fields.iter().position(|f| f.offset == offset);
+        let far = |p: &FieldMoved| i64::from(p.to) - i64::from(p.from);
+        let mut start = 0;
+        while start < pairs.len() {
+            let moved = far(&pairs[start]);
+            let run = pairs[start..].iter().take_while(|p| far(p) == moved);
+            let end = start + run.count();
+            let alike = pairs[start..end].iter().filter(|p| p.same).count();
+            if moved != 0 && alike < TOGETHER {
+                for pair in &mut pairs[start..end] {
+                    let (a, b) = (at(one, pair.from), at(other, pair.to));
+                    let sure =
+                        (a.zip(b)).is_some_and(|(a, b)| proof(&one.fields[a], &other.fields[b]));
+                    pair.same &= sure;
+                }
+            }
+            start = end;
+        }
+    }
+    pairs
+}
+
+/// Whether a smallest and a largest number say something. Many values go from 0 to a small one.
+fn telling((low, high): (f64, f64)) -> bool {
+    [low, high]
+        .iter()
+        .any(|x| x.abs() >= 16.0 || x.fract() != 0.0)
 }
 
 /// Whether two kinds start with the same. An object looks much like the part of it that starts
@@ -336,6 +441,7 @@ fn follow(
     found: &mut HashMap<usize, usize>,
     sure: &mut HashSet<usize>,
     tables: &Tables<'_>,
+    wrong: &HashSet<(usize, usize)>,
 ) -> HashSet<usize> {
     let (mut led, mut always) = (HashSet::new(), HashSet::new());
     let mut said: [BTreeMap<usize, BTreeSet<usize>>; 2] = Default::default();
@@ -370,6 +476,7 @@ fn follow(
             .filter(|&(k, j)| {
                 let (one, other) = (&old.kinds[k], &new.kinds[j]);
                 said[1][&j].len() == 1
+                    && !wrong.contains(&(k, j))
                     && !taken.contains(&j)
                     && home(one) == home(other)
                     && tables.agree(one.table, other.table) != Some(false)
@@ -480,6 +587,66 @@ impl Agreed {
             }
         }
     }
+}
+
+/// Finds that hold the same smallest and largest numbers: what the game defines, such as
+/// prices and speeds, stays the same in another save. No other kind may share nearly as many.
+pub(super) fn by_numbers(old: &Map, new: &Map, found: &HashMap<usize, usize>) -> Vec<usize> {
+    /// Values with the same smallest and largest number that are needed.
+    const NUMBERS: usize = 3;
+    /// How many more than with any other kind.
+    const MORE: usize = 2;
+    type Range = (u8, u64, u64);
+    let ranges = |map: &Map| -> Vec<BTreeMap<Range, usize>> {
+        let of = |kind: &KindSeen| {
+            let mut all: BTreeMap<Range, usize> = BTreeMap::new();
+            for f in kind.fields.iter().filter(|f| f.distinct >= 3) {
+                if let Some((low, high)) = f.range.filter(|&r| telling(r)) {
+                    let range = (f.width, low.to_bits(), high.to_bits());
+                    *all.entry(range).or_default() += 1;
+                }
+            }
+            all
+        };
+        map.kinds.iter().map(of).collect()
+    };
+    let (ours, theirs) = (ranges(old), ranges(new));
+    let holders = |all: &[BTreeMap<Range, usize>]| {
+        let mut holders: HashMap<Range, Vec<usize>> = HashMap::new();
+        for (k, ranges) in all.iter().enumerate() {
+            for range in ranges.keys() {
+                holders.entry(*range).or_default().push(k);
+            }
+        }
+        holders
+    };
+    let (here, there) = (holders(&ours), holders(&theirs));
+    // How many numbers a kind shares with each of the other map.
+    let shared = |mine: &BTreeMap<Range, usize>,
+                  holders: &HashMap<Range, Vec<usize>>,
+                  all: &[BTreeMap<Range, usize>]| {
+        let mut shared: HashMap<usize, usize> = HashMap::new();
+        for (range, times) in mine {
+            for &other in holders.get(range).into_iter().flatten() {
+                *shared.entry(other).or_default() += *times.min(&all[other][range]);
+            }
+        }
+        shared
+    };
+    (found.iter())
+        .filter(|&(&k, &j)| {
+            let forth = shared(&ours[k], &there, &theirs);
+            let same = forth.get(&j).copied().unwrap_or(0);
+            if same < NUMBERS {
+                return false;
+            }
+            let back = shared(&theirs[j], &here, &ours);
+            let rivals =
+                (forth.iter().filter(|s| *s.0 != j)).chain(back.iter().filter(|s| *s.0 != k));
+            same >= MORE + rivals.map(|s| *s.1).max().unwrap_or(0)
+        })
+        .map(|f| *f.0)
+        .collect()
 }
 
 /// Adds the finds that are far enough ahead once the ones are gone that surely belong elsewhere.
@@ -871,7 +1038,11 @@ impl Carried {
             let (one, other) = (&old.kinds[m.from].label, &new.kinds[m.to].label);
             Some((one.as_ref()?, other.as_ref()?))
         };
-        let looks = || self.kinds.iter().filter(|m| m.by != By::Name);
+        let looks = || {
+            self.kinds
+                .iter()
+                .filter(|m| !matches!(m.by, By::Name | By::Told))
+        };
         for (which, sure) in [("sure", true), ("other", false)] {
             let known = looks().filter(|m| m.sure == sure);
             let known: Vec<_> = known.filter_map(|m| labels(&m)).collect();
