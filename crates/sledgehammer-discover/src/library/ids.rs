@@ -11,7 +11,7 @@ use sledgehammer_index::discover::{
 use sledgehammer_scan::{PeImage, Rva};
 
 use super::join::{type_of, Known};
-use super::numbers::Numbers;
+use super::numbers::{is_one, one, Numbers};
 use super::{is_hash, Answers, Need, Thing, Wanted};
 use crate::living::names::{field_signatures, ValueType};
 use crate::living::ways::{Length, Way};
@@ -112,6 +112,12 @@ pub struct Read {
     /// Its type.
     #[serde(rename = "type")]
     pub value: ValueType,
+    /// How much the game has for one that mods see.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub divide: u32,
+    /// The value itself stands at the global, and no pointer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub here: bool,
 }
 
 /// What the IDs are made from.
@@ -212,12 +218,18 @@ struct Place {
     value: ValueType,
     named: bool,
     kind: Option<usize>,
+    /// Where it is from the start of the program, for one that is in no object.
+    global: Option<u64>,
+    divide: u32,
 }
 
 impl Maker<'_> {
     fn leave_out(&mut self, name: &str, answers: &Answers) {
         let why = answers.none.get(name).cloned();
-        let why = why.unwrap_or_else(|| "nobody has decided yet".into());
+        let why = why.unwrap_or_else(|| match answers.in_program(self.from.wanted, name) {
+            true => "its value is in the program's own data".into(),
+            false => "nobody has decided yet".into(),
+        });
         self.made.left_out.insert(name.into(), why);
     }
 
@@ -438,6 +450,8 @@ impl Maker<'_> {
             let seen = kind.and_then(|k| known.seen(k, offset));
             let value = answer.value.or_else(|| type_of(f, seen));
             return Ok(Place {
+                global: None,
+                divide: answer.divide.unwrap_or(1).max(1),
                 class: class.clone(),
                 offset,
                 value: value.ok_or("its type is not clear: put \"type\" into the answer")?,
@@ -445,8 +459,30 @@ impl Maker<'_> {
                 kind,
             });
         }
+        if let Some(global) = &answer.global {
+            let hex = global.trim_start_matches("0x").trim_start_matches("0X");
+            let at = u64::from_str_radix(hex, 16).map_err(|_| "its global is no hex number")?;
+            let sections = self.from.image.sections();
+            if !sections
+                .iter()
+                .any(|s| s.contains(at) && !s.is_executable())
+            {
+                return Err(format!("{global} is not in the program's data"));
+            }
+            return Ok(Place {
+                class: "Unknown".into(),
+                offset: 0,
+                value: answer.value.ok_or("the answer needs a \"type\"")?,
+                named: false,
+                kind: None,
+                global: Some(at),
+                divide: answer.divide.unwrap_or(1).max(1),
+            });
+        }
         let (Some(kind), Some(offset)) = (answer.kind, answer.offset) else {
-            return Err("the answer needs a class and a field, or a kind and an offset".into());
+            return Err(
+                "the answer needs a class and a field, a kind and an offset, or a global".into(),
+            );
         };
         let map = known.map.as_ref().ok_or("there is no map")?;
         let seen = map
@@ -462,6 +498,8 @@ impl Maker<'_> {
             value: answer.value.ok_or("the answer needs a \"type\"")?,
             named: false,
             kind: Some(kind),
+            global: None,
+            divide: answer.divide.unwrap_or(1).max(1),
         })
     }
 
@@ -475,13 +513,17 @@ impl Maker<'_> {
     ) -> Result<(), String> {
         let known = self.from.known;
         let table = place.kind.and_then(|k| known.map.as_ref()?.kinds[k].table);
-        let signatures = self.signatures(table, place.offset);
+        let signatures = match place.global {
+            Some(global) => self.global_signatures(global),
+            None => self.signatures(table, place.offset),
+        };
         let seen = place.kind.and_then(|k| known.seen(k, place.offset));
         let mut on_screen = self.from.on_screen.get(id).cloned().unwrap_or_default();
         // It was found by its numbers. When no other place had them, they speak for this one.
         let spot = self.from.numbers.get(id).filter(|n| {
             n.sure().is_some_and(|s| {
-                (Some(s.kind), s.offset, s.value) == (place.kind, place.offset, place.value)
+                (s.kind, s.global, s.offset) == (place.kind, place.global, place.offset)
+                    && (s.value, s.divide) == (place.value, place.divide)
             })
         });
         on_screen.extend(spot.into_iter().flat_map(|n| n.shown.clone()));
@@ -495,6 +537,30 @@ impl Maker<'_> {
             on_screen: on_screen.clone(),
             why: answer.why.clone(),
         };
+        if let Some(global) = place.global {
+            let entry = json!({
+                "kind": "data",
+                "description": value.about,
+                "signatures": signatures,
+            });
+            self.add(id, entry, global, proof);
+            let read = Read {
+                global,
+                steps: Vec::new(),
+                offset: 0,
+                value: place.value,
+                divide: place.divide,
+                here: true,
+            };
+            self.made.reads.insert(id.into(), read);
+            let kind = format!("{:?}", place.value).to_lowercase();
+            let why = format!(
+                "it is a value of type {kind} in the program's own data. The ID says where, and a \
+                 table has no recipe that reads a value there yet"
+            );
+            self.made.left_out.insert(format!("{id} recipe"), why);
+            return Ok(());
+        }
         let made = entry(&place.class, place.value, signatures, &value.about);
         self.add(id, made, place.offset.into(), proof);
 
@@ -524,7 +590,10 @@ impl Maker<'_> {
         let thing = &self.from.wanted.things[&value.of];
         if thing.one {
             let object: Vec<String> = root.ids.iter().chain(&hops).cloned().collect();
-            let recipe = json!({ "kind": "field", "object": object, "field": id });
+            let mut recipe = json!({ "kind": "field", "object": object, "field": id });
+            if place.divide > 1 {
+                recipe["divide"] = json!(place.divide);
+            }
             if let Some(function) = &value.reads {
                 self.gameplay.insert(function.clone(), recipe.clone());
             }
@@ -537,6 +606,8 @@ impl Maker<'_> {
                 steps: steps.collect(),
                 offset: place.offset,
                 value: place.value,
+                divide: place.divide,
+                here: false,
             };
             self.made.reads.insert(id.into(), read);
         } else if let (Some(record), Some(list)) = (&value.record, self.records.get_mut(&value.of))
@@ -549,6 +620,9 @@ impl Maker<'_> {
                 let mut field = json!({ "field": id });
                 if !hops.is_empty() {
                     field["path"] = json!(hops);
+                }
+                if place.divide > 1 {
+                    field["divide"] = json!(place.divide);
                 }
                 if let Some(read_as) = &answer.read_as {
                     field["as"] = json!(read_as);
@@ -651,28 +725,36 @@ impl Read {
     /// Reads the value. `word` reads 8 bytes at an address, and `base` is where the program is.
     #[must_use]
     pub fn value(&self, base: u64, word: &dyn Fn(u64) -> Option<[u8; 8]>) -> Option<f64> {
-        let mut at = u64::from_le_bytes(word(base + self.global)?);
-        for &step in &self.steps {
-            at = u64::from_le_bytes(word(at.checked_add(step.into())?)?);
+        let mut bytes = word(base + self.global)?;
+        if self.here {
+            return Some(number(bytes, self.value));
         }
-        self.at(at, word)
+        for &step in self.steps.iter().chain([&self.offset]) {
+            bytes = word(u64::from_le_bytes(bytes).checked_add(step.into())?)?;
+        }
+        Some(number(bytes, self.value))
     }
 
-    /// Reads the value of the object at `at`.
-    pub(super) fn at(&self, at: u64, word: &dyn Fn(u64) -> Option<[u8; 8]>) -> Option<f64> {
-        let b = word(at.checked_add(self.offset.into())?)?;
-        #[allow(clippy::cast_precision_loss)]
-        Some(match self.value {
-            ValueType::I8 => i8::from_le_bytes([b[0]]).into(),
-            ValueType::U8 | ValueType::Bool => b[0].into(),
-            ValueType::I16 => i16::from_le_bytes([b[0], b[1]]).into(),
-            ValueType::U16 => u16::from_le_bytes([b[0], b[1]]).into(),
-            ValueType::I32 => i32::from_le_bytes([b[0], b[1], b[2], b[3]]).into(),
-            ValueType::U32 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]).into(),
-            ValueType::F32 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]).into(),
-            ValueType::I64 => i64::from_le_bytes(b) as f64,
-            ValueType::U64 | ValueType::Ptr => u64::from_le_bytes(b) as f64,
-            ValueType::F64 => f64::from_le_bytes(b),
-        })
+    /// Whether it is a whole number.
+    #[must_use]
+    pub fn whole(&self) -> bool {
+        !matches!(self.value, ValueType::F32 | ValueType::F64)
+    }
+}
+
+/// The value at the start of these bytes.
+#[allow(clippy::cast_precision_loss)]
+pub(super) fn number(b: [u8; 8], value: ValueType) -> f64 {
+    match value {
+        ValueType::I8 => i8::from_le_bytes([b[0]]).into(),
+        ValueType::U8 | ValueType::Bool => b[0].into(),
+        ValueType::I16 => i16::from_le_bytes([b[0], b[1]]).into(),
+        ValueType::U16 => u16::from_le_bytes([b[0], b[1]]).into(),
+        ValueType::I32 => i32::from_le_bytes([b[0], b[1], b[2], b[3]]).into(),
+        ValueType::U32 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]).into(),
+        ValueType::F32 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]).into(),
+        ValueType::I64 => i64::from_le_bytes(b) as f64,
+        ValueType::U64 | ValueType::Ptr => u64::from_le_bytes(b) as f64,
+        ValueType::F64 => f64::from_le_bytes(b),
     }
 }

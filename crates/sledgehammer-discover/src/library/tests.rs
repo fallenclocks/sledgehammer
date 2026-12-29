@@ -4,12 +4,12 @@ use std::collections::BTreeMap;
 
 use serde_json::json;
 use sledgehammer_emu::frozen::Source;
-use sledgehammer_scan::testing::{PeBuilder, SCN_CODE};
+use sledgehammer_scan::testing::{PeBuilder, SCN_CODE, SCN_DATA};
 use sledgehammer_scan::PeImage;
 
 use super::ids::{make, Made, Sources, Trust};
 use super::join::{Known, NamedFunction};
-use super::numbers::Numbers;
+use super::numbers::{Found, Numbers, Shown, Where};
 use super::state::{
     report, Do, Now, Outcome, State, NAMES_IN_DATA, TYPES_IN_MEMORY, WORLD, WORLD_AGAIN,
 };
@@ -97,6 +97,18 @@ fn word(world: &World) -> impl Fn(u64) -> Option<[u8; 8]> + '_ {
     |at| {
         let mut bytes = [0; 8];
         world.read(at, &mut bytes).then_some(bytes)
+    }
+}
+
+fn at<'a>(
+    roots: &'a [(usize, u64, Vec<u32>)],
+    word: &'a dyn Fn(u64) -> Option<[u8; 8]>,
+) -> Where<'a> {
+    Where {
+        roots,
+        program: &[],
+        base: PROGRAM,
+        word,
     }
 }
 
@@ -204,11 +216,12 @@ fn a_folder_becomes_a_table_step_by_step() {
         assert!(numbers.sure().is_none());
         let now = world(false, moment);
         let root = [(player, *global, steps.clone())];
-        let found = numbers.look(&known, &root, shown, PROGRAM, &word(&now));
-        found.unwrap();
+        numbers
+            .look(&known, &at(&root, &word(&now)), shown)
+            .unwrap();
     }
     let gold = numbers.sure().expect("one place").clone();
-    assert_eq!((gold.kind, gold.offset), (player, 0x18));
+    assert_eq!((gold.kind, gold.offset), (Some(player), 0x18));
     state.numbers.insert("player.gold".into(), numbers);
     let gold = json!({ "kind": gold.kind, "offset": gold.offset, "type": gold.value,
         "why": "two numbers from the screen" });
@@ -366,16 +379,177 @@ fn what_does_not_hold_is_said() {
     answers.none.insert("player.mana".into(), "none".into());
     assert!(answers.check(&wanted, "b").is_err());
 
-    // A number that nothing has starts the search again.
+    // A number that nothing has takes nothing away, and one that was there before neither.
     let mut numbers = Numbers::default();
     let now = world(false, 0);
     let mut look = |shown| {
         let word = word(&now);
-        numbers.look(&known, &known.alone(), shown, PROGRAM, &word)
+        numbers.look(&known, &at(&known.alone(), &word), shown)
     };
-    look("250").unwrap();
-    assert!(look("9999").is_err());
-    assert!(numbers.shown.is_empty());
+    let Ok(Found::Left(some)) = look("250") else {
+        panic!("the gold is there");
+    };
+    assert_eq!(look("9999"), Ok(Found::Nowhere(some)));
+    assert_eq!(look("250"), Ok(Found::Same(some)));
+    assert!(look("a lot").is_err());
+    assert_eq!((numbers.shown.len(), numbers.places.len()), (1, some));
+    assert!(numbers.sure().is_none(), "it never changed");
+}
+
+#[test]
+fn what_a_screen_shows_is_compared_with_how_a_game_keeps_it() {
+    let fits = |shown: &str, has: f64, divide: u32, whole: bool| {
+        Shown::parse(shown).unwrap().fits(has, divide, whole)
+    };
+    assert!(fits("87", 86.6, 1, false) && fits("87.5", 87.5, 1, false));
+    assert!(!fits("87", 85.9, 1, false));
+    // Money in cents.
+    assert!(fits("41.25", 4125.0, 100, false) && fits("41.25", 41.25, 1, false));
+    assert!(!fits("41.25", 4126.0, 100, false) && !fits("41.25", 41.0, 1, false));
+    // A clock runs on while somebody types, and may show 12 hours.
+    for (has, divide) in [(12.3, 1), (736.0, 60), (44_200.0, 3600), (0.3, 1)] {
+        assert!(fits("12:16", has, divide, false), "{has}");
+    }
+    assert!(fits("3:59", 16.0, 1, true) && fits("3:59", 3.0, 1, true));
+    assert!(!fits("15:20", 3.4, 1, false), "that one shows 24 hours");
+    assert!(!fits("12:16", 12.2, 1, false) && !fits("12:16", 12.5, 1, false));
+    for bad in ["24:00", "3:60", "soon", "NaN", ""] {
+        assert!(Shown::parse(bad).is_none(), "{bad}");
+    }
+}
+
+#[test]
+fn a_clock_in_the_programs_own_data_is_found_and_becomes_an_id() {
+    let mut wanted = wanted();
+    let more = json!({
+        "schema": "sledgehammer.wanted/1", "game": "g",
+        "things": { "clock": { "about": "the time", "words": ["clock"], "one": true,
+            "root": "world.clock" } },
+        "values": { "world.time": { "about": "the hour", "of": "clock", "words": ["hour"],
+            "reads": "world.hours" } },
+    });
+    let more: Wanted = serde_json::from_value(more).unwrap();
+    wanted.things.extend(more.things);
+    wanted.values.extend(more.values);
+
+    let known = known(None);
+    // The hour, the minute and the second, and things that look like it for a while.
+    let data = |time: [i32; 3]| {
+        let words = [7, time[0], time[1], time[2], 12, 10, 0, 0];
+        words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    let mut numbers = Numbers::default();
+    let mut look = |shown: &str, time| {
+        let bytes = data(time);
+        let word = |at: u64| {
+            let from = usize::try_from(at.checked_sub(PROGRAM + 0x1000)?).ok()?;
+            bytes.get(from..from + 8)?.try_into().ok()
+        };
+        let program = [(0x1000, bytes.clone())];
+        let at = Where {
+            program: &program,
+            ..at(&[], &word)
+        };
+        numbers.look(&known, &at, shown).unwrap()
+    };
+    let left = |found| match found {
+        Found::Left(left) => left,
+        other => panic!("{other:?}"),
+    };
+    let some = left(look("12:10", [12, 10, 5]));
+    assert!(left(look("12:31", [12, 31, 40])) < some);
+    // Behind midnight, the minute alone looks like all of the time until the hour changes.
+    assert_eq!(look("1:05", [13, 5, 2]), Found::Left(1));
+    let clock = numbers.sure().expect("it moved");
+    assert_eq!((clock.global, clock.minutes_behind), (Some(0x1004), true));
+    assert_eq!(clock.answer(), "\"global\": \"0x1004\", \"type\": \"i32\"");
+
+    let mut state = State::default();
+    let answer = format!("{{ {}, \"why\": \"the screen\" }}", clock.answer());
+    let mut answers = Answers::new("b");
+    let answer = serde_json::from_str(&answer).unwrap();
+    answers.values.insert("world.time".into(), answer);
+    answers.check(&wanted, "b").unwrap();
+    // Such a place has to be in the program's data.
+    let outside = made(&wanted, &answers, &known, &[], &state);
+    assert!(outside.left_out["world.time"].contains("not in the program's data"));
+
+    state.numbers.insert("world.time".into(), numbers);
+    let file = PeBuilder::new()
+        .section(".text", SCN_CODE, vec![0x90; 0x400])
+        .section(".data", SCN_DATA, vec![0; 0x400])
+        .build_file();
+    let image = PeImage::from_file_bytes(&file).unwrap();
+    let at = u64::from(image.sections()[1].virtual_address) + 4;
+    answers.values.get_mut("world.time").unwrap().global = Some(format!("{at:#x}"));
+    state.numbers.get_mut("world.time").unwrap().places[0].global = Some(at);
+    let made = make(Sources {
+        wanted: &wanted,
+        answers: &answers,
+        known: &known,
+        image: &image,
+        classes: None,
+        readable: false,
+        other_starts: &[],
+        on_screen: &state.on_screen,
+        numbers: &state.numbers,
+    });
+    assert_eq!(made.table["ids"]["world.time"]["kind"], "data");
+    assert_eq!(made.proofs["world.time"].trust(), Trust::Proven);
+    assert!(made.reads["world.time"].here);
+    assert!(made.left_out["world.time recipe"].contains("no recipe"));
+    // Nobody has to say what the clock is then.
+    state.live_refused = Some("a test".into());
+    let next = state.next(&wanted, &answers, &made, Now::default());
+    assert!(
+        !next.about.contains(&"clock".to_owned()),
+        "{:?}",
+        next.about
+    );
+}
+
+#[test]
+fn what_can_be_decided_is_told_apart_from_what_has_to_wait() {
+    let wanted = wanted();
+    let known = known(None);
+    let (answers, mut state) = (Answers::new("b"), State::default());
+    state.live_refused = Some("a test".into());
+    let made = made(&wanted, &answers, &known, &[], &state);
+    let next = state.next(&wanted, &answers, &made, Now::default());
+    let all = next.about.len();
+    let found = known.candidates(&wanted, &answers, "b");
+    let next = next.sorted(&found, &wanted, &state.numbers);
+    assert!(
+        next.about.contains(&"player.health".to_owned()),
+        "a name fits"
+    );
+    assert_eq!(next.by_screen, ["player.gold"]);
+    assert!(next.nothing.contains(&"residents".to_owned()));
+    let sorted = next.about.len() + next.by_screen.len() + next.nothing.len();
+    assert_eq!(sorted, all);
+}
+
+#[test]
+fn people_walk_and_their_way_holds() {
+    let mut wanted = wanted();
+    let map = look(false);
+    let people = map.societies[0];
+    let ways: Vec<_> = map.kinds.iter().flat_map(|k| k.ways.clone()).collect();
+    let mut known = known(Some(map));
+    let mut score = |moves, again| {
+        wanted.things.get_mut("residents").unwrap().moves = moves;
+        known.again = again;
+        let found = known.candidates(&wanted, &Answers::new("b"), "b");
+        let one = found.things["residents"].iter().find(|c| c.kind == people);
+        one.map_or(0, |c| c.score)
+    };
+    let plain = score(None, None);
+    assert!(score(Some(false), None) != score(Some(true), None));
+    assert_eq!(score(None, Some(ways)), plain);
+    assert!(score(None, Some(Vec::new())) < plain, "its way was gone");
 }
 
 #[test]

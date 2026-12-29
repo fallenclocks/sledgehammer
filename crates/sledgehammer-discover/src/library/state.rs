@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use super::ids::{Made, Trust};
+use super::join::Candidates;
 use super::numbers::Numbers;
 use super::{Answers, Need, Wanted};
 
@@ -128,6 +129,12 @@ pub struct Next {
     /// What it is about: names of the framework's list.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub about: Vec<String>,
+    /// Values that the screen is the shortest way to.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub by_screen: Vec<String>,
+    /// Wanted things that nothing speaks for yet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub nothing: Vec<String>,
     /// Steps that found nothing or failed, and what to do about each.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub trouble: Vec<String>,
@@ -241,6 +248,8 @@ impl State {
                        another. That also tells which thing is the player."
                     .into(),
                 about: open,
+                by_screen: Vec::new(),
+                nothing: Vec::new(),
                 trouble: Vec::new(),
             };
         }
@@ -268,6 +277,8 @@ impl State {
                        it is."
                     .into(),
                 about: unseen,
+                by_screen: Vec::new(),
+                nothing: Vec::new(),
                 trouble: Vec::new(),
             };
         }
@@ -279,11 +290,54 @@ impl State {
     }
 }
 
+impl Next {
+    /// Tells what can be decided now from what has to wait.
+    #[must_use]
+    pub fn sorted(
+        mut self,
+        found: &Candidates,
+        wanted: &Wanted,
+        numbers: &BTreeMap<String, Numbers>,
+    ) -> Self {
+        if self.what != Do::Answer {
+            return self;
+        }
+        for name in std::mem::take(&mut self.about) {
+            let sure = numbers.get(&name).is_some_and(|n| n.sure().is_some());
+            let some = found.things.get(&name).is_some_and(|c| !c.is_empty())
+                || found.values.get(&name).is_some_and(|c| !c.is_empty())
+                || found.functions.get(&name).is_some_and(|c| !c.is_empty());
+            let value = wanted.values.get(&name);
+            if some || sure {
+                self.about.push(name);
+            } else if value.is_some_and(|v| wanted.things[&v.of].one) {
+                self.by_screen.push(name);
+            } else {
+                self.nothing.push(name);
+            }
+        }
+        if self.about.is_empty() {
+            self.text = if self.by_screen.is_empty() {
+                "Nothing speaks for any place of what is left. Put it under \"none\" in \
+                 answers.json, each with the reason."
+            } else {
+                "No name fits, so begin with the screen. Take the values that it shows as a \
+                 number or a time, pass each as --shown <id>=<number>, and again when it is \
+                 another. That also tells which thing is the player."
+            }
+            .into();
+        }
+        self
+    }
+}
+
 fn say(what: Do, text: &str) -> Next {
     Next {
         what,
         text: text.into(),
         about: Vec::new(),
+        by_screen: Vec::new(),
+        nothing: Vec::new(),
         trouble: Vec::new(),
     }
 }
@@ -298,7 +352,10 @@ fn open(wanted: &Wanted, answers: &Answers) -> Vec<String> {
     let values = wanted.values.iter().map(|(n, v)| (v.need, 1, n));
     let functions = wanted.functions.iter().map(|(n, f)| (f.need, 2, n));
     let mut all: Vec<_> = things.chain(values).chain(functions).collect();
-    all.retain(|(need, _, name)| *need != Need::Nice && !answers.has(name));
+    // A thing that leads to nothing needs no answer: its values are in the program's own data.
+    all.retain(|(need, _, name)| {
+        *need != Need::Nice && !answers.has(name) && !answers.in_program(wanted, name)
+    });
     all.sort();
     all.into_iter().map(|(_, _, name)| name.clone()).collect()
 }

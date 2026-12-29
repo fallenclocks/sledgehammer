@@ -19,7 +19,7 @@ Then do what the last lines say, and run it again:
 | Start the game | Start it, load a save in a place with many people, let time run, and add `--loaded` |
 | Load a save | The same. The list of names is already read at the main menu |
 | Read `candidates.md` | Decide what each thing and value is, and write it into `answers.json` with the reason |
-| Read these numbers from the screen | Pass each with `--shown player.gold=417`. Do it again when the number is another |
+| Read these numbers from the screen | Pass each with `--shown player.gold=417`, `41.25` or `12:16`. Do it again when the number is another |
 | End the game and start it again | A way to the player that only held by chance does not survive this |
 | Everything is in `ids.json` | Read `report.md` and add the IDs to the framework's table |
 
@@ -28,7 +28,8 @@ Then do what the last lines say, and run it again:
 | `--want <wanted.json>` | What the framework wants (`sledgehammer.wanted/1`, [below](#the-list-of-what-is-wanted)) |
 | `--work <folder>` | Where to write. The default is `.sledgehammer-local/library/<program>-<build>`, so another version of the game starts afresh |
 | `--loaded` | The game runs, a save is loaded, and time runs |
-| `--shown <id>=<number>` | What the game's screen shows for this ID right now (repeatable) |
+| `--shown <id>=<number>` | What the game's screen shows for this ID right now (repeatable): a number, an amount such as `41.25` or a time such as `12:16` |
+| `--forget <id>` | Drop the numbers that were shown for this ID, when one of them was wrong (repeatable) |
 | `--exe`, `--pid`, `--pack` | Which program, process and [engine pack](../packs/README.md), when the choice is not clear |
 | `--copy <how>` | How to read the running game, as for [`living-world`](LIVING-WORLD.md#use-it) |
 | `--again <step>` | Do a step again, such as `world` |
@@ -66,6 +67,14 @@ A step that found nothing does not end the work. The command says what it means 
   "character.health": { "kind": 1, "offset": 12, "type": "f32", "why": "had 93 and then 82, as the screen showed" }
 }
 ```
+
+- **The number has to change.** The same number again tells nothing new. Spend some money or let a minute pass first.
+- **A number that no place has takes nothing away.** The numbers before it stay. If one of those was wrong, begin again with `--forget`.
+- **Money can be kept in cents.** Pass the amount as the screen shows it, `41.25`. If the game has 4125 there, the answer says `"divide": 100`.
+- **Pass a time as the screen shows it.** A clock of 12 hours is fine, and so is a clock that runs on for up to ten minutes while you type. An hour with its minute behind it is listed first.
+- **Some values stand in the program's own data**, often the clock. No thing leads to them, so the answer has a `global` in place of a kind: `"world.time_of_day": { "global": "0x23960", "type": "i32", "why": "..." }`. The ID says where the value is. FableExt's table has no recipe yet that reads a value there directly.
+
+This reads the game while it runs, without a copy of its memory. The first number looks at everything that the player could be, and later ones only at the places that are left.
 
 What the game does not have goes under `none`, with the reason. Never guess to make the list complete.
 
@@ -107,11 +116,13 @@ A framework keeps this file. It holds no addresses and nothing from a game, so i
 }
 ```
 
-`words` are what the game's own names can contain, and `not` are words that speak against it. A text with a space needs all of its words. `need` is `must`, `should` or `nice`; the command only insists on an answer for the first two. `reads` and `item` name what the framework calls the value in its recipes, and `list` with `record` puts it into the records of many things.
+`words` are what the game's own names can contain, and `not` are words that speak against it. A text with a space needs all of its words. `need` is `must`, `should` or `nice`; the command only insists on an answer for the first two. `reads` and `item` name what the framework calls the value in its recipes, and `list` with `record` puts it into the records of many things. `moves` says whether a thing walks about, as people do and towns do not, which tells them apart when the game has no names.
 
 ## Measured
 
-Only on a small game that was made for this test, run under Wine, so that every answer could be checked against its source. It has a player, 640 residents, 40 settlements and a clock among other things, and a list of its types like that of a large commercial game. **The rules were tuned on it, and no commercial game was tried.**
+**On a large commercial game with scrambled code, the first try gave no ID.** The steps ran without trouble: the names took 142 seconds and the world 97, with 9,100 kinds of things, ways to 342 of them and at most 5.5 GB of memory. But the game's names were not read, and the search by screen numbers did not look at the program's own data, where the clock is, nor for money in cents. It does now. **That was not tried again on a commercial game yet.**
+
+The rest was measured on small games that were made for this test and run under Wine, so that every answer could be checked against its source. They have a player, 640 residents, 40 settlements and a clock among other things, and a list of types like that of a large commercial game. **The rules were tuned on them.**
 
 | | With the game's list of names | Without names for these things |
 | --- | --- | --- |
@@ -121,10 +132,12 @@ Only on a small game that was made for this test, run under Wine, so that every 
 | Health and gold | Proven by two numbers from the screen | Two numbers left one place each, and both were right |
 | Ways after a restart | All held | All held |
 
+A third one has scrambled code, no names, money in cents and a clock of 12 hours in the program's own data. Two or three numbers each left one place for health, money and the clock, all three right, and they were right again after a restart. A number took under half a second.
+
 ## Limits
 
 - **Functions are not found by this command.** It lists functions by the names that the game gives them. Without such names, saving and loading have to come from [marked saves](MARKED-SAVES.md), [a frozen copy](FROZEN.md) or [Autopilot goals](AUTOPILOT.md), and go into `answers.json` by hand.
 - **Somebody has to start the game and load a save**, once and then once more after a restart. The command only watches.
 - **The right name does not prove the meaning.** `health` can be the health of the thing that the player last hit. That is why the screen is asked.
-- **Values that the game keeps scrambled in memory** are not found by the screen's number.
+- **Values that the game keeps scrambled in memory** are not found by the screen's number. Nor are those that only a long way leads to, or that stand in a list.
 - **Windows only** for the running game, 64-bit, single player.

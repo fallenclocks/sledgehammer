@@ -8,7 +8,7 @@ use sledgehammer_discover::first_look::{look, user_folders, Options};
 use sledgehammer_discover::frozen_types::{FrozenTypes, FROZEN_TYPES_SCHEMA};
 use sledgehammer_discover::library::ids::{make, Made, Sources};
 use sledgehammer_discover::library::join::{Known, NamedFunction};
-use sledgehammer_discover::library::numbers::same;
+use sledgehammer_discover::library::numbers::{Found, Shown, Where};
 use sledgehammer_discover::library::state::{
     report, Do, Now, Outcome, State, NAMES_IN_DATA, NAMES_IN_PROGRAM, STATE_SCHEMA,
     TYPES_IN_MEMORY, WORLD, WORLD_AGAIN,
@@ -45,10 +45,12 @@ Options:
   --pack <pack.json>    An engine pack besides those that Sledgehammer ships (repeatable)
   --loaded              The game runs, a save is loaded, and time runs
   --pid <N>             The game's process, when several have its name
-  --shown <id=number>   What the game's screen shows for an ID right now (repeatable). The
-                        number is compared with what the game has at that place
+  --shown <id=number>   What the game's screen shows for an ID right now (repeatable), such as
+                        417, 41.25 or 12:16. It is compared with what the game has at that
+                        place. Without a place, it is looked for
   --copy <how>          How to read a game with readable code: auto, clone or pause, and for the
                         world also live. See `living-world --help`
+  --forget <id>         Drop the numbers that were shown for an ID (repeatable)
   --again <step>        Do a step again, such as world
   --types <list.json>   Take in a list of types that `types` wrote (repeatable)
   --world <map.json>    Take in a map that `living-world` wrote
@@ -68,6 +70,7 @@ struct Request {
     pid: Option<u32>,
     shown: Vec<(String, String)>,
     again: Vec<String>,
+    forget: Vec<String>,
     types: Vec<PathBuf>,
     world: Option<PathBuf>,
     copy: Option<String>,
@@ -91,6 +94,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
         pid: None,
         shown: Vec::new(),
         again: Vec::new(),
+        forget: Vec::new(),
         types: Vec::new(),
         world: None,
         copy: None,
@@ -114,15 +118,12 @@ fn parse(args: &[String]) -> Result<Request, String> {
                 let shown = value()?
                     .split_once('=')
                     .ok_or("--shown needs <id>=<number>")?;
-                let number: f64 =
-                    (shown.1.parse()).map_err(|_| "--shown needs a number behind the =")?;
-                if !number.is_finite() {
-                    return Err("--shown needs a number behind the =".into());
-                }
+                Shown::parse(shown.1).ok_or("--shown needs a number or a time behind the =")?;
                 request.shown.push((shown.0.into(), shown.1.into()));
             }
             "--again" => request.again.push(value()?.clone()),
             "--types" => request.types.push(value()?.into()),
+            "--forget" => request.forget.push(value()?.clone()),
             "--copy" => {
                 let how = value()?;
                 if !["auto", "clone", "pause", "live"].contains(&how.as_str()) {
@@ -215,6 +216,10 @@ fn run(request: Request) -> Result<ExitCode, String> {
             work.state.starts.clear();
         }
     }
+    for id in &request.forget {
+        work.state.on_screen.remove(id);
+        work.state.numbers.remove(id);
+    }
     let exe =
         std::fs::read(&work.state.exe).map_err(|e| format!("{}: {e}", work.state.exe.display()))?;
     if file_sha256(&exe) != work.state.build {
@@ -265,6 +270,7 @@ fn run(request: Request) -> Result<ExitCode, String> {
             (&wanted, &answers),
             &request.shown,
             pid,
+            &image,
         )?;
         let known = known(&work)?;
         made = put_together(&work, &wanted, &answers, &known, &image)?;
@@ -276,6 +282,7 @@ fn run(request: Request) -> Result<ExitCode, String> {
     };
     let known = known(&work)?;
     let candidates = known.candidates(&wanted, &answers, &work.state.build);
+    let next = next.sorted(&candidates, &wanted, &work.state.numbers);
     write_json(&work.file("candidates.json"), &candidates)?;
     write_text(
         &work.file("candidates.md"),
@@ -300,6 +307,19 @@ fn run(request: Request) -> Result<ExitCode, String> {
         println!("\nNext: {}", next.text);
         for name in &next.about {
             println!("  {name}");
+        }
+        if !next.by_screen.is_empty() {
+            println!("\nBy the screen, with --shown:");
+        }
+        for name in &next.by_screen {
+            println!("  {name}");
+        }
+        if !next.nothing.is_empty() {
+            println!(
+                "\nNothing speaks for any place of these yet. Leave them until the rest is done, \
+                 and then put them under \"none\": {}",
+                next.nothing.join(", ")
+            );
         }
         for trouble in &next.trouble {
             println!("\n{trouble}");
@@ -512,6 +532,10 @@ fn known(work: &Work) -> Result<Known, String> {
         false => None,
     };
     let mut known = Known::new(reports, map);
+    if work.state.found(WORLD_AGAIN) {
+        let again = read_map(&work.file("world-2.json"), &work.state.build)?;
+        known.again = Some(again.kinds.into_iter().flat_map(|k| k.ways).collect());
+    }
     let own = work.file("own-names.json");
     if own.exists() {
         let report: self_names::Report = read_json(&own)?;
@@ -701,51 +725,95 @@ fn compare(
     (wanted, answers): (&Wanted, &Answers),
     shown: &[(String, String)],
     pid: Option<u32>,
+    image: &PeImage<'_>,
 ) -> Result<(), String> {
     let pid = pid.ok_or("--shown needs the running game")?;
-    let (base, word) = reader(pid, work.state.scrambled)?;
-    for (id, number) in shown {
-        let Some(read) = made.reads.get(id) else {
+    let (base, read) = reader(pid)?;
+    let word = |at: u64| {
+        let mut bytes = [0; 8];
+        read(at, &mut bytes).then_some(bytes)
+    };
+    for (id, text) in shown {
+        let number = Shown::parse(text).ok_or("--shown needs a number or a time")?;
+        let Some(place) = made.reads.get(id) else {
             let value = wanted
                 .values
                 .get(id)
                 .ok_or(format!("nobody asked for '{id}'"))?;
-            let answer = answers.things.get(&value.of);
-            // Without an answer, every single thing could be the one.
-            let roots = match answer.zip(made.roots.get(&value.of)) {
-                Some((thing, (global, steps))) => vec![(thing.kind, *global, steps.clone())],
-                None if wanted.things[&value.of].one => known.alone(),
-                None => Vec::new(),
-            };
-            if roots.is_empty() {
-                println!("{id}: there is no way to '{}' yet", value.of);
+            if !wanted.things[&value.of].one {
+                println!(
+                    "{id}: there are many of '{}', so one number tells nothing",
+                    value.of
+                );
                 continue;
             }
+            // Without an answer, every single thing could be the one.
+            let answer = answers.things.get(&value.of);
+            let roots = match answer.zip(made.roots.get(&value.of)) {
+                Some((thing, (global, steps))) => vec![(thing.kind, *global, steps.clone())],
+                None => known.alone(),
+            };
             let numbers = work.state.numbers.entry(id.clone()).or_default();
-            match numbers.look(known, &roots, number, base, &word) {
+            // Only the first number is looked for in all of the program's data.
+            let program = match numbers.shown.is_empty() {
+                true => own_data(image, base, &read),
+                false => Vec::new(),
+            };
+            let at = Where {
+                roots: &roots,
+                program: &program,
+                base,
+                word: &word,
+            };
+            let some = |left| match left {
+                1 => "1 place has".into(),
+                n => format!("{n} places have"),
+            };
+            match numbers.look(known, &at, text) {
                 Err(why) => println!("{id}: {why}"),
-                Ok(()) if numbers.sure().is_some() => {
-                    println!("{id}: one place is left. It is in candidates.md");
-                }
-                Ok(()) => println!(
-                    "{id}: {} places have this number. Change it in the game and pass the new one",
-                    numbers.places.len()
+                Ok(Found::Nowhere(0)) => println!("{id}: no place has this number"),
+                Ok(Found::Nowhere(left)) => println!(
+                    "{id}: {} had every number before, and not this one, so it was not counted. If \
+                     an earlier one was wrong, begin again with --forget {id}",
+                    some(left).replace(" have", "").replace(" has", "")
                 ),
+                Ok(_) if numbers.sure().is_some() => println!(
+                    "{id}: one place is left. Answer: {}",
+                    numbers.places[0].answer()
+                ),
+                Ok(Found::Same(left)) => println!(
+                    "{id}: {} this number, which was passed before. Only another one tells more, so \
+                     change it in the game first",
+                    some(left)
+                ),
+                Ok(Found::Left(left)) => {
+                    println!(
+                        "{id}: {} this number. Change it in the game and pass the new one",
+                        some(left)
+                    );
+                    if left <= 5 {
+                        for spot in &numbers.places {
+                            println!("  {}{}", spot.answer(), spot.hint());
+                        }
+                    }
+                }
             }
             continue;
         };
-        let Some(has) = read.value(base, &word) else {
+        let Some(has) = place.value(base, &word) else {
             println!("{id}: the way to it does not hold right now");
             continue;
         };
-        if same(has, number.parse().map_err(|_| "--shown needs a number")?) {
+        let fits = |number: Shown| number.fits(has, place.divide, place.whole());
+        if fits(number) {
             println!("{id}: the game has {has} there, as its screen shows");
             let all = work.state.on_screen.entry(id.clone()).or_default();
-            if !all.contains(number) {
-                all.push(number.clone());
+            // One that says no more than an earlier one is no second proof.
+            if !all.iter().filter_map(|s| Shown::parse(s)).any(fits) {
+                all.push(text.clone());
             }
         } else {
-            println!("{id}: the game has {has} there, and its screen shows {number}: wrong place");
+            println!("{id}: the game has {has} there, and its screen shows {text}: wrong place");
             // One that does not fit ends what fitted by chance.
             work.state.on_screen.remove(id);
             work.state.numbers.remove(id);
@@ -754,43 +822,47 @@ fn compare(
     work.keep()
 }
 
-/// Reads 8 bytes of the game.
-type Word = Box<dyn Fn(u64) -> Option<[u8; 8]>>;
+/// Reads bytes of the game.
+type Reads = Box<dyn Fn(u64, &mut [u8]) -> bool>;
+
+/// What the program can change of its own data, each part with its place from the program's start.
+fn own_data(image: &PeImage<'_>, base: u64, read: &Reads) -> Vec<(u64, Vec<u8>)> {
+    const WRITABLE: u32 = 0x8000_0000;
+    const PIECE: usize = 0x1000;
+    let sections = image.sections().iter();
+    let own = sections.filter(|s| !s.is_executable() && s.characteristics & WRITABLE != 0);
+    own.map(|s| {
+        let from = u64::from(s.virtual_address);
+        let mut bytes = vec![0; s.virtual_size as usize];
+        for (i, piece) in bytes.chunks_mut(PIECE).enumerate() {
+            // What cannot be read stays zero.
+            if !read(base + from + (i * PIECE) as u64, piece) {
+                piece.fill(0);
+            }
+        }
+        (from, bytes)
+    })
+    .collect()
+}
 
 #[cfg(not(windows))]
-fn reader(_: u32, _: bool) -> Result<(u64, Word), String> {
+fn reader(_: u32) -> Result<(u64, Reads), String> {
     Err("reading a running game needs Windows".into())
 }
 
-/// Where the program is, and how to read the game. Of a game with scrambled code only the data
-/// is read.
+/// Where the program is, and how to read the game while it runs. Only its data is read, and only
+/// what is asked for, so this needs no memory of its own.
 #[cfg(windows)]
-fn reader(pid: u32, scrambled: bool) -> Result<(u64, Word), String> {
+fn reader(pid: u32) -> Result<(u64, Reads), String> {
     use sledgehammer_emu::frozen::Source as _;
-    use sledgehammer_emu::process::{Copying, FrozenProcess, GameData};
+    use sledgehammer_emu::process::RunningData;
 
-    if scrambled {
-        let mut game = GameData::take(pid).map_err(|e| e.to_string())?;
-        game.parts.sort_by_key(|p| p.start);
-        let base = game.base;
-        let word = move |at: u64| {
-            let i = game
-                .parts
-                .partition_point(|p| p.start <= at)
-                .checked_sub(1)?;
-            let part = &game.parts[i];
-            let from = usize::try_from(at - part.start).ok()?;
-            part.bytes.get(from..from.checked_add(8)?)?.try_into().ok()
-        };
-        return Ok((base, Box::new(word)));
-    }
-    let game = FrozenProcess::take(pid, Some(Copying::Live)).map_err(|e| e.to_string())?;
+    let game = RunningData::open(pid).map_err(|e| e.to_string())?;
     let base = *game.modules().first().ok_or("no program")?;
-    let word = move |at: u64| {
-        let mut bytes = [0; 8];
-        game.read(at, &mut bytes).then_some(bytes)
-    };
-    Ok((base, Box::new(word)))
+    Ok((
+        base,
+        Box::new(move |at, into: &mut [u8]| game.read(at, into)),
+    ))
 }
 
 #[cfg(test)]
@@ -818,6 +890,7 @@ mod tests {
             "game --want w.json --shown player.gold",
             "game --want w.json --shown player.gold=many",
             "game --want w.json --shown player.gold=NaN",
+            "game --want w.json --shown world.time=25:10",
             "game --want w.json --pid four",
             "game --want w.json --copy all",
             "game --want w.json --wat",

@@ -11,6 +11,7 @@ use crate::frozen_types::{FieldSeen, FrozenTypes, TypeSeen};
 use crate::living::map::{KindSeen, Map};
 use crate::living::names::ValueType;
 use crate::living::values::{Field, Role};
+use crate::living::ways::Way;
 
 /// Schema of [`Candidates`].
 pub const CANDIDATES_SCHEMA: &str = "sledgehammer.library-candidates/1";
@@ -52,6 +53,8 @@ const COMMON: [&str; 16] = [
 const ROUNDS: usize = 4;
 /// Members whose pointer has to lead to the part.
 const NEARLY_ALL: f64 = 0.9;
+/// A kind walks about when a decimal of it changes in at least this part of its members.
+const MOVES: f64 = 0.02;
 
 /// What could be what. It holds names of the game: keep it private.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -143,6 +146,8 @@ pub struct Known {
     /// For kinds that the program gives no name: the type of the game's list whose places fit,
     /// when only one does.
     shapes: HashMap<usize, usize>,
+    /// The ways of another map of the same build, when there is one.
+    pub again: Option<Vec<Way>>,
 }
 
 /// How a name is compared: without the namespace, in small letters.
@@ -507,9 +512,31 @@ impl Known {
                     why.push(format!("against it: there are only {}", k.members));
                 }
             }
-            if !k.ways.is_empty() {
+            if let Some(moves) = thing.moves.filter(|_| k.members >= 6) {
+                let walks = (k.fields.iter()).any(|f| f.role == Role::Decimal && f.changes > MOVES);
+                score += if walks == moves { 10 } else { -10 };
+                why.push(match (walks, moves) {
+                    (true, true) => "some of them move".into(),
+                    (false, false) => "they stand still".into(),
+                    (true, false) => "against it: some of them move".into(),
+                    (false, true) => "against it: none of them moved".into(),
+                });
+            }
+            let holds = |w: &&Way| match &self.again {
+                Some(again) => again.iter().any(|a| w.is_same(a)),
+                None => true,
+            };
+            if let Some(way) = k.ways.iter().find(holds) {
                 score += 15;
-                why.push(k.ways[0].line());
+                why.push(way.line());
+            } else if !k.ways.is_empty() {
+                score -= 10;
+                why.push(
+                    "against it: the ways to it were gone when the game was mapped again".into(),
+                );
+            }
+            if named + led == 0 && !beside {
+                why.push("no name speaks for it".into());
             }
             let leads = named + led > 0 || beside || (!thing.one && (society || place.is_some()));
             if score > 0 && leads {
@@ -827,16 +854,24 @@ impl Candidates {
                     );
                 }
                 none(&mut out, all.is_empty());
-                let Some(found) = numbers.get(name) else {
+                let Some(found) = numbers.get(name).filter(|n| !n.shown.is_empty()) else {
                     continue;
                 };
                 let _ = writeln!(
                     out,
-                    "       had what the screen showed ({}):",
-                    found.shown.join(", ")
+                    "       had what the screen showed ({}){}:",
+                    found.shown.join(", "),
+                    match found.places.iter().any(|p| p.moved) {
+                        true => "",
+                        false => ". It has to change in the game and be passed again",
+                    }
                 );
                 for spot in found.places.iter().take(TOLD) {
-                    let value = format!("{:?}", spot.value).to_lowercase();
+                    if spot.global.is_some() {
+                        let (answer, hint) = (spot.answer(), spot.hint());
+                        let _ = writeln!(out, "       in the program's own data: {answer}{hint}");
+                        continue;
+                    }
                     let from = spot.from.iter().map(|(thing, path)| {
                         let path = path.iter().map(|o| format!(" > +{o:#x}"));
                         format!("kind {thing}{}", path.collect::<String>())
@@ -844,8 +879,9 @@ impl Candidates {
                     let from = from.collect::<Vec<_>>().join(", or ");
                     let _ = writeln!(
                         out,
-                        "       kind {} at +{:#x}, {value}. From {from}",
-                        spot.kind, spot.offset
+                        "       {} (+{:#x}). From {from}",
+                        spot.answer(),
+                        spot.offset
                     );
                 }
                 if let Some(more) = found.places.len().checked_sub(TOLD + 1) {

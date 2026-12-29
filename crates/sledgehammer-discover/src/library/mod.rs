@@ -72,6 +72,9 @@ pub struct Thing {
     /// There is only one, such as the player.
     #[serde(default)]
     pub one: bool,
+    /// Whether they walk about, as people do and towns do not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moves: Option<bool>,
     /// The ID for the global that leads to it, or to what holds its list.
     pub root: String,
     /// For many: what the framework calls the list, such as `residents`.
@@ -202,6 +205,12 @@ pub struct ValueAnswer {
     /// Bytes from the start of the object, with `kind`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<u32>,
+    /// Or where it is from the start of the program, in hex, for a value that is in no object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global: Option<String>,
+    /// How much the game has for one that mods see, such as 100 for an amount in cents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divide: Option<u32>,
     /// Its type. Needed where the game's list does not tell it.
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub value: Option<ValueType>,
@@ -223,6 +232,14 @@ pub struct FunctionAnswer {
 }
 
 impl Answers {
+    /// Whether a value of this thing is in the program's own data, so that nobody needs a way to
+    /// the thing.
+    #[must_use]
+    pub fn in_program(&self, wanted: &Wanted, thing: &str) -> bool {
+        let mut own = wanted.values.iter().filter(|(_, v)| v.of == thing);
+        own.any(|(id, _)| self.values.get(id).is_some_and(|a| a.global.is_some()))
+    }
+
     /// An empty file for a build.
     #[must_use]
     pub fn new(build: &str) -> Self {
