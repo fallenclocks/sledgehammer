@@ -159,6 +159,8 @@ pub(super) fn size(
     owners: &[(u64, usize, Option<u32>)],
     near: i64,
 ) -> Option<(i64, f64)> {
+    // Of lists that only a zero ends, more turn out to be something else.
+    let share = if near == NEAR { 85 } else { 65 };
     let mut best: Option<(i64, f64)> = None;
     for by in (-near..=near).step_by(4) {
         let mut sizes = BTreeSet::new();
@@ -174,7 +176,7 @@ pub(super) fn size(
                 sizes.insert(size);
             }
         }
-        if all <= 5 || ratios.len() * 100 < all * 85 || sizes.len() <= 5 {
+        if all <= 5 || ratios.len() * 100 < all * share || sizes.len() <= 5 {
             continue;
         }
         ratios.sort_unstable_by(f64::total_cmp);
@@ -735,26 +737,41 @@ impl<'h, 'b> Finder<'h, 'b> {
         by_name: i64,
         owners: &[Owner],
     ) -> Result<Found, String> {
-        let owners: Vec<(Owner, Option<u32>)> = owners
+        let mut owners: Vec<(Owner, Option<u32>)> = owners
             .iter()
             .filter(|o| self.slots.of_type(plus(o.at, by_name)).is_some())
             .map(|o| (*o, self.last(shape, name, o)))
             .collect();
+        // Only a zero ends such a list, so many other things look like a short one.
+        let bare = how == Length::Empty;
         let long = owners.iter().filter(|o| o.0.len >= CLEAR).count();
-        if long * if how == Length::Empty { 5 } else { 3 } < owners.len() {
+        if long * if bare { 5 } else { 3 } < owners.len() {
             return Err(format!("only {long} of {} lists are long", owners.len()));
         }
-        let lasts: Vec<_> = owners
-            .iter()
+        // The short ones are judged by what the long ones show.
+        let lasts: Vec<_> = (owners.iter())
+            .filter(|(o, _)| !bare || o.len >= CLEAR)
             .map(|(o, last)| (o.at, o.len, *last))
             .collect();
         let by_size = match size(self.held(), &lasts, near(how)) {
             Some((by, middle)) if middle <= 3.0 => Some(by),
             // Programs with such lists often keep no size. Then it takes more types to be sure.
-            _ if how == Length::Empty => None,
+            _ if bare => None,
             Some(_) => return Err("the size does not belong to the lists".into()),
             None => return Err("no size fits the lists".into()),
         };
+        if bare {
+            owners.retain(|(o, last)| {
+                let name = self.slots.of_type(plus(o.at, by_name)).unwrap_or_default();
+                // Half an address would leave a lot of room behind the last member.
+                let fits = |size: u32, last: u32| size > last && size - last < 1 << 16;
+                let holds = by_size.is_none_or(|by| {
+                    let size = self.held().half(plus(o.at, by));
+                    size.zip(*last).is_some_and(|(size, last)| fits(size, last))
+                });
+                last.is_some() && holds && (o.len >= CLEAR || name.len() > 2 && !name.contains(' '))
+            });
+        }
         let mut same = 0;
         let mut entries = Vec::new();
         let mut types: BTreeMap<(&str, u32), BTreeMap<u64, Member>> = BTreeMap::new();
