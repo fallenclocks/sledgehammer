@@ -114,11 +114,14 @@ The report has the same schema. `copied_by` is `data`, and there are no parents,
 | Spring engine 106, main menu | 1,421 | 1,406 | 0 | 15 |
 | ROOT 6.36 | 410 | 405 | 0 | 5 |
 | Made-up Windows program, names as text or only as hashes | 1,868 | 1,868 | 0 | 0 |
-@@GAME@@
+| A large commercial game, main menu | 12,452 | 12,429 | 0 | 23 |
 
 The truth comes from the debug information of Spring, from ROOT's own functions, and from the made-up program itself. ROOT lists 755 fields, so 350 were missed.
 
-@@GAMETEXT@@
+The last row is a large commercial game with nearly half of its functions scrambled in the file. Its data was copied once, at the main menu and offline. It keeps names only as hashes, and tells a third of the places only in small functions. Two notes on that row:
+
+- **The rules were improved on this same copy**, so it is no blind test. The first built version told 8,120 places right and 2,205 wrong there.
+- **Most of the answer key comes from the same copy**, read by hand. A check from outside is 2,344 places known from the program file alone: the reader names a member at every one of them. Another 2,746 members were found by name only, without a place. The search took 9 seconds and 0.5 GB of memory.
 
 **Programs without such a list**: OpenTTD, Hedgewars, SuperTuxKart, Warzone 2100, LibreOffice, Chromium and GIMP. The command finds nothing, which is right. The first version did find 58 types in OpenTTD that are none, and a few false ones in ROOT and Spring. The rules against them were made on these three, so they are no test of those rules any more.
 
