@@ -825,14 +825,15 @@ impl<'h, 'b> Finder<'h, 'b> {
         if places * 5 < placed * 3 {
             return Err("many members would share a place".into());
         }
-        // Without a size, nothing else shows that the numbers are places.
+        // Where only a zero ends a list, a size can fit by chance, and little else shows that the
+        // numbers are places.
         let many = || types.values().filter(|m| m.len() > 1);
         let apart = many().filter(|members| {
             let mut seen = HashSet::new();
             let mut places = members.values().filter_map(|m| m.place).filter(|&p| p > 0);
             places.all(|p| seen.insert(p))
         });
-        if by_size.is_none() && apart.count() * 10 < many().count() * 9 {
+        if bare && apart.count() * 10 < many().count() * 9 {
             return Err("too many types have two members at one place".into());
         }
         // Every second name of an enumeration, say, comes with 0, 2 and 4.
@@ -843,7 +844,7 @@ impl<'h, 'b> Finder<'h, 'b> {
             steps.len() < 2
         });
         let steps: Vec<bool> = steps.collect();
-        if by_size.is_none() && steps.iter().filter(|&&even| even).count() * 2 > steps.len() {
+        if bare && steps.iter().filter(|&&even| even).count() * 2 > steps.len() {
             return Err("the numbers only count the names".into());
         }
         let names = || types.values().flat_map(|m| m.values().map(|m| &m.name));
@@ -1017,7 +1018,7 @@ impl<'h, 'b> Finder<'h, 'b> {
         let mut found = Vec::new();
         for (&shape, result) in shapes.iter().zip(results) {
             match result {
-                Ok(lists) if lists.layout.type_size == 0 && is_part(shape) => {
+                Ok(lists) if lists.layout.is_weak() && is_part(shape) => {
                     tell(format!("{shape:?} left out: a part of other lists"));
                 }
                 Ok(lists) => found.push(lists),

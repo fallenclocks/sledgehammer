@@ -551,3 +551,27 @@ fn hashes_with_other_numbers_beside_them_are_no_types() {
         assert_eq!(m.find(None).len(), 0);
     }
 }
+
+#[test]
+fn a_small_weak_list_does_not_hide_the_real_one() {
+    let mut m = Memory::new();
+    let truth = plain_truth(&mut m);
+    // Tables of texts with numbers, of a library that is part of the game.
+    for t in 0..40 {
+        let rows = m.room(6 * 32);
+        for i in 0..5 {
+            let name = m.text(&format!("option{i}Of{t}"));
+            m.put(rows + i * 32, name);
+            let number = [0, 4, 8, 20, 24][i as usize];
+            m.put_half(rows + i * 32 + 16, number);
+        }
+        let owner = m.room(64);
+        let name = m.text(&format!("Library{t}"));
+        m.put(owner + 8, name);
+        m.put(owner + 40, rows);
+    }
+    only_hashes(&mut m, &truth, true);
+    let found = m.find(None);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].types.len(), TYPES);
+}

@@ -43,6 +43,13 @@ pub struct Layout {
     pub kind: Option<(i64, i64)>,
 }
 
+impl Layout {
+    /// Whether only an empty entry tells where a list ends. Many other things look like that.
+    fn is_weak(&self) -> bool {
+        self.length == "Empty"
+    }
+}
+
 /// One member.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
@@ -95,7 +102,7 @@ pub struct Program<'b> {
 /// are read from there, as far as it holds the function in the open. `tell` gets a line for every
 /// step, with counts and no names.
 ///
-/// When no list has names and sizes, lists that keep hashes in their place are looked for, unless `words`
+/// When there is no list with names, or only one whose end is told by an empty entry, lists that keep hashes in their place are looked for, unless `words`
 /// is `None`: this takes several times as long. `words` are further texts that such a hash can
 /// stand for. A name that stays unknown is given as `#` and
 /// its hash, which is the same in every version of the program.
@@ -110,10 +117,13 @@ pub fn find(
     tell("names and pointers marked".into());
     let found = find::Finder::new(slots, program).find(tell);
     match words {
-        // A list without a size is a weaker find, and must not hide a better one.
-        Some(words) if found.iter().all(|f| f.layout.type_size == 0) => {
-            let hashed = hashed::Hashed::new(held).find(words, tell);
-            hashed.into_iter().chain(found).collect()
+        // A weak find must not hide a better one, and the smaller of the two is mostly a mistake.
+        Some(words) if found.iter().all(|f| f.layout.is_weak()) => {
+            let good = found.iter().map(|f| f.good).max().unwrap_or(0);
+            match hashed::Hashed::new(held).find(words, tell) {
+                Some(hashed) if hashed.good > good => vec![hashed],
+                _ => found,
+            }
         }
         _ => found,
     }
