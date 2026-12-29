@@ -83,9 +83,18 @@ Start the game, wait for the main menu, and run it. Nobody has to play. The game
 | Option | Meaning |
 | --- | --- |
 | `--counts` | Print how much was found and no name, for a report that others may see |
+| `--names <words.txt>` | More texts that a [hash](#lists-that-keep-only-hashes) can stand for, one in each line |
 | `--find`, `--out`, `--json` | As above. `--copy` and `--address` do not go with it |
 
-**What it does to the game.** The [safety gate](ARCHITECTURE.md) decides first, as for everything that touches a game. Then the game is opened for reading, its data is copied into the tool's own memory once, and the tool lets go of it. The game keeps running. Memory that can be run is left out. The game is not paused or changed, nothing is loaded into it, and no memory is written to disk. When Windows or the game refuses, the command stops and tries nothing else. The copy needs as much free memory as the game has data, and a third more. **Forza Horizon games are always refused**, because they are played online and a ban would be the price.
+With a program file in place of `--process`, the command looks only at lists that stand ready in the file. No game runs, any system will do, and it takes seconds:
+
+```powershell
+cargo run --release -p sledgehammer-discover -- types Game.exe --data-only --counts
+```
+
+Try this first. Most engines put their list together when they start, so often only the running game has it.
+
+**What it does to the game.** The [safety gate](ARCHITECTURE.md) decides first, as for everything that touches a game. Then the game is opened for reading, its data is copied into the tool's own memory once, and the tool lets go of it. The game keeps running. Code is left out. Some protected games let everything in their program be run once it is loaded, and there the table of sections in the program file tells code from data. The game is not paused or changed, nothing is loaded into it, and no memory is written to disk. When Windows or the game refuses, the command stops and tries nothing else. The copy needs as much free memory as the game has data, and a third more. **Forza Horizon games are always refused**, because they are played online and a ban would be the price.
 
 ### What comes out of the data
 
@@ -96,39 +105,53 @@ The report has the same schema. `copied_by` is `data`, and there are no parents,
 - A field without `offset` is on the list, and its place is not known.
 - `at` is there when the list did not hold the place and a small function in the program file told it.
 - A field without a `name` is one whose hash has no text in the program.
+- A name such as `#1A2B3C4D` is a hash, in a list that keeps nothing else.
+
+### Lists that keep only hashes
+
+Some games ship without the names and keep a hash of each. The list is as useful as before, only the names are missing: a hash stays the same after an update, so what was learned about a field can be carried to the next version. The command finds such a list by everything else about it, and then tries common functions (FNV-1 and FNV-1a, Jenkins one at a time, CRC-32, djb2, sdbm and MurmurHash3, each also in lower case) on every text in the program. The one that explains far more hashes than the others is the right one.
+
+A hash of 32 bits is short, so now and then a wrong text fits by accident. The command says how many of its names that is likely to be. Check a name that matters. `--names` helps when names are known from elsewhere, such as scripts, tools or the texts of another version of the game.
+
+A running game also tells the sizes, which often stand only in memory.
 
 ### How the data is read
 
 1. **Names.** Every word in memory that points to a short text, or that is the 64-bit FNV-1a hash of a text in the program.
 2. **Lists.** Names at equal distances, pointers to records with a name at the same place, or pairs of a name and a pointer to a record.
 3. **Places.** The number beside the names that rises from entry to entry by different steps. In a list that is in the order of its names, the numbers have to differ and rise once they are sorted.
-4. **Owners.** Something points to each list and knows where it ends or how long it is. How it does so is learned from the long lists and then finds the short ones.
+4. **Owners.** Something points to each list and knows where it ends or how long it is, or the list ends with an empty entry. How it does so is learned from the long lists and then finds the short ones.
 5. **Types.** The name and the size stand near the owner, or near a record that leads to it. The size is the number that is never smaller than the last place and stays close to it. When other records lead to the same owner, the right one is the one that it points back to.
 6. **Places in functions.** Some engines ask a small function for a member and leave the place out. When that function only returns a member, and stands in the program file in the open, its one instruction tells the place.
-7. **Refusals.** A way to read the lists is left out when the sizes do not look like sizes, when many members would share a place, or when the same few names stand everywhere.
+7. **Refusals.** A way to read the lists is left out when the sizes do not look like sizes, when many members would share a place, when the same few names stand everywhere, or when the numbers only count, as in an enumeration.
+
+For lists with nothing but hashes, the places come first: four or more records, or a list with a second one of places beside it, where the places rise. Then the hashes have to spread evenly over all numbers in each of their bytes, some member hashes have to come back in other types, and nearly every type needs a hash of its own near the pointer to its list. Only then are short lists read too.
 
 ### Measured on data
 
 | Program | Fields with a place | Right | Wrong | No answer key |
 | --- | ---: | ---: | ---: | ---: |
 | Spring engine 106, main menu | 1,421 | 1,406 | 0 | 15 |
-| ROOT 6.36 | 410 | 405 | 0 | 5 |
+| ROOT 6.36 | 435 | 431 | 0 | 4 |
+| CPython 3.12 | 270 | 252 | 0 | 18 |
+| FFmpeg 6.1 (its options) | 3,286 | 3,237 | 0 | 49 |
 | Made-up Windows program, names as text or only as hashes | 1,868 | 1,868 | 0 | 0 |
 | A large commercial game, main menu | 12,452 | 12,429 | 0 | 23 |
 
-The truth comes from the debug information of Spring, from ROOT's own functions, and from the made-up program itself. ROOT lists 755 fields, so 350 were missed.
+The truth comes from the debug information of Spring, from ROOT's own functions, and from the made-up program itself. ROOT lists 755 fields, so 324 were missed. For CPython and FFmpeg it comes from reading their documented tables, which hold 319 and 16,581 entries; FFmpeg's include many tables of other kinds. Two of CPython's 96 types and one of FFmpeg's 352 are no types at all. On both programs, the version before gave nothing. Its rules for lists with an empty entry at the end were made on them, so they are no blind test.
 
 The last row is a large commercial game with nearly half of its functions scrambled in the file. Its data was copied once, at the main menu and offline. It keeps names only as hashes, and tells a third of the places only in small functions. Two notes on that row:
 
 - **The rules were improved on this same copy**, so it is no blind test. The first built version told 8,120 places right and 2,205 wrong there.
 - **Most of the answer key comes from the same copy**, read by hand. A check from outside is 2,344 places known from the program file alone: the reader names a member at every one of them. Another 2,746 members were found by name only, without a place. The search took 9 seconds and 0.5 GB of memory.
 
-**Programs without such a list**: OpenTTD, Hedgewars, SuperTuxKart, Warzone 2100, LibreOffice, Chromium and GIMP. The command finds nothing, which is right. (GIMP was tried with an earlier version only.) The first version did find 58 types in OpenTTD that are none, and a few false ones in ROOT and Spring. The rules against them were made on these three, so they are no test of those rules any more.
+**Programs without such a list**: OpenTTD, Hedgewars, SuperTuxKart, Warzone 2100, LibreOffice, Chromium and GIMP. The command finds nothing, which is right. (Warzone 2100 and Chromium were tried with an earlier version only.) The first version did find 58 types in OpenTTD that are none, and a few false ones in ROOT and Spring. The rules against them were made on these three, so they are no test of those rules any more.
 
 ### Limits of reading the data
 
 - **No list, no names.** The game may not keep one, or build it only when something needs it.
-- **Other hashes.** Only 64-bit FNV-1a is known, and names are only found when their text stands in the program.
+- **Other hashes.** A function that is not in the list above, or one that starts from a secret number, leaves every name as its hash.
+- **Only hashes, and few types.** Without any name, a list has to have at least 30 types and 150 members.
 - **Lists of fewer than four members** are found only when the game has longer ones as well.
 - **A game that is scrambled as a whole** has no open functions in its file, so places that only functions tell stay unknown. [The recorder's snapshot](SNAPSHOT.md) reads the same list from inside the game and sees the functions that the game has restored by then.
 - **The game goes on** while its data is copied. A list that is being built at that moment can be read half.

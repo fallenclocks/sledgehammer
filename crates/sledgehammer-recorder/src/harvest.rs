@@ -463,7 +463,7 @@ pub fn read_own_data(sha: &str) -> (DataLook, Option<FrozenTypes>) {
             megabytes = data.parts.iter().map(|p| p.bytes.len() as u64).sum::<u64>() >> 20;
             let (base, copy, _) = copy_main_module_with_holes()?;
             let image = PeImage::from_mapped(&copy, base).map_err(|e| e.to_string())?;
-            let list = member_lists::read(&data, &image, &[], sha, &|_| {});
+            let list = member_lists::read(&data, &image, None, sha, &|_| {});
             list.ok_or_else(|| "no list of types found in the game's data".to_owned())
         });
     let millis = started.elapsed().as_millis() as u64;

@@ -95,23 +95,24 @@ pub struct Program<'b> {
 /// are read from there, as far as it holds the function in the open. `tell` gets a line for every
 /// step, with counts and no names.
 ///
-/// When nothing has a name, lists that keep hashes in their place are looked for. `words` are
-/// further texts that such a hash can stand for. A name that stays unknown is given as `#` and
+/// When nothing has a name, lists that keep hashes in their place are looked for, unless `words`
+/// is `None`: this takes several times as long. `words` are further texts that such a hash can
+/// stand for. A name that stays unknown is given as `#` and
 /// its hash, which is the same in every version of the program.
 #[must_use]
 pub fn find(
     held: &Held<'_>,
     program: Option<Program<'_>>,
-    words: &[String],
+    words: Option<&[String]>,
     tell: &dyn Fn(String),
 ) -> Vec<Found> {
     let slots = slots::Slots::new(held);
     tell("names and pointers marked".into());
     let found = find::Finder::new(slots, program).find(tell);
-    if found.is_empty() {
-        return hashed::Hashed::new(held).find(words, tell);
+    match words {
+        Some(words) if found.is_empty() => hashed::Hashed::new(held).find(words, tell),
+        _ => found,
     }
-    found
 }
 
 /// Finds the lists that stand ready in the program file itself, so no game has to run. What the
@@ -119,7 +120,7 @@ pub fn find(
 #[must_use]
 pub fn read_file(
     image: &PeImage<'_>,
-    words: &[String],
+    words: Option<&[String]>,
     build: &str,
     tell: &dyn Fn(String),
 ) -> Option<crate::frozen_types::FrozenTypes> {
@@ -145,7 +146,7 @@ pub fn read_file(
 pub fn read(
     data: &sledgehammer_emu::process::GameData,
     image: &PeImage<'_>,
-    words: &[String],
+    words: Option<&[String]>,
     build: &str,
     tell: &dyn Fn(String),
 ) -> Option<crate::frozen_types::FrozenTypes> {

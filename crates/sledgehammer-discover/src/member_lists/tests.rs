@@ -111,7 +111,7 @@ impl Memory {
                 program: true,
             },
         ]);
-        find(&held, program, &[], &|_| {})
+        find(&held, program, Some(&[]), &|_| {})
     }
 }
 

@@ -187,8 +187,9 @@ fn read_data_of_file(program: &Path, request: &Request) -> Result<ExitCode, Stri
     let tell = |line: String| eprintln!("{:6.1} s  {line}", start.elapsed().as_secs_f32());
     let file = std::fs::read(program).map_err(|e| format!("{}: {e}", program.display()))?;
     let image = PeImage::from_file_bytes(&file).map_err(|e| e.to_string())?;
-    let report = member_lists::read_file(&image, &words(request)?, &file_sha256(&file), &tell)
-        .ok_or("no list of types stands ready in this program; look in the running game")?;
+    let report =
+        member_lists::read_file(&image, Some(&words(request)?), &file_sha256(&file), &tell)
+            .ok_or("no list of types stands ready in this program; look in the running game")?;
     show_data(&report, request)
 }
 
@@ -243,7 +244,7 @@ fn read_data(request: &Request) -> Result<ExitCode, String> {
     let file = std::fs::read(&data.exe).map_err(|e| format!("reading the program file: {e}"))?;
     let image = PeImage::from_file_bytes(&file).map_err(|e| e.to_string())?;
     let words = words(request)?;
-    let report = member_lists::read(&data, &image, &words, &file_sha256(&file), &tell)
+    let report = member_lists::read(&data, &image, Some(&words), &file_sha256(&file), &tell)
         .ok_or("no list of types found in this game's data")?;
     show_data(&report, request)
 }
