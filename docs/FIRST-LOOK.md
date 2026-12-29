@@ -50,6 +50,8 @@ Each step says what was found that speaks for it, and gives the command. An anti
 
 When the code is packed or encrypted on disk, the first step says to leave it alone, and no step reads it from the running game. When only a part of it is, the first step says how much, the steps that read files stay, and the same steps in the running game are left out. In both cases the list of types can still be read [from the game's data alone](GAME-TYPES.md#from-the-games-data-alone).
 
+To go on from here to a framework's table of IDs, use [`library`](LIBRARY.md). It takes the same folder and runs these steps by itself.
+
 ## Limits
 
 - **"None found" is no proof.** The files do not show it, and the running game can still have it.

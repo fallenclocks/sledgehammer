@@ -329,6 +329,18 @@ impl Kinds {
         kinds
     }
 
+    /// Bytes from `address` to the next thing that something points at, at most `most`. What
+    /// the thing itself points at in itself is a part of it.
+    pub(super) fn room(&self, moment: &Moment<'_>, address: u64, most: usize) -> usize {
+        let places: Vec<u64> = (0..most as u64 / 8).map(|i| address + i * 8).collect();
+        let words = moment.words_at(&places);
+        let of_its_own = |to: u64| words[..(to / 8) as usize].contains(&(address + to));
+        let next = self.targets.behind(address, most as u64);
+        next.into_iter()
+            .find(|&to| !of_its_own(to))
+            .map_or(most, |to| to as usize)
+    }
+
     /// Where the list at `at` ends, when something else follows it. A list keeps room to
     /// grow, and what an older list left there can look like more of it. But the game points at
     /// the end of its list.
@@ -365,6 +377,14 @@ impl Kinds {
             return Some(self.classed[i].1 as usize);
         }
         self.others.get(&address).map(|&k| k as usize)
+    }
+
+    /// The object with a table that `address` is in, and its kind.
+    pub(super) fn around(&self, address: u64) -> Option<(u64, usize)> {
+        let i = self.classed.partition_point(|c| c.0 <= address);
+        let (start, k) = self.classed[i.checked_sub(1)?];
+        let size = self.kinds[k as usize].size.max(8) as u64;
+        (address - start < size).then_some((start, k as usize))
     }
 
     /// Adds the classes with that many objects. `objects` has the table of each, its

@@ -1,0 +1,802 @@
+//! CLI handler for `sledgehammer-discover library`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
+
+use sledgehammer_discover::first_look::{look, user_folders, Options};
+use sledgehammer_discover::frozen_types::{FrozenTypes, FROZEN_TYPES_SCHEMA};
+use sledgehammer_discover::library::ids::{make, Made, Sources};
+use sledgehammer_discover::library::join::{Known, NamedFunction};
+use sledgehammer_discover::library::numbers::same;
+use sledgehammer_discover::library::state::{
+    report, Do, Now, Outcome, State, NAMES_IN_DATA, STATE_SCHEMA, TYPES_IN_MEMORY, WORLD,
+    WORLD_AGAIN,
+};
+use sledgehammer_discover::library::{Answers, Wanted};
+use sledgehammer_discover::living::map::{Map, LIVING_WORLD_SCHEMA};
+use sledgehammer_discover::naming::file_sha256;
+use sledgehammer_discover::program_types;
+use sledgehammer_index::classes::Classes;
+use sledgehammer_index::{self_names, type_list};
+use sledgehammer_scan::{CodeState, PeImage};
+
+use super::{pack_cli, write_pretty_json_atomic};
+
+const LIBRARY_USAGE: &str = "\
+Usage: sledgehammer-discover library <game folder> --want <wanted.json> [options]
+
+From an install folder to a table of IDs. Run it again and again: each time it does every
+step that it can do now, writes down what came of it, and says what comes next. That is
+something in the game, such as loading a save, or a decision about what a value means.
+
+It starts no game and changes nothing in it. The framework's list of wanted IDs says what to
+look for. Everything is written to a private folder:
+
+  candidates.md   what each wanted thing could be, best first (names of the game: private)
+  answers.json    your decisions, with the reason for each (sledgehammer.library-answers/1)
+  ids.json        the IDs, for the framework's table
+  report.md       how far each ID can be trusted, and what is missing. No names of the game
+
+Options:
+  --want <wanted.json>  What the framework wants (sledgehammer.wanted/1)
+  --work <folder>       Where to write (default .sledgehammer-local/library/<program>-<build>)
+  --exe <path>          The main program, when the choice is not clear
+  --pack <pack.json>    An engine pack besides those that Sledgehammer ships (repeatable)
+  --loaded              The game runs, a save is loaded, and time runs
+  --pid <N>             The game's process, when several have its name
+  --shown <id=number>   What the game's screen shows for an ID right now (repeatable). The
+                        number is compared with what the game has at that place
+  --copy <how>          How to read a game with readable code: auto, clone or pause, and for the
+                        world also live. See `living-world --help`
+  --again <step>        Do a step again, such as world
+  --types <list.json>   Take in a list of types that `types` wrote (repeatable)
+  --world <map.json>    Take in a map that `living-world` wrote
+  --json                Print what comes next as JSON (sledgehammer.library-next/1)";
+
+/// Minutes for a step that reads names from the running game, and for one that maps its world.
+const LONGEST: [u64; 2] = [10, 40];
+/// What a refusal to look at a game says.
+const REFUSALS: [&str; 2] = ["safety gate refused", "played online"];
+
+struct Request {
+    folder: PathBuf,
+    want: PathBuf,
+    work: Option<PathBuf>,
+    options: Options,
+    loaded: bool,
+    pid: Option<u32>,
+    shown: Vec<(String, String)>,
+    again: Vec<String>,
+    types: Vec<PathBuf>,
+    world: Option<PathBuf>,
+    copy: Option<String>,
+    json: bool,
+}
+
+fn parse(args: &[String]) -> Result<Request, String> {
+    let (mut folder, mut want) = (None, None);
+    let mut request = Request {
+        folder: PathBuf::new(),
+        want: PathBuf::new(),
+        work: None,
+        options: Options {
+            exe: None,
+            save: None,
+            user_folders: user_folders(),
+            packs: Vec::new(),
+            time: Duration::from_secs(300),
+        },
+        loaded: false,
+        pid: None,
+        shown: Vec::new(),
+        again: Vec::new(),
+        types: Vec::new(),
+        world: None,
+        copy: None,
+        json: false,
+    };
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or(format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--json" => request.json = true,
+            "--loaded" => request.loaded = true,
+            "--want" => want = Some(PathBuf::from(value()?)),
+            "--work" => request.work = Some(value()?.into()),
+            "--exe" => request.options.exe = Some(value()?.into()),
+            "--pack" => request.options.packs.push(pack_cli::load(value()?)?),
+            "--pid" => {
+                let pid = value()?.parse().map_err(|_| "--pid needs a number")?;
+                request.pid = Some(pid);
+            }
+            "--shown" => {
+                let shown = value()?
+                    .split_once('=')
+                    .ok_or("--shown needs <id>=<number>")?;
+                let number: f64 =
+                    (shown.1.parse()).map_err(|_| "--shown needs a number behind the =")?;
+                if !number.is_finite() {
+                    return Err("--shown needs a number behind the =".into());
+                }
+                request.shown.push((shown.0.into(), shown.1.into()));
+            }
+            "--again" => request.again.push(value()?.clone()),
+            "--types" => request.types.push(value()?.into()),
+            "--copy" => {
+                let how = value()?;
+                if !["auto", "clone", "pause", "live"].contains(&how.as_str()) {
+                    return Err("--copy is auto, clone, pause or live".into());
+                }
+                request.copy = Some(how.clone());
+            }
+            "--world" => request.world = Some(value()?.into()),
+            flag if flag.starts_with("--") => return Err(format!("unknown option '{flag}'")),
+            path if folder.is_none() => folder = Some(PathBuf::from(path)),
+            other => return Err(format!("one game folder at a time, not also '{other}'")),
+        }
+    }
+    request.folder = folder.ok_or("it needs the folder of a game")?;
+    request.want = want.ok_or("it needs --want, the framework's list of wanted IDs")?;
+    Ok(request)
+}
+
+pub(crate) fn run_library(args: &[String]) -> Result<ExitCode, String> {
+    if args.is_empty() || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        println!("{LIBRARY_USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    parse(args)
+        .and_then(run)
+        .map_err(|e| format!("library: {e}"))
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // PowerShell puts a mark in front of a text file.
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    serde_json::from_slice(bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn write_json<T: serde::Serialize>(path: &Path, what: &T) -> Result<(), String> {
+    write_pretty_json_atomic(&path.to_string_lossy(), what)
+}
+
+fn write_text(path: &Path, text: &str) -> Result<(), String> {
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The folder of one build, and what is known in it.
+struct Work {
+    folder: PathBuf,
+    state: State,
+}
+
+impl Work {
+    fn file(&self, name: &str) -> PathBuf {
+        self.folder.join(name)
+    }
+
+    fn keep(&self) -> Result<(), String> {
+        write_json(&self.file("state.json"), &self.state)
+    }
+
+    /// Runs a step here and writes down what came of it.
+    fn step(
+        &mut self,
+        name: &'static str,
+        job: impl FnOnce(&Self) -> Result<(bool, String), String>,
+    ) -> Result<(), String> {
+        eprintln!("{name} ...");
+        let start = Instant::now();
+        let ended = job(self);
+        let seconds = start.elapsed().as_secs_f32();
+        let (outcome, note) = match ended {
+            Ok((true, note)) => (Outcome::Found, note),
+            Ok((false, note)) => (Outcome::Nothing, note),
+            Err(why) => (Outcome::Failed, why),
+        };
+        eprintln!("{name}: {note} ({seconds:.0} s)");
+        self.state.ended(name, outcome, note, seconds);
+        self.keep()
+    }
+}
+
+fn run(request: Request) -> Result<ExitCode, String> {
+    let wanted: Wanted = read_json(&request.want)?;
+    wanted.check()?;
+    let mut work = open(&request)?;
+    for step in &request.again {
+        let known = work.state.steps.remove(step);
+        known.ok_or(format!("no step '{step}' was done"))?;
+        if step == WORLD {
+            // Everything that counts the kinds of the old map is void.
+            work.state.steps.remove(WORLD_AGAIN);
+            work.state.starts.clear();
+        }
+    }
+    let exe =
+        std::fs::read(&work.state.exe).map_err(|e| format!("{}: {e}", work.state.exe.display()))?;
+    if file_sha256(&exe) != work.state.build {
+        return Err("the program file changed while this ran. Run it again".into());
+    }
+    let image = PeImage::from_file_bytes(&exe).map_err(|e| e.to_string())?;
+    from_files(&mut work, &image)?;
+    take_in(&mut work, &request)?;
+
+    let answers_file = work.file("answers.json");
+    if !answers_file.exists() {
+        write_json(&answers_file, &Answers::new(&work.state.build))?;
+    }
+    let answers: Answers = read_json(&answers_file)?;
+    answers.check(&wanted, &work.state.build)?;
+
+    let pid = match request.pid {
+        Some(pid) => Some(pid),
+        None => running(&work.state.exe)?,
+    };
+    let now = Now {
+        pid,
+        loaded: request.loaded,
+    };
+    if request.loaded && pid.is_none() {
+        return Err("--loaded was given, and the game does not run".into());
+    }
+    let mut made;
+    let next = loop {
+        let known = known(&work)?;
+        made = put_together(&work, &wanted, &answers, &known, &image)?;
+        let next = work.state.next(&wanted, &answers, &made, now);
+        let Do::Run(step) = next.what else { break next };
+        with_game(
+            &mut work,
+            step,
+            &wanted,
+            pid.ok_or("the game does not run")?,
+            request.copy.as_deref(),
+        )?;
+    };
+    if !request.shown.is_empty() {
+        let seen = known(&work)?;
+        compare(
+            &mut work,
+            &made,
+            &seen,
+            (&wanted, &answers),
+            &request.shown,
+            pid,
+        )?;
+        let known = known(&work)?;
+        made = put_together(&work, &wanted, &answers, &known, &image)?;
+    }
+    let next = if request.shown.is_empty() {
+        next
+    } else {
+        work.state.next(&wanted, &answers, &made, now)
+    };
+    let known = known(&work)?;
+    let candidates = known.candidates(&wanted, &answers, &work.state.build);
+    write_json(&work.file("candidates.json"), &candidates)?;
+    write_text(
+        &work.file("candidates.md"),
+        &candidates.page(&wanted, &work.state.numbers),
+    )?;
+    write_json(&work.file("ids.json"), &made.table)?;
+    write_json(&work.file("proofs.json"), &made.proofs)?;
+    let page = report(&work.state, &wanted, &made);
+    write_text(&work.file("report.md"), &page)?;
+    if request.json {
+        super::print(&serde_json::json!({
+            "schema": "sledgehammer.library-next/1",
+            "next": next,
+            "work": work.folder,
+            "ids": made.proofs.len(),
+            "types": known.types(),
+            "steps": work.state.steps,
+        }))?;
+    } else {
+        let short = page.lines().take_while(|l| !l.starts_with("## "));
+        println!("{}", short.collect::<Vec<_>>().join("\n").trim_end());
+        println!("\nNext: {}", next.text);
+        for name in &next.about {
+            println!("  {name}");
+        }
+        for trouble in &next.trouble {
+            println!("\n{trouble}");
+        }
+        println!("\nFiles: {}", work.folder.display());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Finds the folder for this build of the game. The first time, the game's files are looked at.
+fn open(request: &Request) -> Result<Work, String> {
+    let root = std::fs::canonicalize(&request.folder)
+        .map_err(|e| format!("{}: {e}", request.folder.display()))?;
+    if let Some(folder) = &request.work {
+        let file = folder.join("state.json");
+        if file.exists() {
+            let state: State = read_json(&file)?;
+            if state.schema != STATE_SCHEMA {
+                return Err(format!("{}: not a {STATE_SCHEMA} file", file.display()));
+            }
+            if state.folder != root {
+                return Err("--work is the folder of another game".into());
+            }
+            let bytes = std::fs::read(&state.exe).map_err(|e| e.to_string())?;
+            if file_sha256(&bytes) != state.build {
+                return Err(
+                    "the game was updated since. Use another --work for the new version, and \
+                     carry the names over with `living-world carry`"
+                        .into(),
+                );
+            }
+            return Ok(Work {
+                folder: folder.clone(),
+                state,
+            });
+        }
+    }
+    let start = Instant::now();
+    let found = look(&root, &request.options, &|line| eprintln!("  {line}"))?;
+    if !found.anti_cheat.is_empty() {
+        return Err(
+            "there is an anti-cheat in the game's folder. Stop here and find out about it with \
+             the person who asked, before anything looks at the running game"
+                .into(),
+        );
+    }
+    let exe = root.join(&found.main);
+    let bytes = std::fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    let build = file_sha256(&bytes);
+    let folder = request.work.clone().unwrap_or_else(|| {
+        let name = exe.file_stem().unwrap_or_default().to_string_lossy();
+        let name = format!("{name}-{}", &build[..12]);
+        Path::new(".sledgehammer-local").join("library").join(name)
+    });
+    if folder.join("state.json").exists() && request.work.is_none() {
+        let state: State = read_json(&folder.join("state.json"))?;
+        if state.folder == root && state.build == build {
+            return Ok(Work { folder, state });
+        }
+    }
+    std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let home = found.home_module();
+    let image = PeImage::from_file_bytes(&bytes).map_err(|e| e.to_string())?;
+    let mut work = Work {
+        folder,
+        state: State {
+            schema: STATE_SCHEMA.into(),
+            folder: root,
+            exe,
+            build,
+            scrambled: matches!(image.code_state(), CodeState::Unreadable { .. }),
+            live_refused: found.live_refused.clone(),
+            ..State::default()
+        },
+    };
+    write_json(&work.file("first-look.json"), &found)?;
+    let code = home.map_or("not found".into(), |m| {
+        format!("{:?}", m.code).to_lowercase()
+    });
+    let elsewhere = if found.home == found.main {
+        ""
+    } else {
+        ". The code is in a library, which this tool does not make IDs for yet"
+    };
+    let note = format!("code {code}{elsewhere}");
+    let seconds = start.elapsed().as_secs_f32();
+    work.state
+        .ended("first-look", Outcome::Found, note, seconds);
+    work.keep()?;
+    Ok(work)
+}
+
+/// The steps that read files only.
+fn from_files(work: &mut Work, image: &PeImage<'_>) -> Result<(), String> {
+    if !work.state.is_over("types-in-file") {
+        work.step("types-in-file", |work| {
+            let found = type_list::read(image, &|_| {});
+            let report = program_types::report(&work.state.build, found);
+            let fields: usize = report.types.iter().map(|t| t.fields.len()).sum();
+            write_json(&work.file("types-file.json"), &report)?;
+            let types = report.types.len();
+            Ok((
+                fields > 0 || !report.functions.is_empty(),
+                format!(
+                    "{types} types with {fields} fields, {} functions",
+                    report.functions.len()
+                ),
+            ))
+        })?;
+    }
+    if !work.state.scrambled && !work.state.is_over("own-names") {
+        work.step("own-names", |work| {
+            let report = self_names::learn(image, &work.state.build);
+            write_json(&work.file("own-names.json"), &report)?;
+            let names = report.records().count();
+            Ok((names > 0, format!("{names} functions say their own name")))
+        })?;
+    }
+    Ok(())
+}
+
+/// Takes in reports that were made by hand.
+fn take_in(work: &mut Work, request: &Request) -> Result<(), String> {
+    for (i, path) in request.types.iter().enumerate() {
+        let report: FrozenTypes = read_json(path)?;
+        if report.schema != FROZEN_TYPES_SCHEMA || report.build != work.state.build {
+            return Err(format!(
+                "{}: no list of types of this build",
+                path.display()
+            ));
+        }
+        let to = if i == 0 {
+            "types-memory.json".into()
+        } else {
+            format!("types-memory-{i}.json")
+        };
+        write_json(&work.file(&to), &report)?;
+        let note = format!("{} types, taken in", report.types.len());
+        work.state.ended(TYPES_IN_MEMORY, Outcome::Found, note, 0.0);
+    }
+    if let Some(path) = &request.world {
+        let map = read_map(path, &work.state.build)?;
+        let first = !work.state.found(WORLD);
+        let (step, to) = if first {
+            (WORLD, "world-1.json")
+        } else {
+            (WORLD_AGAIN, "world-2.json")
+        };
+        write_compact(&work.file(to), &map)?;
+        let note = format!("{} kinds, taken in", map.kinds.len());
+        work.state.ended(step, Outcome::Found, note, 0.0);
+    }
+    work.keep()
+}
+
+fn write_compact<T: serde::Serialize>(path: &Path, what: &T) -> Result<(), String> {
+    let text = serde_json::to_string(what).map_err(|e| e.to_string())?;
+    write_text(path, &text)
+}
+
+fn read_map(path: &Path, build: &str) -> Result<Map, String> {
+    let map: Map = read_json(path)?;
+    if map.schema != LIVING_WORLD_SCHEMA || map.build != build {
+        return Err(format!("{}: no map of this build", path.display()));
+    }
+    map.check()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(map)
+}
+
+/// Everything that the files in the folder tell.
+fn known(work: &Work) -> Result<Known, String> {
+    let mut reports: Vec<FrozenTypes> = Vec::new();
+    // What the running game says goes first: it knows more places.
+    let mut files: Vec<PathBuf> =
+        vec![work.file("types-memory.json"), work.file("names-data.json")];
+    files.extend((1..9).map(|i| work.file(&format!("types-memory-{i}.json"))));
+    files.push(work.file("types-file.json"));
+    for path in files.iter().filter(|p| p.exists()) {
+        reports.push(read_json(path)?);
+    }
+    let map = match work.state.found(WORLD) {
+        true => Some(read_map(&work.file("world-1.json"), &work.state.build)?),
+        false => None,
+    };
+    let mut known = Known::new(reports, map);
+    let own = work.file("own-names.json");
+    if own.exists() {
+        let report: self_names::Report = read_json(&own)?;
+        known
+            .functions
+            .extend(report.records().map(|r| NamedFunction {
+                name: r.name,
+                rva: r.rva.0,
+                from: "its own logs",
+            }));
+    }
+    Ok(known)
+}
+
+fn put_together(
+    work: &Work,
+    wanted: &Wanted,
+    answers: &Answers,
+    known: &Known,
+    image: &PeImage<'_>,
+) -> Result<Made, String> {
+    let other = match work.state.found(WORLD_AGAIN) {
+        true => vec![read_map(&work.file("world-2.json"), &work.state.build)?],
+        false => Vec::new(),
+    };
+    let readable = !work.state.scrambled;
+    // Working out the classes takes a while, and only fields with an answer need them.
+    let needs = readable && !(answers.things.is_empty() && answers.values.is_empty());
+    let classes = if needs {
+        Classes::find(image).ok()
+    } else {
+        None
+    };
+    Ok(make(Sources {
+        wanted,
+        answers,
+        known,
+        image,
+        classes: classes.as_ref(),
+        readable,
+        other_starts: &other,
+        on_screen: &work.state.on_screen,
+        numbers: &work.state.numbers,
+    }))
+}
+
+/// Runs a step that reads the running game, as a program of its own: whatever goes wrong
+/// there, what was found so far stays.
+fn with_game(
+    work: &mut Work,
+    step: &'static str,
+    wanted: &Wanted,
+    pid: u32,
+    copy: Option<&str>,
+) -> Result<(), String> {
+    let data_only = step == NAMES_IN_DATA || work.state.scrambled;
+    let names = matches!(step, NAMES_IN_DATA | TYPES_IN_MEMORY);
+    let mut args = vec![if names { "types" } else { "living-world" }.to_owned()];
+    args.extend(["--pid".to_owned(), pid.to_string()]);
+    if !names {
+        // The player and other single things are kept only when somebody asks for them.
+        let words = wanted.things.values().flat_map(|t| &t.words);
+        for word in words.filter(|w| !w.contains(' ')) {
+            args.extend(["--about".to_owned(), word.clone()]);
+        }
+    }
+    if data_only {
+        args.push("--data-only".into());
+    } else if let Some(copy) = copy.filter(|c| !names || *c != "live") {
+        args.extend(["--copy".to_owned(), copy.to_owned()]);
+    }
+    let to = work.file(match step {
+        NAMES_IN_DATA => "names-data.json",
+        TYPES_IN_MEMORY => "types-memory.json",
+        WORLD => "world-1.json",
+        _ => "world-2.json",
+    });
+    args.extend(["--out".to_owned(), to.to_string_lossy().into_owned()]);
+    work.step(step, |work| {
+        // What an earlier try left is no result of this one.
+        if to.exists() {
+            std::fs::remove_file(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+        }
+        let log = work.file(&format!("{step}.log"));
+        let ended = child(&args, &log, LONGEST[usize::from(!names)]);
+        if names {
+            if let Err(why) = ended {
+                // That there is no list is an answer, and no fault.
+                return match why.contains("no list of types found") {
+                    true => Ok((
+                        false,
+                        "the game keeps no list that can be read this way".into(),
+                    )),
+                    false => Err(why),
+                };
+            }
+            let report: FrozenTypes = read_json(&to)?;
+            let fields: usize = report.types.iter().map(|t| t.fields.len()).sum();
+            let types = report.types.len();
+            return Ok((fields > 0, format!("{types} types with {fields} fields")));
+        }
+        ended?;
+        let map = read_map(&to, &work.state.build)?;
+        let ways = map.kinds.iter().filter(|k| !k.ways.is_empty()).count();
+        Ok((
+            true,
+            format!(
+                "{} kinds of things, ways to {ways} of them",
+                map.kinds.len()
+            ),
+        ))
+    })?;
+    // A refusal is final: nothing is tried in another way.
+    let said = work.state.steps.get(step).map(|d| d.note.clone());
+    if let Some(why) = said.filter(|why| REFUSALS.iter().any(|r| why.contains(r))) {
+        work.state.live_refused = Some(why);
+        work.keep()?;
+    }
+    if !names && work.state.found(step) {
+        work.state.starts.push(pid);
+        work.keep()?;
+    }
+    Ok(())
+}
+
+/// Runs this program with other arguments. What it says goes to a file. The last line of that
+/// is the reason when it fails.
+fn child(args: &[String], log: &Path, minutes: u64) -> Result<(), String> {
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let file = std::fs::File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
+    let copy = file.try_clone().map_err(|e| e.to_string())?;
+    let mut child = Command::new(me)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(file)
+        .stderr(copy)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        if start.elapsed() > Duration::from_secs(minutes * 60) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("it was not done after {minutes} minutes"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let said = std::fs::read(log).unwrap_or_default();
+    let said = String::from_utf8_lossy(&said);
+    let told = said.lines().rev().find(|l| l.starts_with("error: "));
+    let last = told.or_else(|| said.lines().rev().find(|l| !l.trim().is_empty()));
+    Err(last.unwrap_or("it ended without a word").trim().to_owned())
+}
+
+/// The process of the game, when it runs.
+#[cfg(windows)]
+fn running(exe: &Path) -> Result<Option<u32>, String> {
+    let name = exe.file_name().unwrap_or_default().to_string_lossy();
+    match sledgehammer_emu::process::find(&name)?.as_slice() {
+        [] => Ok(None),
+        [pid] => Ok(Some(*pid)),
+        many => Err(format!(
+            "{} processes are called {name}; pass one of {many:?} as --pid",
+            many.len()
+        )),
+    }
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps)]
+fn running(_: &Path) -> Result<Option<u32>, String> {
+    Ok(None)
+}
+
+/// Reads the places of some IDs in the running game, and keeps those numbers that are what its
+/// screen shows. A value without a place is looked for by its number.
+fn compare(
+    work: &mut Work,
+    made: &Made,
+    known: &Known,
+    (wanted, answers): (&Wanted, &Answers),
+    shown: &[(String, String)],
+    pid: Option<u32>,
+) -> Result<(), String> {
+    let pid = pid.ok_or("--shown needs the running game")?;
+    let (base, word) = reader(pid, work.state.scrambled)?;
+    for (id, number) in shown {
+        let Some(read) = made.reads.get(id) else {
+            let value = wanted
+                .values
+                .get(id)
+                .ok_or(format!("nobody asked for '{id}'"))?;
+            let answer = answers.things.get(&value.of);
+            // Without an answer, every single thing could be the one.
+            let roots = match answer.zip(made.roots.get(&value.of)) {
+                Some((thing, (global, steps))) => vec![(thing.kind, *global, steps.clone())],
+                None if wanted.things[&value.of].one => known.alone(),
+                None => Vec::new(),
+            };
+            if roots.is_empty() {
+                println!("{id}: there is no way to '{}' yet", value.of);
+                continue;
+            }
+            let numbers = work.state.numbers.entry(id.clone()).or_default();
+            match numbers.look(known, &roots, number, base, &word) {
+                Err(why) => println!("{id}: {why}"),
+                Ok(()) if numbers.sure().is_some() => {
+                    println!("{id}: one place is left. It is in candidates.md");
+                }
+                Ok(()) => println!(
+                    "{id}: {} places have this number. Change it in the game and pass the new one",
+                    numbers.places.len()
+                ),
+            }
+            continue;
+        };
+        let Some(has) = read.value(base, &word) else {
+            println!("{id}: the way to it does not hold right now");
+            continue;
+        };
+        if same(has, number.parse().map_err(|_| "--shown needs a number")?) {
+            println!("{id}: the game has {has} there, as its screen shows");
+            let all = work.state.on_screen.entry(id.clone()).or_default();
+            if !all.contains(number) {
+                all.push(number.clone());
+            }
+        } else {
+            println!("{id}: the game has {has} there, and its screen shows {number}: wrong place");
+            // One that does not fit ends what fitted by chance.
+            work.state.on_screen.remove(id);
+            work.state.numbers.remove(id);
+        }
+    }
+    work.keep()
+}
+
+/// Reads 8 bytes of the game.
+type Word = Box<dyn Fn(u64) -> Option<[u8; 8]>>;
+
+#[cfg(not(windows))]
+fn reader(_: u32, _: bool) -> Result<(u64, Word), String> {
+    Err("reading a running game needs Windows".into())
+}
+
+/// Where the program is, and how to read the game. Of a game with scrambled code only the data
+/// is read.
+#[cfg(windows)]
+fn reader(pid: u32, scrambled: bool) -> Result<(u64, Word), String> {
+    use sledgehammer_emu::frozen::Source as _;
+    use sledgehammer_emu::process::{Copying, FrozenProcess, GameData};
+
+    if scrambled {
+        let mut game = GameData::take(pid).map_err(|e| e.to_string())?;
+        game.parts.sort_by_key(|p| p.start);
+        let base = game.base;
+        let word = move |at: u64| {
+            let i = game
+                .parts
+                .partition_point(|p| p.start <= at)
+                .checked_sub(1)?;
+            let part = &game.parts[i];
+            let from = usize::try_from(at - part.start).ok()?;
+            part.bytes.get(from..from.checked_add(8)?)?.try_into().ok()
+        };
+        return Ok((base, Box::new(word)));
+    }
+    let game = FrozenProcess::take(pid, Some(Copying::Live)).map_err(|e| e.to_string())?;
+    let base = *game.modules().first().ok_or("no program")?;
+    let word = move |at: u64| {
+        let mut bytes = [0; 8];
+        game.read(at, &mut bytes).then_some(bytes)
+    };
+    Ok((base, Box::new(word)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    fn args(line: &str) -> Vec<String> {
+        line.split(' ').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn it_needs_a_folder_and_a_list() {
+        let request = parse(&args(
+            "game --want w.json --loaded --shown player.gold=250 --shown player.health=87.5",
+        ))
+        .unwrap();
+        assert!(request.loaded);
+        assert_eq!(request.shown.len(), 2);
+        let request = parse(&args("game --want w.json --copy live")).unwrap();
+        assert_eq!(request.copy.as_deref(), Some("live"));
+        for bad in [
+            "game",
+            "--want w.json",
+            "game other --want w.json",
+            "game --want w.json --shown player.gold",
+            "game --want w.json --shown player.gold=many",
+            "game --want w.json --shown player.gold=NaN",
+            "game --want w.json --pid four",
+            "game --want w.json --copy all",
+            "game --want w.json --wat",
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad}");
+        }
+    }
+}

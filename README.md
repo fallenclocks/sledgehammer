@@ -47,6 +47,7 @@ To let your AI model do the digging, [connect it over MCP](docs/AI-ASSISTANTS.md
 | You want to know | Command | Game running? |
 | --- | --- | --- |
 | Where do I even start with this game? | [`first-look`](docs/FIRST-LOOK.md) | No |
+| What can my framework's address library get out of this game? | [`library`](docs/LIBRARY.md) | Yes, with a save loaded |
 | What does the game call its own data? | [`types`](docs/GAME-TYPES.md), [`type-names`](docs/TYPE-NAMES.md) | No, or a copy of it |
 | What does it call its data when its code is scrambled? | [`types --data-only`](docs/GAME-TYPES.md#from-the-games-data-alone) | Yes, at the main menu |
 | What is this function called? | [`self-names`](docs/SELF-NAMES.md) | No |

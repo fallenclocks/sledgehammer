@@ -1,0 +1,129 @@
+# From a game folder to an address library
+
+`sledgehammer-discover library` takes the folder of a game and a framework's list of what it wants, such as the player, health, gold and everyone who lives in the world. It runs the steps that find those things, one after another, and writes a table of IDs that the framework can merge.
+
+It is one command that you run again and again. Each time it does everything that it can do now, writes down what came of it, and says what comes next. That is either something in the game, such as loading a save, or a decision about what a value means. An AI model can follow it from start to end. So can a person.
+
+It starts no game and writes nothing into it. Developer only: nothing here ships to players.
+
+## Use it
+
+```powershell
+cargo run --release -p sledgehammer-discover -- library "D:\Games\Example" --want wanted.json
+```
+
+Then do what the last lines say, and run it again:
+
+| It says | You do |
+| --- | --- |
+| Start the game | Start it, load a save in a place with many people, let time run, and add `--loaded` |
+| Load a save | The same. The list of names is already read at the main menu |
+| Read `candidates.md` | Decide what each thing and value is, and write it into `answers.json` with the reason |
+| Read these numbers from the screen | Pass each with `--shown player.gold=417`. Do it again when the number is another |
+| End the game and start it again | A way to the player that only held by chance does not survive this |
+| Everything is in `ids.json` | Read `report.md` and add the IDs to the framework's table |
+
+| Option | Meaning |
+| --- | --- |
+| `--want <wanted.json>` | What the framework wants (`sledgehammer.wanted/1`, [below](#the-list-of-what-is-wanted)) |
+| `--work <folder>` | Where to write. The default is `.sledgehammer-local/library/<program>-<build>`, so another version of the game starts afresh |
+| `--loaded` | The game runs, a save is loaded, and time runs |
+| `--shown <id>=<number>` | What the game's screen shows for this ID right now (repeatable) |
+| `--exe`, `--pid`, `--pack` | Which program, process and [engine pack](../packs/README.md), when the choice is not clear |
+| `--copy <how>` | How to read the running game, as for [`living-world`](LIVING-WORLD.md#use-it) |
+| `--again <step>` | Do a step again, such as `world` |
+| `--types <list.json>`, `--world <map.json>` | Take in what [`types`](GAME-TYPES.md) or [`living-world`](LIVING-WORLD.md) wrote elsewhere |
+| `--json` | Print what comes next for a program (`sledgehammer.library-next/1`) |
+
+Everything it writes stays on your PC. `candidates.md` holds names from the game. `report.md` does not, only the framework's own IDs.
+
+## What it does
+
+1. **The files.** It takes the [first look](FIRST-LOOK.md), then the types, members and functions that the program file names. An anti-cheat in the folder ends the work here.
+2. **The names.** At the main menu it reads the game's own list of classes and members, [from its data alone](GAME-TYPES.md#from-the-games-data-alone) and then with its code. A game with scrambled code only gets the first.
+3. **The world.** With a save loaded, it [maps the world](LIVING-WORLD.md): the kinds of things, what each value does, who belongs to whom, and the [way from the program to each of them](LIVING-WORLD.md#ways-from-the-program).
+4. **The candidates.** It joins the names with the map. A kind of thing without a class name gets one when its size and places fit one of the game's types clearly better than any other. The page says so, because that is a guess. For each wanted entry it lists what it could be, best first, and why.
+5. **The table.** Your answers become IDs: a global for each way, a field for each step and value, a signature where the program's code surely uses the place, and the recipes that say how to read it.
+6. **The proof.** A number from the screen has to stand at the place that the table says. After a restart, the way has to lead there again.
+
+## When a step finds nothing
+
+A step that found nothing does not end the work. The command says what it means and goes on.
+
+| What happened | What it means |
+| --- | --- |
+| No types in the program file | Usual. The list in the running game's memory comes later and often has more |
+| No list of names in the running game | Things have no names. Look at them with `living-world show`, and find the player's values by `--shown` |
+| A step failed twice | The command goes on without it. The log with its name says why. When the cause is gone, use `--again` |
+| The gate refused to look at the running game | The work goes on with the files only. Nothing here goes around the gate |
+| No kind fits a wanted thing | Load a save where it is there. For people that is a town, not a cave |
+
+**A value without a name** is found by what the screen shows. Pass `--shown character.health=93`, let the number change, and pass the new one. The places that had both are listed, with the thing that leads to them. That also tells which thing is the player. Take such a place as an answer with `kind`, `offset` and `type` in place of `class` and `field`:
+
+```json
+"values": {
+  "character.health": { "kind": 1, "offset": 12, "type": "f32", "why": "had 93 and then 82, as the screen showed" }
+}
+```
+
+What the game does not have goes under `none`, with the reason. Never guess to make the list complete.
+
+## How far to trust an ID
+
+`report.md` sorts the IDs by what they rest on:
+
+| | What it means |
+| --- | --- |
+| **Proven** | The running game had the numbers that its screen showed, twice and with different numbers. The way there counts too |
+| **At a proven place** | The place holds after a restart or comes from the game's own list. What it means is somebody's judgement |
+| **Lead** | Try it in the game before anything relies on it |
+
+An ID without a signature works for this version of the game only. After a patch, run the command again on the new version. It starts afresh there, and your old `answers.json` says which names meant what.
+
+## The list of what is wanted
+
+A framework keeps this file. It holds no addresses and nothing from a game, so it can be public and written before the game is out.
+
+```json
+{
+  "schema": "sledgehammer.wanted/1",
+  "game": "example",
+  "things": {
+    "player": { "about": "The player's character", "words": ["player", "hero"], "not": ["camera"],
+                "one": true, "root": "world.player", "need": "must" },
+    "residents": { "about": "Everyone who lives in the world", "words": ["resident", "npc"],
+                   "root": "world.population", "list": "residents" }
+  },
+  "values": {
+    "player.gold": { "about": "The player's gold", "of": "player", "words": ["gold", "money"],
+                     "item": "example:gold", "need": "must" },
+    "resident.name": { "about": "The resident's name", "of": "residents", "words": ["display name"],
+                       "record": "name" }
+  },
+  "functions": {
+    "game.save_game": { "about": "Writes a save file", "words": ["save game"], "need": "must" }
+  }
+}
+```
+
+`words` are what the game's own names can contain, and `not` are words that speak against it. A text with a space needs all of its words. `need` is `must`, `should` or `nice`; the command only insists on an answer for the first two. `reads` and `item` name what the framework calls the value in its recipes, and `list` with `record` puts it into the records of many things.
+
+## Measured
+
+Only on a small game that was made for this test, run under Wine, so that every answer could be checked against its source. It has a player, 640 residents, 40 settlements and a clock among other things, and a list of its types like that of a large commercial game. **The rules were tuned on it, and no commercial game was tried.**
+
+| | With the game's list of names | Without names for these things |
+| --- | --- | --- |
+| From the folder to the candidates | 12 seconds | 12 seconds |
+| Wanted things and values that were the first suggestion | 16 of 16 | None of the values. People and towns were found as kinds without a name |
+| IDs in the table, all at the right place | 25 of 25 | 14 of 14 |
+| Health and gold | Proven by two numbers from the screen | Two numbers left one place each, and both were right |
+| Ways after a restart | All held | All held |
+
+## Limits
+
+- **Functions are not found by this command.** It lists functions by the names that the game gives them. Without such names, saving and loading have to come from [marked saves](MARKED-SAVES.md), [a frozen copy](FROZEN.md) or [Autopilot goals](AUTOPILOT.md), and go into `answers.json` by hand.
+- **Somebody has to start the game and load a save**, once and then once more after a restart. The command only watches.
+- **The right name does not prove the meaning.** `health` can be the health of the thing that the player last hit. That is why the screen is asked.
+- **Values that the game keeps scrambled in memory** are not found by the screen's number.
+- **Windows only** for the running game, 64-bit, single player.

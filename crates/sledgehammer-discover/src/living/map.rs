@@ -5,11 +5,13 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+use super::alone::alone;
 use super::kinds::{spread, Found, Kind, Kinds};
 use super::memory::{in_parallel, Moment};
 use super::ties::{is_society, Sort, Tie, Ties};
 use super::values::{Change, Field, Role, Values};
 use super::watch::Looks;
+use super::ways::{holds, say_classes, ways, Goal, Way};
 use super::world::{is_someone, world};
 
 /// Schema of [`Map`].
@@ -84,6 +86,10 @@ pub struct KindSeen {
     /// [`Map::world`], [`Map::world_objects`] and [`Map::hubs`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ties: Vec<Tie>,
+    /// How to get there from a global of the program: to the thing itself when there is one, and
+    /// to the list of all of them otherwise. The shortest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ways: Vec<Way>,
 }
 
 /// What the report has to know about the copies.
@@ -103,6 +109,10 @@ pub struct About {
     /// Bytes of an object by the address of its table, where the program file tells them. What
     /// stands around the objects tells it for the others, less well.
     pub sizes: HashMap<u64, usize>,
+    /// Keep classes with very few objects when one of these texts is in their name, in small
+    /// letters. With any text, things that the program's globals lead to are kept too. Without
+    /// it only those are kept that many other things lead to.
+    pub wanted: Vec<String>,
 }
 
 /// The label that the members of a class lead to, if nearly all lead to the same. Some of
@@ -180,6 +190,7 @@ pub fn map_with_members(
             inside: kind.inside,
             fields: fields.clone(),
             ties: Vec::new(),
+            ways: Vec::new(),
         })
         .collect();
     let [world, world_objects] = world(&seen, WORLD);
@@ -225,8 +236,55 @@ pub fn map_with_members(
         seen[k].ties = ties;
     }
     told.append(&mut more);
-    let kept = drop_unused(&mut seen, kinds.few_from);
     say(&format!("ties of {} kinds", told.len()));
+    let few = kinds.few_from;
+    let led = led_to(&seen, few);
+    let is_wanted = |k: usize| {
+        let name = seen[k].name.as_ref().map(|n| n.to_lowercase());
+        name.is_some_and(|name| about.wanted.iter().any(|w| name.contains(w)))
+    };
+    let asked_for: Vec<usize> = (few..seen.len()).filter(|&k| is_wanted(k)).collect();
+    let mut goals: Vec<Goal> = told
+        .iter()
+        .copied()
+        .filter(|&k| k < few)
+        .map(Goal::All)
+        .collect();
+    goals.sort_unstable_by_key(|g| g.kind());
+    goals.dedup_by_key(|g| g.kind());
+    let ones: BTreeSet<usize> = led.iter().chain(&asked_for).copied().collect();
+    let ones = ones
+        .into_iter()
+        .filter(|&k| kinds.kinds[k].members.len() == 1);
+    goals.extend(ones.map(Goal::One));
+    let found = ways(looks, &kinds, about.base, &goals, name);
+    for (goal, ways) in goals.iter().zip(found) {
+        seen[goal.kind()].ways = ways;
+    }
+    let mut keep: BTreeSet<usize> = led.into_iter().chain(asked_for.iter().copied()).collect();
+    if !about.wanted.is_empty() {
+        let first: Vec<Way> = seen
+            .iter()
+            .filter_map(|k| k.ways.first().cloned())
+            .collect();
+        for (k, one) in alone(last, &kinds, about.base, &asked_for, &first) {
+            keep.insert(k);
+            (seen[k].fields, seen[k].size) = (one.fields, one.size);
+            let way = one.way.filter(|_| seen[k].ways.is_empty());
+            let way = way.map(|mut way| {
+                let holds = holds(looks, &kinds, about.base, Goal::One(k), &mut way);
+                say_classes(last, about.base, &mut way, name);
+                holds.then_some(way)
+            });
+            seen[k].ways.extend(way.flatten());
+        }
+    }
+    let kept = drop_unused(&mut seen, few, &keep);
+    let led = seen.iter().filter(|k| !k.ways.is_empty()).count();
+    say(&format!(
+        "ways from the program to {led} of {} kinds",
+        seen.len()
+    ));
     let mut all: Vec<Vec<u64>> = kinds.kinds.into_iter().map(|k| k.members).collect();
     let members = kept.iter().map(|&k| std::mem::take(&mut all[k])).collect();
 
@@ -249,33 +307,38 @@ pub fn map_with_members(
     Ok((map, members))
 }
 
-/// Drops the kinds from `few` on that nothing leads to. Returns the old places of the rest.
-fn drop_unused(seen: &mut Vec<KindSeen>, few: usize) -> Vec<usize> {
-    let mut now: BTreeMap<usize, usize> = BTreeMap::new();
-    let each = |seen: &mut Vec<KindSeen>, tell: &mut dyn FnMut(&mut usize)| {
-        for kind in seen {
-            let ties = kind.ties.iter_mut().map(|t| &mut t.to);
-            let fields = kind.fields.iter_mut().filter_map(|f| f.to.as_mut());
-            ties.chain(fields)
-                .filter(|to| **to >= few)
-                .for_each(&mut *tell);
-        }
+/// Kinds with few members that something leads to.
+fn led_to(seen: &[KindSeen], few: usize) -> BTreeSet<usize> {
+    let to = |kind: &KindSeen| -> Vec<usize> {
+        let fields = kind.fields.iter().filter_map(|f| f.to);
+        kind.ties.iter().map(|t| t.to).chain(fields).collect()
     };
-    each(seen, &mut |to| {
-        now.insert(*to, 0);
-    });
-    for (new, place) in (few..).zip(now.values_mut()) {
-        *place = new;
-    }
-    each(seen, &mut |to| *to = now[to]);
-    let kept: Vec<usize> = (0..seen.len())
-        .filter(|k| *k < few || now.contains_key(k))
+    seen.iter().flat_map(to).filter(|&to| to >= few).collect()
+}
+
+/// Drops the kinds from `few` on that are not in `keep`. Returns the old places of the rest.
+fn drop_unused(seen: &mut Vec<KindSeen>, few: usize, keep: &BTreeSet<usize>) -> Vec<usize> {
+    let kept: Vec<usize> = (0..few.min(seen.len()))
+        .chain(keep.iter().copied())
         .collect();
-    let mut k = 0;
-    seen.retain(|_| {
-        k += 1;
-        k <= few || now.contains_key(&(k - 1))
-    });
+    let now: BTreeMap<usize, usize> = kept
+        .iter()
+        .enumerate()
+        .map(|(new, &old)| (old, new))
+        .collect();
+    let all = std::mem::take(seen).into_iter().enumerate();
+    seen.extend(
+        all.filter(|(k, _)| now.contains_key(k))
+            .map(|(_, kind)| kind),
+    );
+    for kind in seen {
+        for tie in &mut kind.ties {
+            tie.to = now[&tie.to];
+        }
+        for to in kind.fields.iter_mut().filter_map(|f| f.to.as_mut()) {
+            *to = now[to];
+        }
+    }
     kept
 }
 
@@ -417,6 +480,9 @@ impl Map {
             kind.label = None;
             for f in &mut kind.fields {
                 f.texts.clear();
+            }
+            for step in kind.ways.iter_mut().flat_map(|w| &mut w.steps) {
+                step.of = None;
             }
         }
         self
@@ -570,6 +636,12 @@ impl Map {
             out.push_str("  Ties:\n");
             for tie in &kind.ties {
                 let _ = writeln!(out, "    {}", self.tie(tie));
+            }
+        }
+        if !kind.ways.is_empty() {
+            out.push_str("  Ways from the program:\n");
+            for way in &kind.ways {
+                let _ = writeln!(out, "    {}", way.line());
             }
         }
         out.push_str("  Values:\n");

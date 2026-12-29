@@ -63,6 +63,8 @@ An AI session is such a session with the model watching. The developer starts a 
 
 For a game that nobody has mapped, start with [`first-look`](FIRST-LOOK.md): `sledgehammer-discover first-look "D:\Games\Example"` reads the game's files, says whether the code can be read and whether there is a database, a list of types, names for functions, a script system or a readable save, and lists what to try first.
 
+When you want a table of IDs for a framework, [`library`](LIBRARY.md) takes the same folder and leads from there to the table: it runs the steps that find the player, health, gold and the people of the world, says what to do in the game in between, and says how far to trust each ID.
+
 Start with the [read-only investigation workflow](INVESTIGATIONS.md), including `--research-only` MCP conflict triage (`triage_conflicts`, `inspect_struct_diff`, `inspect_object_graph`). It reads a published project without opening the game, exposing the live tools or modifying names. An optional loopback worker can propose hypotheses in batches.
 
 [`frozen`](FROZEN.md) takes one copy of a running game's memory, calls every function of the game in that copy, and lists the ones that change the numbers on the screen. It needs one paused screen and no play, and the game itself is only read.
