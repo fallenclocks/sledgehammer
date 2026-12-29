@@ -38,8 +38,9 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetThreadTimes, OpenProcess, OpenThread, PROCESS_CREATE_PROCESS,
-    PROCESS_QUERY_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_VM_READ, THREAD_QUERY_INFORMATION,
+    GetCurrentProcess, GetCurrentThread, GetThreadPriority, GetThreadTimes, OpenProcess,
+    OpenThread, SetThreadPriority, PROCESS_CREATE_PROCESS, PROCESS_QUERY_INFORMATION,
+    PROCESS_SUSPEND_RESUME, PROCESS_VM_READ, THREAD_QUERY_INFORMATION,
 };
 
 use crate::frozen::{Region, Source};
@@ -519,13 +520,14 @@ fn free_memory() -> Option<u64> {
     };
     // SAFETY: `status` is writable and its length is set.
     let known = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
-    known.then_some(status.ullAvailPhys)
+    // Windows can also run out of what it promises, before the memory itself is full.
+    known.then_some(status.ullAvailPhys.min(status.ullAvailPageFile))
 }
 
-/// Refuses a copy that would take more than three quarters of the `free` memory.
-fn fits(bytes: u64, free: Option<u64>) -> Result<(), String> {
+/// Refuses a copy that would take more than `most` allows of the `free` memory.
+fn fits(bytes: u64, free: Option<u64>, most: fn(u64) -> u64) -> Result<(), String> {
     match free {
-        Some(free) if bytes > free / 4 * 3 => Err(format!(
+        Some(free) if bytes > most(free) => Err(format!(
             "copying the game takes {} MB and only {} MB are free",
             bytes >> 20,
             free >> 20
@@ -559,7 +561,8 @@ fn copy_writable(process: &Owned, pid: u32) -> Result<(Copied, Vec<Region>), Str
     let paused = Suspended::new(pid)?;
     let regions = regions(process);
     let writable = regions.iter().filter(|r| r.writable);
-    fits(writable.clone().map(|r| r.len).sum(), free)?;
+    let most = |free| free / 4 * 3;
+    fits(writable.clone().map(|r| r.len).sum(), free, most)?;
     let copied = writable.map(|r| (r.start, copy(process, r).0)).collect();
     drop(paused);
     Ok((copied, regions))
@@ -707,6 +710,19 @@ impl GameData {
     /// When the gate refuses, the game is one that is played online, Windows does not let the
     /// memory be read, or too little memory is free.
     pub fn take(pid: u32) -> Result<Self, Refusal> {
+        Self::take_if(pid, |free| free / 4 * 3)
+    }
+
+    /// The same for the process that this runs in. It takes no more than a third of the free
+    /// memory, because a game that gets none any more would crash.
+    ///
+    /// # Errors
+    /// As [`GameData::take`].
+    pub fn take_own() -> Result<Self, Refusal> {
+        Self::take_if(std::process::id(), |free| free / 3)
+    }
+
+    fn take_if(pid: u32, most: fn(u64) -> u64) -> Result<Self, Refusal> {
         // Before the game is opened at all.
         for (_, name) in processes()?.iter().filter(|p| p.0 == pid) {
             refuse_online_game(Path::new(name))?;
@@ -734,7 +750,7 @@ impl GameData {
             .filter(|(r, program)| r.private || *program)
             .collect();
         let all: u64 = wanted.iter().map(|(r, _)| r.len).sum();
-        fits(all, free_memory())?;
+        fits(all, free_memory(), most)?;
         let mut unread = 0;
         let parts = wanted
             .iter()
@@ -759,6 +775,21 @@ impl GameData {
             base: modules[0].base,
             unread,
         })
+    }
+}
+
+/// How urgent the work of this thread is to Windows.
+#[must_use]
+pub fn priority() -> i32 {
+    // SAFETY: No pointers; the handle stands for this thread and needs no closing.
+    unsafe { GetThreadPriority(GetCurrentThread()) }
+}
+
+/// Gives this thread the priority of another one, which its own threads do not inherit.
+pub fn set_priority(priority: i32) {
+    // SAFETY: As above. When it fails, the thread keeps the priority it has.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), priority);
     }
 }
 

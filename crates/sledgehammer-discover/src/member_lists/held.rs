@@ -162,14 +162,19 @@ const fn in_name(b: u8) -> bool {
         )
 }
 
-/// Runs `job` for `0..count` on every core and returns the results in order.
+/// Runs `job` for `0..count` on every core and returns the results in order. The threads are
+/// as urgent as this one: inside a game, the game comes first.
 pub(super) fn in_parallel<T: Send>(count: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
     let next = AtomicUsize::new(0);
+    #[cfg(windows)]
+    let priority = sledgehammer_emu::process::priority();
     let mut parts: Vec<(usize, T)> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers.min(count))
             .map(|_| {
                 scope.spawn(|| {
+                    #[cfg(windows)]
+                    sledgehammer_emu::process::set_priority(priority);
                     let mut done = Vec::new();
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);

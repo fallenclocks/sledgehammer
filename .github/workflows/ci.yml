@@ -532,6 +532,7 @@ jobs:
           if (-not $snapshot) { throw "no snapshot report was written" }
           $s = Get-Content $snapshot.FullName -Raw | ConvertFrom-Json
           if ($s.passes.Count -ne 1 -or $s.read_in_any -lt 1) { throw "the snapshot report read no functions" }
+          if (-not $s.passes[0].data) { throw "the snapshot did not look at the game's data" }
           Write-Host "snapshot: $($s.read_in_any) functions read, $($s.on_disk.functions | ConvertTo-Json -Compress) on disk"
           if (Test-Path (Join-Path $game "Sledgehammer")) { throw "the harness left the Sledgehammer folder in the game folder" }
       - name: Record scenario without parts of the core in the dummy host

@@ -130,7 +130,7 @@ The last row is a large commercial game with nearly half of its functions scramb
 - **No list, no names.** The game may not keep one, or build it only when something needs it.
 - **Other hashes.** Only 64-bit FNV-1a is known, and names are only found when their text stands in the program.
 - **Lists of fewer than four members** are found only when the game has longer ones as well.
-- **A game that is scrambled as a whole** has no open functions in its file, so places that only functions tell stay unknown.
+- **A game that is scrambled as a whole** has no open functions in its file, so places that only functions tell stay unknown. [The recorder's snapshot](SNAPSHOT.md) reads the same list from inside the game and sees the functions that the game has restored by then.
 - **The game goes on** while its data is copied. A list that is being built at that moment can be read half.
 
 ## From the program file
