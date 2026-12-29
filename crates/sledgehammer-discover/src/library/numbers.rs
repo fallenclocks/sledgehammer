@@ -24,8 +24,15 @@ const LATE: u32 = 10;
 const DAY: f64 = 1440.0;
 /// A minute, and what a decimal can be off.
 const MINUTE: f64 = 1.01;
-/// How often a clock is looked at.
+/// How often a clock is looked at, and twice as often when nothing runs.
 const LOOKS: usize = 8;
+/// Minutes that a clock runs on meanwhile.
+const FAR: f64 = 2.0;
+/// How much faster than real time a decimal has to run when it did not come that far.
+const FASTER: f64 = 1.5;
+/// Minutes between two times on the screen that tell clocks apart. Another pace is too far off by
+/// then.
+const APART: u32 = 30;
 /// More places than this are no copies of one value.
 const COPIES: usize = 20;
 /// Minutes in half a day.
@@ -169,6 +176,11 @@ impl Spot {
         shown.fits(number(bytes, self.value), self.divide, false)
     }
 
+    /// Whether it changes only when a minute is over.
+    fn whole_minutes(&self) -> bool {
+        self.minutes_behind || (self.value == ValueType::I32 && self.divide == 60)
+    }
+
     /// Minutes from midnight, when what is there can be a time.
     fn minutes(&self, bytes: [u8; 8]) -> Option<f64> {
         let minutes = if self.minutes_behind {
@@ -244,8 +256,8 @@ pub struct Where<'a> {
     pub base: u64,
     /// Reads 8 bytes at an address.
     pub word: &'a dyn Fn(u64) -> Option<[u8; 8]>,
-    /// Lets the game run on for some seconds. False when it does not run.
-    pub wait: Option<&'a dyn Fn() -> bool>,
+    /// Lets the game run on, and says for how many seconds. None when it cannot.
+    pub wait: Option<&'a dyn Fn() -> Option<f64>>,
 }
 
 impl Where<'_> {
@@ -283,12 +295,24 @@ impl Numbers {
     /// so often that they must be copies of one value.
     #[must_use]
     pub fn best(&self) -> Option<&Spot> {
-        let enough = if self.ran { 2 } else { 3 };
-        let copies = self.shown.len() >= enough
-            && self.places.len() <= COPIES
-            && self.places.iter().all(|p| p.moved);
+        let enough = match self.ran {
+            true => self.minutes_apart() >= APART,
+            false => self.shown.len() >= 3,
+        };
+        let copies = enough && self.places.len() <= COPIES && self.places.iter().all(|p| p.moved);
         self.sure()
             .or_else(|| self.places.first().filter(|_| copies))
+    }
+
+    /// The most minutes between the first time on the screen and another, on a clock of 12 hours.
+    fn minutes_apart(&self) -> u32 {
+        let mut times = self.shown.iter().filter_map(|s| match Shown::parse(s) {
+            Some(Shown::Time(minutes)) => Some(minutes % NOON),
+            _ => None,
+        });
+        let first = times.next().unwrap_or_default();
+        let apart = times.map(|t| t.abs_diff(first).min(NOON - t.abs_diff(first)));
+        apart.max().unwrap_or_default()
     }
 
     /// Things that lead to the places that are left, those that lead to the most of them first,
@@ -359,68 +383,103 @@ impl Numbers {
     }
 }
 
-/// Watches places that can be a clock for a while. Keeps those that run on together, and says
-/// whether any did. When none did, time may stand still, and only those that moved like no clock
-/// are gone.
+/// A place that is watched, and how it moved.
+struct Watched {
+    spot: Spot,
+    /// Minutes that it ran on in each look.
+    steps: Vec<f64>,
+    last: f64,
+}
+
+impl Watched {
+    fn far(&self) -> f64 {
+        self.steps.iter().sum()
+    }
+
+    /// Whether it ran on, and always as fast. Many programs count real seconds in many places,
+    /// and a game's clock runs faster than those.
+    fn runs(&self, seconds: &[f64]) -> bool {
+        let pace = self.far() / seconds.iter().sum::<f64>();
+        let even = |(step, seconds): (&f64, &f64)| {
+            let due = pace * seconds;
+            (step - due).abs() <= MINUTE + due / 10.0
+        };
+        let fast = !self.spot.whole_minutes() && pace * 60.0 >= FASTER;
+        (fast || self.far() >= FAR) && self.steps.iter().zip(seconds).all(even)
+    }
+}
+
+/// Watches places that can be a clock for a while, and says whether any runs like one. Keeps all
+/// of those. The likely ones come first: an hour with its minute, then what most others run
+/// along with. When none runs, time may stand still, and only those that moved like no clock are
+/// gone.
 fn running(at: &Where, spots: Vec<Spot>, shown: Shown) -> (Vec<Spot>, bool) {
     let (Shown::Time(_), Some(wait)) = (shown, at.wait) else {
         return (spots, false);
     };
     let now = |spot: &Spot| at.bytes(spot).and_then(|b| spot.minutes(b));
-    // Each with its last time, and how far it ran.
-    let mut watched: Vec<(Spot, f64, f64)> = (spots.into_iter())
-        .filter_map(|spot| now(&spot).map(|time| (spot, time, 0.0)))
+    let mut watched: Vec<Watched> = (spots.into_iter())
+        .filter_map(|spot| {
+            now(&spot).map(|last| Watched {
+                spot,
+                steps: Vec::new(),
+                last,
+            })
+        })
         .collect();
-    let mut pace = 0.0;
-    for _ in 0..LOOKS {
-        if !wait() {
+    let mut seconds = Vec::new();
+    let far = |watched: &[Watched], seconds: &[f64]| {
+        let mut far = watched.iter().filter(|w| w.far() >= FAR);
+        far.any(|w| w.runs(seconds))
+    };
+    for look in 0..2 * LOOKS {
+        // One that runs far too fast must not end this before a slower one had its time.
+        if look >= LOOKS && far(&watched, &seconds) {
             break;
         }
-        watched.retain_mut(|(spot, last, ran)| {
-            let Some(time) = now(spot) else {
+        let Some(passed) = wait() else {
+            break;
+        };
+        seconds.push(passed.max(0.001));
+        watched.retain_mut(|w| {
+            let Some(time) = now(&w.spot) else {
                 return false;
             };
             // Backwards is nearly a day forwards, and no clock runs that far meanwhile.
-            let step = (time - *last).rem_euclid(DAY);
-            *last = time;
-            *ran += step;
+            let step = (time - w.last).rem_euclid(DAY);
+            w.last = time;
+            w.steps.push(step);
             step <= f64::from(LATE)
         });
-        pace = together(&watched);
-        if pace >= 2.0 * MINUTE {
-            break;
-        }
     }
-    let ran = pace > 0.0;
-    // One that only counts whole minutes may not have had its turn yet.
-    let slow = pace <= MINUTE;
-    let whole = |s: &Spot| s.minutes_behind || (s.value == ValueType::I32 && s.divide == 60);
-    let (mut kept, mut later) = (Vec::new(), Vec::new());
-    for (mut spot, _, far) in watched {
-        if far > 0.0 && (far - pace).abs() <= MINUTE {
-            spot.moved = true;
-            kept.push(spot);
-        } else if !ran || (slow && far == 0.0 && whole(&spot)) {
-            later.push(spot);
-        }
+    if seconds.is_empty() {
+        return (watched.into_iter().map(|w| w.spot).collect(), false);
     }
-    if kept.len() + later.len() <= KEPT || !ran {
-        kept.append(&mut later);
+    let sure = far(&watched, &seconds);
+    let (mut run, rest): (Vec<_>, Vec<_>) = watched.into_iter().partition(|w| w.runs(&seconds));
+    let mut fars: Vec<f64> = run.iter().map(Watched::far).collect();
+    fars.sort_by(f64::total_cmp);
+    let along = |w: &Watched| {
+        let from = fars.partition_point(|f| *f < w.far() - MINUTE);
+        fars.partition_point(|f| *f <= w.far() + MINUTE) - from
+    };
+    run.sort_by_key(|w| (!w.spot.minutes_behind, std::cmp::Reverse(along(w))));
+    let ran = !run.is_empty();
+    let mut kept: Vec<Spot> = (run.into_iter())
+        .map(|w| Spot {
+            moved: true,
+            ..w.spot
+        })
+        .collect();
+    if !sure {
+        // One that only counts whole minutes may not have had its turn yet.
+        let later = rest.into_iter().filter(|w| !ran || w.spot.whole_minutes());
+        let later: Vec<Spot> = later.map(|w| w.spot).collect();
+        if !ran || kept.len() + later.len() <= KEPT {
+            kept.extend(later);
+        }
     }
     (hours_first(kept), ran)
-}
-
-/// How far most of those that moved came, in minutes.
-fn together(watched: &[(Spot, f64, f64)]) -> f64 {
-    let mut far: Vec<f64> = watched.iter().map(|w| w.2).filter(|f| *f > 0.0).collect();
-    far.sort_by(f64::total_cmp);
-    let near = |pace: f64| {
-        let from = far.partition_point(|f| *f < pace - MINUTE);
-        far.partition_point(|f| *f <= pace + MINUTE) - from
-    };
-    (far.iter().copied())
-        .max_by_key(|&pace| near(pace))
-        .unwrap_or_default()
 }
 
 /// Puts an hour with its minute behind it before all others, and leaves out that minute: read

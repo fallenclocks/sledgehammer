@@ -1,5 +1,6 @@
 //! CLI handler for `sledgehammer-discover library`.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -759,6 +760,7 @@ fn compare(
                 true => own_data(image, base, &read),
                 false => Vec::new(),
             };
+            let looked = Cell::new(Instant::now());
             let at = Where {
                 roots: &roots,
                 program: &program,
@@ -766,7 +768,7 @@ fn compare(
                 word: &word,
                 wait: Some(&|| {
                     std::thread::sleep(CLOCK);
-                    true
+                    Some(looked.replace(Instant::now()).elapsed().as_secs_f64())
                 }),
             };
             let some = |left| match left {
@@ -796,7 +798,7 @@ fn compare(
                 ),
                 Ok(Found::Left(left)) => {
                     let (what, then) = match numbers.ran {
-                        true => (" and ran on like this clock", "Pass the time again later"),
+                        true => (" and ran on like this clock", "Pass the time again when half an hour or more is over in the game"),
                         false => ("", "Change it in the game and pass the new one"),
                     };
                     println!("{id}: {} this number{what}. {then}", some(left));

@@ -523,38 +523,52 @@ fn a_clock_in_the_programs_own_data_is_found_and_becomes_an_id() {
 }
 
 #[test]
+#[allow(clippy::cast_possible_truncation)]
 fn a_clock_is_found_by_watching_it_run() {
     let known = known(None);
-    let time = std::cell::Cell::new(0_i32);
-    // 12:10 can also be 0:10, so every 0 with a small number behind it fits at first.
-    let words = || {
-        let (now, seconds) = (12 * 60 + 10 + time.get(), time.get() * 60);
-        let mut words = vec![0, 10, 12, 15, 0, 14];
-        words.extend([now / 60, now % 60, seconds % 60]);
-        // A decimal copy, a counter that runs too fast, and one that runs backwards.
-        #[allow(clippy::cast_precision_loss)]
-        let decimal = |minutes: i32| (minutes as f32 / 60.0).to_bits().cast_signed();
-        words.extend([decimal(now), decimal(735 + 4 * time.get()), 5]);
-        words.extend([decimal(738 - time.get()), 5]);
-        words
+    // Real seconds, and how much faster the game's clock runs.
+    let (time, speed) = (std::cell::Cell::new(0.0_f64), std::cell::Cell::new(30.0));
+    let game = || 12.0 * 60.0 + 10.0 + time.get() * speed.get() / 60.0;
+    // The clock's own values come first: the hour, the minute, a decimal, and the minute of the
+    // day. Then a counter that runs too fast and one that runs backwards.
+    let bytes = || -> Vec<u8> {
+        let now = game();
+        let decimal = |minutes: f64| ((minutes / 60.0) as f32).to_bits().cast_signed();
+        let minute = now.floor() as i32;
+        let mut words = vec![minute / 60, minute % 60, decimal(now), minute, -1];
+        words.extend([
+            decimal(735.0 + 9.0 * time.get()),
+            -1,
+            decimal(738.0 - time.get()),
+            -1,
+        ]);
+        // Hundreds of counters of real seconds that look like a time of day, and as many places
+        // that stand still: 12:10 can also be 0:10.
+        for i in 0..300 {
+            let seconds = 43_800.0 + f64::from(i) + time.get();
+            words.extend([
+                (seconds as f32).to_bits().cast_signed(),
+                seconds as i32,
+                0,
+                14,
+            ]);
+        }
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
     };
-    let bytes = || -> Vec<u8> { words().iter().flat_map(|w| w.to_le_bytes()).collect() };
+    let held = std::cell::RefCell::new(bytes());
     let word = |at: u64| {
         let from = usize::try_from(at.checked_sub(PROGRAM + 0x1000)?).ok()?;
-        let mut out = [0; 8];
-        let all = bytes();
-        let rest = all.get(from..).filter(|r| !r.is_empty())?;
-        let n = rest.len().min(8);
-        out[..n].copy_from_slice(&rest[..n]);
-        Some(out)
+        held.borrow().get(from..from + 8)?.try_into().ok()
     };
     let runs = std::cell::Cell::new(true);
     let wait = || {
-        time.set(time.get() + i32::from(runs.get()));
-        true
+        time.set(time.get() + if runs.get() { 3.0 } else { 0.0 });
+        held.replace(bytes());
+        Some(3.0)
     };
     let look = |numbers: &mut Numbers, shown: &str| {
-        let program = [(0x1000, bytes())];
+        held.replace(bytes());
+        let program = [(0x1000, held.borrow().clone())];
         let at = Where {
             program: &program,
             wait: Some(&wait),
@@ -562,22 +576,37 @@ fn a_clock_is_found_by_watching_it_run() {
         };
         numbers.look(&known, &at, shown).unwrap()
     };
+    let shown = || {
+        let now = game() as u32;
+        format!("{}:{:02}", (now / 60 + 11) % 12 + 1, now % 60)
+    };
     let mut numbers = Numbers::default();
-    assert_eq!(look(&mut numbers, "12:10"), Found::Left(2));
-    assert!(numbers.ran);
-    assert_eq!(numbers.places[0].global, Some(0x1018));
+    let Found::Left(left) = look(&mut numbers, "12:10") else {
+        panic!("it runs");
+    };
+    assert!(numbers.ran && (3..=4).contains(&left), "{left}");
+    assert_eq!(numbers.places[0].global, Some(0x1000));
     assert!(numbers.places[0].minutes_behind);
-    assert!(numbers.best().is_none(), "one time can still be chance");
-    // Both are copies of one clock, so no time ever leaves one alone.
-    let now = 10 + time.get();
-    assert_eq!(look(&mut numbers, &format!("12:{now}")), Found::Left(2));
-    assert_eq!(numbers.best().unwrap().global, Some(0x1018));
+    // A few minutes later proves little, half an hour does. All three are copies of one clock,
+    // so no time ever leaves one alone.
+    look(&mut numbers, &shown());
+    assert!(numbers.best().is_none());
+    time.set(100.0);
+    assert_eq!(look(&mut numbers, &shown()), Found::Left(3));
+    assert_eq!(numbers.best().unwrap().global, Some(0x1000));
+
+    // A clock that comes less than two minutes far is not lost to one that runs faster by chance.
+    time.set(0.0);
+    speed.set(6.0);
+    let mut numbers = Numbers::default();
+    look(&mut numbers, "12:10");
+    assert_eq!(numbers.places[0].global, Some(0x1000));
 
     // While time stands still, only the screen can tell them apart.
     runs.set(false);
-    time.set(0);
+    time.set(0.0);
     let mut numbers = Numbers::default();
-    assert!(matches!(look(&mut numbers, "12:10"), Found::Left(n) if n > 4));
+    assert!(matches!(look(&mut numbers, "12:10"), Found::Left(n) if n > 500));
     assert!(!numbers.ran && numbers.best().is_none());
 }
 

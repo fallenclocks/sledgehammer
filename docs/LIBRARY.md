@@ -71,7 +71,7 @@ A step that found nothing does not end the work. The command says what it means 
 - **The number has to change.** The same number again tells nothing new. Spend some money or let a minute pass first.
 - **A number that no place has takes nothing away.** The numbers before it stay. If one of those was wrong, begin again with `--forget`.
 - **Money can be kept in cents.** Pass the amount as the screen shows it, `41.25`. If the game has 4125 there, the answer says `"divide": 100`.
-- **Pass a time as the screen shows it, while time runs.** The command then watches the places for up to 24 seconds and keeps those that run on together like a clock. A clock of 12 hours is fine, and so is one that runs on for up to ten minutes while you type. An hour with its minute behind it is listed first and has `"minutes_behind": true` in its answer.
+- **Pass a time as the screen shows it, while time runs.** The command then watches the places for 24 seconds, or 48 when nothing runs, and keeps every one that runs on evenly and faster than real time. Pass the time again when half an hour or more is over in the game. A clock that is less than five times as fast as real time can be missed. A clock of 12 hours is fine, and so is one that runs on for up to ten minutes while you type. An hour with its minute behind it is listed first and has `"minutes_behind": true` in its answer.
 - **A game can keep copies of a value.** When a few places always agree, the command offers the first.
 - **Some values stand in the program's own data**, often the clock. No thing leads to them, so the answer has a `global` in place of a kind: `"world.time_of_day": { "global": "0x23960", "type": "i32", "why": "..." }`. FableExt can read such a number, but not write it, and an item such as the gold needs a place in an object.
 
@@ -133,7 +133,7 @@ The rest was measured on small games that were made for this test and run under 
 | Health and gold | Proven by two numbers from the screen | Two numbers left one place each, and both were right |
 | Ways after a restart | All held | All held |
 
-A third one has scrambled code, no names, money in cents and a clock of 12 hours in the program's own data. Two numbers each left one place for health and money and one time was enough for the clock, all three right. The same places were right again after a restart. A number took under half a second, and watching the clock 6.
+A third one has scrambled code, no names, money in cents and a clock of 12 hours in the program's own data. Two numbers each left one place for health and money and one time was enough for the clock, all three right. With 800 timers of real seconds that look like a time of day beside it, the clock and its decimal copy were left, with the clock first. The same places were right again after a restart. A number took under half a second, and watching the clock 24.
 
 ## Limits
 
