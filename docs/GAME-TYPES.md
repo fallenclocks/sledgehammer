@@ -85,7 +85,7 @@ Start the game, wait for the main menu, and run it. Nobody has to play. The game
 | `--counts` | Print how much was found and no name, for a report that others may see |
 | `--find`, `--out`, `--json` | As above. `--copy` and `--address` do not go with it |
 
-**What it does to the game.** The [safety gate](ARCHITECTURE.md) decides first, as for everything that touches a game. Then the game is opened for reading, its data is copied into the tool's own memory once, and the game is closed again. Memory that can be run is left out. The game is not paused or changed, nothing is loaded into it, and no memory is written to disk. When Windows or the game refuses, the command stops and tries nothing else. The copy needs as much free memory as the game has data, and a third more. **Forza Horizon games are always refused**, because they are played online and a ban would be the price.
+**What it does to the game.** The [safety gate](ARCHITECTURE.md) decides first, as for everything that touches a game. Then the game is opened for reading, its data is copied into the tool's own memory once, and the tool lets go of it. The game keeps running. Memory that can be run is left out. The game is not paused or changed, nothing is loaded into it, and no memory is written to disk. When Windows or the game refuses, the command stops and tries nothing else. The copy needs as much free memory as the game has data, and a third more. **Forza Horizon games are always refused**, because they are played online and a ban would be the price.
 
 ### What comes out of the data
 
@@ -123,7 +123,7 @@ The last row is a large commercial game with nearly half of its functions scramb
 - **The rules were improved on this same copy**, so it is no blind test. The first built version told 8,120 places right and 2,205 wrong there.
 - **Most of the answer key comes from the same copy**, read by hand. A check from outside is 2,344 places known from the program file alone: the reader names a member at every one of them. Another 2,746 members were found by name only, without a place. The search took 9 seconds and 0.5 GB of memory.
 
-**Programs without such a list**: OpenTTD, Hedgewars, SuperTuxKart, Warzone 2100, LibreOffice, Chromium and GIMP. The command finds nothing, which is right. The first version did find 58 types in OpenTTD that are none, and a few false ones in ROOT and Spring. The rules against them were made on these three, so they are no test of those rules any more.
+**Programs without such a list**: OpenTTD, Hedgewars, SuperTuxKart, Warzone 2100, LibreOffice, Chromium and GIMP. The command finds nothing, which is right. (GIMP was tried with an earlier version only.) The first version did find 58 types in OpenTTD that are none, and a few false ones in ROOT and Spring. The rules against them were made on these three, so they are no test of those rules any more.
 
 ### Limits of reading the data
 
