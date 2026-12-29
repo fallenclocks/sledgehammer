@@ -179,7 +179,11 @@ pub fn summary(report: &FrozenTypes, find: &[String]) -> String {
     let _ = writeln!(
         out,
         "\nThe names are the game's own. Which place each belongs to was worked out from the \
-         program file: look at a value in the running game before you rely on it."
+         {}: look at a value in the running game before you rely on it.",
+        match report.copied_by.as_str() {
+            "data" => "game's data",
+            _ => "program file",
+        }
     );
     out
 }

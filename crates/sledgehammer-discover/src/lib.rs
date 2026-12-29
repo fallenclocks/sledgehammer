@@ -68,6 +68,8 @@
 //!   game calls the fields of its objects, and which members its script functions return.
 //! * [`program_types`] reports the same list as far as the program file holds it, with no
 //!   game running, and says how sure each part is.
+//! * [`member_lists`] finds such a list in the data of a running game, without its code, so
+//!   that scrambled code does not matter.
 //! * [`engine_pack`] loads and checks engine packs (`sledgehammer.engine-pack/1`),
 //!   runs their bounded recipes and identifies which pack applies to a game.
 //! * [`run_directions`] loads and checks run directions
@@ -129,6 +131,7 @@ pub mod goals_trace;
 pub mod lifecycle;
 pub mod living;
 pub mod marks;
+pub mod member_lists;
 pub mod narration_report;
 pub mod narration_trials;
 pub mod next_session;

@@ -20,7 +20,7 @@
 
 use std::collections::BTreeSet;
 
-use iced_x86::{Code, Instruction};
+use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use sledgehammer_scan::pe::PeImage;
 use sledgehammer_scan::rva::Rva;
 
@@ -147,6 +147,52 @@ pub fn around(image: &PeImage<'_>, rva: u32) -> Option<LeafFunction> {
         .flat_map(|b| &b.instructions)
         .any(|i| i.ip() == u64::from(rva))
         .then_some(LeafFunction { start, end })
+}
+
+/// What a function that only hands out a member says about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Getter {
+    /// Which argument the object is, 0 for the first.
+    pub argument: u8,
+    /// Where the member stands in it.
+    pub place: u32,
+}
+
+/// Reads the function at `rva`, when it does nothing but return a member of one of its first
+/// two arguments, or the address of one.
+#[must_use]
+pub fn getter(image: &PeImage<'_>, rva: u32) -> Option<Getter> {
+    /// One instruction of up to nine bytes, and `ret`.
+    const LONGEST: usize = 12;
+    if !image.is_code(u64::from(rva)) {
+        return None;
+    }
+    let bytes = (2..=LONGEST).rev().find_map(|n| image.read(Rva(rva), n))?;
+    let mut decoder = Decoder::with_ip(64, bytes, u64::from(rva), DecoderOptions::NONE);
+    let (load, ret) = (decoder.decode(), decoder.decode());
+    let result = load.op0_register().full_register();
+    let hands_out = match load.mnemonic() {
+        Mnemonic::Lea => load.op0_register() == Register::RAX,
+        Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd => {
+            result == Register::RAX
+        }
+        Mnemonic::Movss | Mnemonic::Movsd => result == Register::ZMM0,
+        _ => false,
+    };
+    let plain = load.op_count() == 2
+        && load.op1_kind() == OpKind::Memory
+        && load.memory_index() == Register::None
+        && load.segment_prefix() == Register::None;
+    let argument = match load.memory_base() {
+        Register::RCX => 0,
+        Register::RDX => 1,
+        _ => return None,
+    };
+    (hands_out && plain && ret.mnemonic() == Mnemonic::Ret && ret.op_count() == 0).then_some(())?;
+    Some(Getter {
+        argument,
+        place: u32::try_from(load.memory_displacement64()).ok()?,
+    })
 }
 
 /// The stretch of code without unwind data around `rva`: the end of the function with unwind
@@ -296,4 +342,46 @@ fn decode_leaf(
         }
     }
     Ok((end, tails, graph))
+}
+
+#[cfg(test)]
+mod tests {
+    use sledgehammer_scan::testing::{section_rva, PeBuilder, SCN_CODE};
+
+    use super::*;
+
+    fn read(code: &[u8]) -> Option<Getter> {
+        let file = PeBuilder::new()
+            .section(".text", SCN_CODE, [code, &[0xCC; 32]].concat())
+            .build_file();
+        getter(&PeImage::from_file_bytes(&file).unwrap(), section_rva(0))
+    }
+
+    #[test]
+    fn a_getter_tells_the_place_of_its_member() {
+        let of = |argument, place| Some(Getter { argument, place });
+        // lea rax, [rdx+0x128]
+        assert_eq!(read(b"\x48\x8D\x82\x28\x01\0\0\xC3"), of(1, 0x128));
+        // movzx eax, byte ptr [rcx+0x19]
+        assert_eq!(read(b"\x0F\xB6\x41\x19\xC3"), of(0, 0x19));
+        // mov rax, [rcx]
+        assert_eq!(read(b"\x48\x8B\x01\xC3"), of(0, 0));
+        // movss xmm0, [rdx+0x40]
+        assert_eq!(read(b"\xF3\x0F\x10\x42\x40\xC3"), of(1, 0x40));
+    }
+
+    #[test]
+    fn other_small_functions_tell_nothing() {
+        for code in [
+            &b"\x48\x8B\x41\x08\x90\xC3"[..], // something more before the return
+            b"\x48\x8B\x44\xD1\x08\xC3",      // an element of a list
+            b"\x48\x8B\x49\x08\xC3",          // loads into another register
+            b"\x48\x89\x41\x08\xC3",          // writes
+            b"\x48\x8D\x05\x10\0\0\0\xC3",    // a fixed address
+            b"\x48\x8D\x41\xF8\xC3",          // before the object
+            b"\xB8\x01\0\0\0\xC3",            // a number
+        ] {
+            assert_eq!(read(code), None, "{code:02X?}");
+        }
+    }
 }

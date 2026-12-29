@@ -152,6 +152,13 @@ fn text(buffer: &[u16]) -> String {
 /// # Errors
 /// When Windows does not list the processes.
 pub fn find(name: &str) -> Result<Vec<u32>, String> {
+    let all = processes()?.into_iter();
+    let called = all.filter(|(_, of)| of.eq_ignore_ascii_case(name));
+    Ok(called.map(|(pid, _)| pid).collect())
+}
+
+/// Every process with the name of its program file. None of them is opened for it.
+fn processes() -> Result<Vec<(u32, String)>, String> {
     // SAFETY: No pointers; the result is checked and closed by `Owned`.
     let list = owned(
         unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) },
@@ -165,9 +172,7 @@ pub fn find(name: &str) -> Result<Vec<u32>, String> {
     // SAFETY: `entry` is a writable entry whose size is set.
     let mut more = unsafe { Process32FirstW(list.0, &mut entry) };
     while more != 0 {
-        if text(&entry.szExeFile).eq_ignore_ascii_case(name) {
-            found.push(entry.th32ProcessID);
-        }
+        found.push((entry.th32ProcessID, text(&entry.szExeFile)));
         // SAFETY: As above.
         more = unsafe { Process32NextW(list.0, &mut entry) };
     }
@@ -176,6 +181,7 @@ pub fn find(name: &str) -> Result<Vec<u32>, String> {
 
 struct Module {
     base: u64,
+    size: u64,
     name: String,
     path: PathBuf,
 }
@@ -207,6 +213,7 @@ fn modules(pid: u32) -> Result<Vec<Module>, String> {
     while more != 0 {
         found.push(Module {
             base: entry.modBaseAddr as u64,
+            size: u64::from(entry.modBaseSize),
             name: text(&entry.szModule),
             path: PathBuf::from(text(&entry.szExePath)),
         });
@@ -504,36 +511,56 @@ impl Drop for Suspended {
 /// Writable memory copied while the game stood still, by address.
 type Copied = Vec<(u64, Vec<u8>)>;
 
-/// The copy, and the game itself for what does not change while it runs.
-fn copy_writable(process: &Owned, pid: u32) -> Result<(Copied, Vec<Region>), String> {
+/// Free memory of the PC, when Windows tells it.
+fn free_memory() -> Option<u64> {
     let mut status = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
     };
     // SAFETY: `status` is writable and its length is set.
     let known = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+    known.then_some(status.ullAvailPhys)
+}
+
+/// Refuses a copy that would take more than three quarters of the `free` memory.
+fn fits(bytes: u64, free: Option<u64>) -> Result<(), String> {
+    match free {
+        Some(free) if bytes > free / 4 * 3 => Err(format!(
+            "copying the game takes {} MB and only {} MB are free",
+            bytes >> 20,
+            free >> 20
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The bytes of one region, and how many of them could not be read and are zero.
+fn copy(process: &Owned, region: &Region) -> (Vec<u8>, usize) {
+    let mut bytes = vec![0; region.len as usize];
+    let mut unread = 0;
+    if !read(process, region.start, &mut bytes) {
+        for (i, page) in bytes.chunks_mut(crate::frozen::PAGE).enumerate() {
+            if !read(
+                process,
+                region.start + (i * crate::frozen::PAGE) as u64,
+                page,
+            ) {
+                page.fill(0);
+                unread += page.len();
+            }
+        }
+    }
+    (bytes, unread)
+}
+
+/// The copy, and the game itself for what does not change while it runs.
+fn copy_writable(process: &Owned, pid: u32) -> Result<(Copied, Vec<Region>), String> {
+    let free = free_memory();
     let paused = Suspended::new(pid)?;
     let regions = regions(process);
     let writable = regions.iter().filter(|r| r.writable);
-    let bytes: u64 = writable.clone().map(|r| r.len).sum();
-    if known && bytes > status.ullAvailPhys / 4 * 3 {
-        return Err(format!(
-            "copying the game takes {} MB and only {} MB are free",
-            bytes >> 20,
-            status.ullAvailPhys >> 20
-        ));
-    }
-    let copied = writable
-        .map(|r| {
-            let mut bytes = vec![0; r.len as usize];
-            if !read(process, r.start, &mut bytes) {
-                for (i, page) in bytes.chunks_mut(crate::frozen::PAGE).enumerate() {
-                    read(process, r.start + (i * crate::frozen::PAGE) as u64, page);
-                }
-            }
-            (r.start, bytes)
-        })
-        .collect();
+    fits(writable.clone().map(|r| r.len).sum(), free)?;
+    let copied = writable.map(|r| (r.start, copy(process, r).0)).collect();
     drop(paused);
     Ok((copied, regions))
 }
@@ -631,6 +658,110 @@ impl FrozenProcess {
     }
 }
 
+/// Program files, by how their names start, that nothing here reads while they run: games that
+/// are played online, where a ban would be the price.
+const NEVER_READ: [&str; 1] = ["forzahorizon"];
+
+/// Refuses the games of [`NEVER_READ`].
+fn refuse_online_game(exe: &Path) -> Result<(), String> {
+    let name = exe.file_stem().unwrap_or_default().to_string_lossy();
+    let name: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
+    let name = name.to_ascii_lowercase();
+    if NEVER_READ.iter().any(|n| name.starts_with(n)) {
+        return Err("this game is played online; this tool never reads it while it runs".into());
+    }
+    Ok(())
+}
+
+/// One stretch of a game's data.
+pub struct DataPart {
+    /// Its address in the game.
+    pub start: u64,
+    /// What it held.
+    pub bytes: Vec<u8>,
+    /// It belongs to the program or one of its libraries.
+    pub program: bool,
+}
+
+/// The data of a running game, copied once.
+///
+/// Memory that can be run is left out, so this also works for a game whose code is scrambled:
+/// the code stays closed. The game is opened for reading only. It is neither paused nor changed,
+/// and it is closed again before this returns.
+pub struct GameData {
+    /// The data, by address.
+    pub parts: Vec<DataPart>,
+    /// The program file.
+    pub exe: PathBuf,
+    /// Where it was loaded.
+    pub base: u64,
+    /// Bytes that Windows did not let be read. They are zeros in `parts`.
+    pub unread: u64,
+}
+
+impl GameData {
+    /// Checks the game with the safety gate and copies its data. A refusal is final: nothing is
+    /// tried a second time or in another way.
+    ///
+    /// # Errors
+    /// When the gate refuses, the game is one that is played online, Windows does not let the
+    /// memory be read, or too little memory is free.
+    pub fn take(pid: u32) -> Result<Self, Refusal> {
+        // Before the game is opened at all.
+        for (_, name) in processes()?.iter().filter(|p| p.0 == pid) {
+            refuse_online_game(Path::new(name))?;
+        }
+        // SAFETY: No pointers; the result is checked and closed by `Owned`.
+        let game = owned(
+            unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) },
+            "opening the game",
+        )?;
+        let modules = modules(pid)?;
+        let verdict = gate(&game, &modules)?;
+        if !verdict.is_armed() {
+            return Err(Refusal::Gate(Box::new(verdict)));
+        }
+        refuse_online_game(&modules[0].path)?;
+
+        let in_program = |r: &Region| {
+            let of = |m: &Module| (m.base..m.base + m.size).contains(&r.start);
+            modules.iter().any(of)
+        };
+        let wanted: Vec<(Region, bool)> = regions(&game)
+            .into_iter()
+            .filter(|r| !r.executable)
+            .map(|r| (r, in_program(&r)))
+            .filter(|(r, program)| r.private || *program)
+            .collect();
+        let all: u64 = wanted.iter().map(|(r, _)| r.len).sum();
+        fits(all, free_memory())?;
+        let mut unread = 0;
+        let parts = wanted
+            .iter()
+            .map(|(r, program)| {
+                let (bytes, missing) = copy(&game, r);
+                unread += missing as u64;
+                DataPart {
+                    start: r.start,
+                    bytes,
+                    program: *program,
+                }
+            })
+            .collect();
+        if unread > all / 2 {
+            return Err("Windows does not let the game's memory be read"
+                .to_owned()
+                .into());
+        }
+        Ok(Self {
+            parts,
+            exe: modules[0].path.clone(),
+            base: modules[0].base,
+            unread,
+        })
+    }
+}
+
 /// A program whose file is packed or encrypted is protected on purpose. Its code can be read
 /// in memory once it runs, and this tool does not do that.
 fn refuse_protected(exe: &Path) -> Result<(), String> {
@@ -638,9 +769,11 @@ fn refuse_protected(exe: &Path) -> Result<(), String> {
     let image =
         PeImage::from_file_bytes(&bytes).map_err(|e| format!("reading the program file: {e}"))?;
     match image.code_state() {
-        CodeState::Unreadable { .. } => {
-            Err("the program file is packed or encrypted; this tool leaves it closed".into())
-        }
+        CodeState::Unreadable { .. } => Err(
+            "the program file is packed or encrypted; this tool leaves it closed. `types \
+                 --data-only` may still find the names of its data"
+                .into(),
+        ),
         _ => Ok(()),
     }
 }
@@ -679,7 +812,38 @@ impl Source for FrozenProcess {
 
 #[cfg(test)]
 mod tests {
-    use super::arguments;
+    use std::path::Path;
+
+    use super::{arguments, refuse_online_game, GameData};
+
+    #[test]
+    fn the_data_of_a_process_is_copied_without_its_code() {
+        static WORDS: [u64; 2] = [0x5EED_0123_4567_89AB, 0x0FED_CBA9_8765_4321];
+        let heap = vec![0x1357_9BDF_0246_8ACEu64; 4096];
+        let data = GameData::take(std::process::id()).unwrap_or_else(|e| panic!("{e}"));
+        let holds = |address: u64, program: bool, word: u64| {
+            data.parts.iter().any(|p| {
+                let at = address.checked_sub(p.start).map(|at| at as usize);
+                let bytes = at.and_then(|at| p.bytes.get(at..at + 8));
+                p.program == program && bytes == Some(&word.to_le_bytes()[..])
+            })
+        };
+        assert!(holds(WORDS.as_ptr() as u64, true, WORDS[0]));
+        assert!(holds(heap.as_ptr() as u64, false, heap[0]));
+        let code = GameData::take as fn(u32) -> _ as usize as u64;
+        let has_code =
+            |p: &super::DataPart| (p.start..p.start + p.bytes.len() as u64).contains(&code);
+        assert!(!data.parts.iter().any(has_code), "code was copied");
+        assert!((data.base..code).contains(&(code - 1)));
+    }
+
+    #[test]
+    fn games_that_are_played_online_are_never_read() {
+        for exe in ["C:/Games/ForzaHorizon6.exe", "forza_horizon5.exe"] {
+            assert!(refuse_online_game(Path::new(exe)).is_err(), "{exe}");
+        }
+        assert!(refuse_online_game(Path::new("C:/Games/Fable.exe")).is_ok());
+    }
 
     #[test]
     fn launch_options_are_split_as_windows_does() {
