@@ -166,7 +166,7 @@ fn grade(field: &FieldSeen) -> u8 {
 
 impl Known {
     /// Puts reports of one build together. Where two tell of the same type, the one that knows
-    /// more places wins, and an earlier one when they know as many.
+    /// more places for sure wins, then the one with more leads, then the earlier one.
     #[must_use]
     pub fn new(reports: Vec<FrozenTypes>, map: Option<Map>) -> Self {
         let mut known = Self {
@@ -192,7 +192,11 @@ impl Known {
                 if t.name.is_empty() {
                     continue;
                 }
-                let places = |t: &TypeSeen| t.fields.iter().filter(|f| grade(f) > 0).count();
+                // Places that the running game confirmed count before those that are only a lead.
+                let places = |t: &TypeSeen| {
+                    let of = |least| t.fields.iter().filter(|f| grade(f) >= least).count();
+                    (of(2), of(1))
+                };
                 match known.by_name.get(&t.name) {
                     Some(&i) if places(&known.types[i]) >= places(&t) => {}
                     Some(&i) => known.types[i] = t,

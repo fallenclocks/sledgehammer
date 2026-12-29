@@ -322,6 +322,25 @@ fn a_kind_without_a_name_gets_that_of_the_type_that_fits() {
 }
 
 #[test]
+fn what_the_running_game_tells_beats_leads_from_the_file() {
+    let report = |grade: Option<&str>, places: &[u32]| {
+        let fields: Vec<_> = (places.iter())
+            .map(|o| json!({ "name": format!("f{o}"), "offset": o, "kind": "", "size": 0, "grade": grade }))
+            .collect();
+        serde_json::from_value(json!({
+            "schema": "sledgehammer.frozen-types/1", "build": "b", "copied_by": "data",
+            "types": [{ "name": "Lamp", "size": 0x20, "objects": 0, "fields": fields }], "places": [],
+        }))
+        .unwrap()
+    };
+    let known = Known::new(
+        vec![report(None, &[8, 16]), report(Some("lead"), &[8, 16, 20])],
+        None,
+    );
+    assert_eq!((known.types().len(), known.types()[0].fields.len()), (1, 2));
+}
+
+#[test]
 fn what_does_not_hold_is_said() {
     let wanted = wanted();
     let known = known(Some(look(false)));
