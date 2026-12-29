@@ -123,7 +123,7 @@ A running game also tells the sizes, which often stand only in memory.
 4. **Owners.** Something points to each list and knows where it ends or how long it is, or the list ends with an empty entry. How it does so is learned from the long lists and then finds the short ones.
 5. **Types.** The name and the size stand near the owner, or near a record that leads to it. The size is the number that is never smaller than the last place and stays close to it. When other records lead to the same owner, the right one is the one that it points back to.
 6. **Places in functions.** Some engines ask a small function for a member and leave the place out. When that function only returns a member, and stands in the program file in the open, its one instruction tells the place.
-7. **Refusals.** A way to read the lists is left out when the sizes do not look like sizes, when many members would share a place, when the same few names stand everywhere, or when the numbers only count, as in an enumeration.
+7. **Refusals.** A way to read the lists is left out when the sizes do not look like sizes, when many members would share a place, when the same few names stand everywhere, or when the numbers only count, as in an enumeration. A list without sizes has to pass more: nearly every type needs a different place for each member.
 
 For lists with nothing but hashes, the places come first: four or more records, or a list with a second one of places beside it, where the places rise. Then the hashes have to spread evenly over all numbers in each of their bytes, some member hashes have to come back in other types, and nearly every type needs a hash of its own near the pointer to its list. Only then are short lists read too.
 
@@ -134,18 +134,17 @@ For lists with nothing but hashes, the places come first: four or more records, 
 | Spring engine 106, main menu | 1,421 | 1,406 | 0 | 15 |
 | ROOT 6.36 | 435 | 431 | 0 | 4 |
 | CPython 3.12 | 270 | 252 | 0 | 18 |
-| FFmpeg 6.1 (its options) | 3,286 | 3,237 | 0 | 49 |
 | Made-up Windows program, names as text or only as hashes | 1,868 | 1,868 | 0 | 0 |
 | A large commercial game, main menu | 12,452 | 12,429 | 0 | 23 |
 
-The truth comes from the debug information of Spring, from ROOT's own functions, and from the made-up program itself. ROOT lists 755 fields, so 324 were missed. For CPython and FFmpeg it comes from reading their documented tables, which hold 319 and 16,581 entries; FFmpeg's include many tables of other kinds. Two of CPython's 96 types and one of FFmpeg's 352 are no types at all. On both programs, the version before gave nothing. Its rules for lists with an empty entry at the end were made on them, so they are no blind test.
+The truth comes from the debug information of Spring, from ROOT's own functions, and from the made-up program itself. ROOT lists 755 fields, so 324 were missed. For CPython it comes from reading its documented tables, which hold 319 entries. Two of the 96 types found there are no types at all. The version before gave nothing for CPython, and the rules for lists with an empty entry at the end were made on it, so it is no blind test.
 
 The last row is a large commercial game with nearly half of its functions scrambled in the file. Its data was copied once, at the main menu and offline. It keeps names only as hashes, and tells a third of the places only in small functions. Two notes on that row:
 
 - **The rules were improved on this same copy**, so it is no blind test. The first built version told 8,120 places right and 2,205 wrong there.
 - **Most of the answer key comes from the same copy**, read by hand. A check from outside is 2,344 places known from the program file alone: the reader names a member at every one of them. Another 2,746 members were found by name only, without a place. The search took 9 seconds and 0.5 GB of memory.
 
-**Programs without such a list**: OpenTTD, Hedgewars, SuperTuxKart, Warzone 2100, LibreOffice, Chromium and GIMP. The command finds nothing, which is right. (Warzone 2100 and Chromium were tried with an earlier version only.) The first version did find 58 types in OpenTTD that are none, and a few false ones in ROOT and Spring. The rules against them were made on these three, so they are no test of those rules any more.
+**Programs without such a list**: OpenTTD, Hedgewars, SuperTuxKart, Warzone 2100, LibreOffice, Chromium and GIMP. The command finds nothing, which is right. FFmpeg keeps its options in such lists, but many of them share a place, so it is refused as well. (Warzone 2100 and Chromium were tried with an earlier version only.) The first version did find 58 types in OpenTTD that are none, and a few false ones in ROOT and Spring. The rules against them were made on these three, so they are no test of those rules any more.
 
 ### Limits of reading the data
 

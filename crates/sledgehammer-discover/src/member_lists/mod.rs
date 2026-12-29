@@ -95,7 +95,7 @@ pub struct Program<'b> {
 /// are read from there, as far as it holds the function in the open. `tell` gets a line for every
 /// step, with counts and no names.
 ///
-/// When nothing has a name, lists that keep hashes in their place are looked for, unless `words`
+/// When no list has names and sizes, lists that keep hashes in their place are looked for, unless `words`
 /// is `None`: this takes several times as long. `words` are further texts that such a hash can
 /// stand for. A name that stays unknown is given as `#` and
 /// its hash, which is the same in every version of the program.
@@ -110,7 +110,11 @@ pub fn find(
     tell("names and pointers marked".into());
     let found = find::Finder::new(slots, program).find(tell);
     match words {
-        Some(words) if found.is_empty() => hashed::Hashed::new(held).find(words, tell),
+        // A list without a size is a weaker find, and must not hide a better one.
+        Some(words) if found.iter().all(|f| f.layout.type_size == 0) => {
+            let hashed = hashed::Hashed::new(held).find(words, tell);
+            hashed.into_iter().chain(found).collect()
+        }
         _ => found,
     }
 }

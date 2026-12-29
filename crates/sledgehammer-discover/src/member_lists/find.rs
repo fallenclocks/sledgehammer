@@ -447,7 +447,8 @@ impl<'h, 'b> Finder<'h, 'b> {
                         .find(|&how| how.read(part, i, start, step) == len as usize);
                     let ended = || {
                         let (form, _) = shapes[s as usize];
-                        self.until_empty(form, start, name) == len as usize
+                        !matches!(form, Form::Pairs { .. })
+                            && self.until_empty(form, start, name) == len as usize
                     };
                     if let Some(how) = how.or_else(|| ended().then_some(Length::Empty)) {
                         *seen.entry((s, name, how)).or_default() += 1;
@@ -824,6 +825,16 @@ impl<'h, 'b> Finder<'h, 'b> {
         if places * 5 < placed * 3 {
             return Err("many members would share a place".into());
         }
+        // Without a size, nothing else shows that the numbers are places.
+        let many = || types.values().filter(|m| m.len() > 1);
+        let apart = many().filter(|members| {
+            let mut seen = HashSet::new();
+            let mut places = members.values().filter_map(|m| m.place).filter(|&p| p > 0);
+            places.all(|p| seen.insert(p))
+        });
+        if by_size.is_none() && apart.count() * 10 < many().count() * 9 {
+            return Err("too many types have two members at one place".into());
+        }
         // Every second name of an enumeration, say, comes with 0, 2 and 4.
         let steps = types.values().filter(|m| m.len() >= CLEAR).map(|members| {
             let places: BTreeSet<u32> = members.values().filter_map(|m| m.place).collect();
@@ -964,7 +975,7 @@ impl<'h, 'b> Finder<'h, 'b> {
         let up = self.one_up(&nameless);
         tell("names of the owners found".into());
 
-        let mut found: Vec<Found> = in_parallel(shapes.len(), |s| {
+        let results = in_parallel(shapes.len(), |s| {
             let (by, names, _) = labels[s];
             let read = |by, owners: &[Owner]| {
                 self.read(
@@ -986,17 +997,33 @@ impl<'h, 'b> Finder<'h, 'b> {
                     result = other;
                 }
             }
-            (shapes[s], result)
-        })
-        .into_iter()
-        .filter_map(|(shape, result)| match result {
-            Ok(found) => Some(found),
-            Err(why) => {
-                tell(format!("{shape:?} left out: {why}"));
-                None
+            result
+        });
+        // What is no list of members is none when only every second row is read, either.
+        let refused: Vec<Shape> = (shapes.iter().zip(&results).zip(&ways))
+            .filter(|((_, result), way)| result.is_err() && way.is_some())
+            .map(|((shape, _), _)| *shape)
+            .collect();
+        let is_part = |(form, place): Shape| {
+            let Form::Rows { step } = form else {
+                return false;
+            };
+            refused.iter().any(|&(of, at)| {
+                matches!(of, Form::Rows { step: small } if small < step
+                    && step.is_multiple_of(small)
+                    && (place - at) % small as i64 == 0)
+            })
+        };
+        let mut found = Vec::new();
+        for (&shape, result) in shapes.iter().zip(results) {
+            match result {
+                Ok(lists) if lists.layout.type_size == 0 && is_part(shape) => {
+                    tell(format!("{shape:?} left out: a part of other lists"));
+                }
+                Ok(lists) => found.push(lists),
+                Err(why) => tell(format!("{shape:?} left out: {why}")),
             }
-        })
-        .collect();
+        }
         found.sort_by_key(|f| std::cmp::Reverse(f.good));
         // The same lists can be read in more than one way, such as every second row.
         let mut read = HashSet::new();

@@ -5,7 +5,7 @@
 //! the hashes spread evenly over all numbers, the same member names come back in other types,
 //! and every type has another hash.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::find::{size, Length, FAR, FEWEST_BARE, LENGTHS, LONGEST, NEAR, TOO_FAR};
 use super::held::{Held, Part};
@@ -14,9 +14,9 @@ use super::words::names;
 use super::{Found, Layout, Member, Type};
 
 /// Ways to read the lists that are looked at closely.
-const CANDIDATES: usize = 24;
+const CANDIDATES: usize = 40;
 /// Lists of each kind that are kept from one stretch of memory, to judge the kind by.
-const SAMPLE: usize = 256;
+const SAMPLE: usize = 1024;
 /// Bytes of a record that are searched for a place and for a hash.
 const RECORD: u64 = 128;
 
@@ -83,6 +83,15 @@ fn is_even(numbers: &HashSet<u32>) -> bool {
 fn in_order(places: &[u32]) -> bool {
     let rise = places.windows(2).filter(|w| w[0] < w[1]).count();
     places.first().is_some_and(|&p| p < 1 << 16) && rise * 10 >= (places.len() - 1) * 8
+}
+
+/// Lists of one shape that passed every check.
+struct Checked {
+    shape: Shape,
+    owners: Vec<Owner>,
+    /// Where the type's hash stands from its pointer to the list.
+    by_type: i64,
+    records: Vec<u64>,
 }
 
 pub(super) struct Hashed<'h, 'b> {
@@ -423,14 +432,8 @@ impl<'h, 'b> Hashed<'h, 'b> {
         (good && is_even(&different)).then(|| by.min(other))
     }
 
-    /// Reads the types of one shape, or says why it is none.
-    fn read(
-        &self,
-        shape: Shape,
-        owners: Vec<Owner>,
-        words: &[String],
-        tell: &dyn Fn(String),
-    ) -> Result<Found, String> {
+    /// The lists of one shape that belong to types, or why there are none.
+    fn check(&self, shape: Shape, owners: Vec<Owner>) -> Result<Checked, String> {
         // Short lists count where long ones stand.
         let part = |at: u64| self.held.find(at).map(|f| f.0);
         let mut homes: BTreeMap<_, usize> = BTreeMap::new();
@@ -472,7 +475,22 @@ impl<'h, 'b> Hashed<'h, 'b> {
         if different.len() * 100 > halves.len() * 98 {
             return Err("no name comes back in another type".into());
         }
+        Ok(Checked {
+            shape,
+            owners,
+            by_type,
+            records,
+        })
+    }
 
+    /// Reads the types of the lists, with their names and sizes.
+    fn read(&self, lists: Checked, words: &[String], tell: &dyn Fn(String)) -> Found {
+        let Checked {
+            shape,
+            owners,
+            by_type,
+            records,
+        } = lists;
         let at: Vec<u64> = owners.iter().map(|o| o.at).collect();
         let whole = self.other_half(&records, shape.hash as i64);
         let whole = whole.and_then(|m| Some((self.other_half(&at, by_type)?, m)));
@@ -555,16 +573,17 @@ impl<'h, 'b> Hashed<'h, 'b> {
             type_size: near.map_or(0, |s| s.0),
             kind: None,
         };
-        Ok(Found {
+        Found {
             good: types.values().filter(|t| t.members.len() > 1).count(),
             types: types.into_values().collect(),
             layout,
             entries: records,
-        })
+        }
     }
 
-    /// Finds every kind of list, the one with the most types first.
-    pub(super) fn find(&self, words: &[String], tell: &dyn Fn(String)) -> Vec<Found> {
+    /// Finds the kind of list with the most types. A program has one such list of its types, and
+    /// what else passes are parts of it, read from a wrong end.
+    pub(super) fn find(&self, words: &[String], tell: &dyn Fn(String)) -> Option<Found> {
         let votes = self.held.scan(|p, range| {
             let part = &self.held.parts()[p];
             let mut votes: HashMap<Shape, Vec<Owner>> = HashMap::new();
@@ -615,26 +634,20 @@ impl<'h, 'b> Hashed<'h, 'b> {
         for (s, owner) in owners.into_iter().flatten() {
             of_shape[s].push(owner);
         }
-        let mut found = Vec::new();
-        let mut read: BTreeSet<u64> = BTreeSet::new();
+        let mut best: Option<Checked> = None;
         for ((shape, _), owners) in shapes.iter().zip(of_shape) {
-            let records = |o: &Owner| self.record(shape.form, o.list, 0);
-            let known = owners
-                .iter()
-                .filter_map(records)
-                .filter(|r| read.contains(r));
-            if known.count() * 10 > owners.len() {
-                continue;
-            }
-            match self.read(*shape, owners, words, tell) {
+            match self.check(*shape, owners) {
                 Ok(lists) => {
-                    read.extend(lists.entries.iter().copied());
-                    found.push(lists);
+                    tell(format!("{shape:?}: {} types", lists.owners.len()));
+                    // Of two that are as good, the hash closest to the start is the record's own.
+                    let rank = |l: &Checked| (l.records.len(), std::cmp::Reverse(l.shape.hash));
+                    if best.as_ref().is_none_or(|b| rank(&lists) > rank(b)) {
+                        best = Some(lists);
+                    }
                 }
                 Err(why) => tell(format!("{shape:?} left out: {why}")),
             }
         }
-        found.sort_by_key(|f| std::cmp::Reverse(f.good));
-        found
+        best.map(|lists| self.read(lists, words, tell))
     }
 }
