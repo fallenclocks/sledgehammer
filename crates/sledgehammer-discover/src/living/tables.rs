@@ -61,6 +61,9 @@ pub struct Pairs {
     /// Those of them that rest on a table that was cut, which may have the length of another
     /// one by chance.
     pub unsure: HashSet<u64>,
+    /// The table that shares the most with each of the others. Too little to go by, but it
+    /// can confirm what was found in another way.
+    pub likely: HashMap<u64, u64>,
 }
 
 /// Whether two tables can be the same: they are as long, or the update made one a little longer
@@ -101,7 +104,7 @@ pub fn pair(
         users
     };
     let (ours, theirs) = (users(old), users(new));
-    let mut found: Vec<(u64, u64)> = Vec::new();
+    let (mut found, mut likely) = (Vec::new(), Vec::new());
     for (&table, all) in old {
         let mut votes: BTreeMap<u64, f64> = BTreeMap::new();
         let once: HashSet<u64> = all.iter().copied().collect();
@@ -121,11 +124,13 @@ pub fn pair(
         };
         let second = votes.get(1).map_or(0.0, |v| v.0);
         // Sums of thirds are not exact.
-        if most + 1e-9 >= ENOUGH
-            && most + 1e-9 >= AHEAD * second
-            && fits(all, &new[&best], functions)
-        {
+        if most + 1e-9 < AHEAD * second {
+            continue;
+        }
+        if most + 1e-9 >= ENOUGH && fits(all, &new[&best], functions) {
             found.push((table, best));
+        } else {
+            likely.push((table, best));
         }
     }
     let mut times: HashMap<u64, usize> = HashMap::new();
@@ -133,6 +138,10 @@ pub fn pair(
         *times.entry(*to).or_default() += 1;
     }
     found.retain(|(_, to)| times[to] == 1);
+    for (_, to) in &likely {
+        *times.entry(*to).or_default() += 1;
+    }
+    likely.retain(|(_, to)| times[to] == 1);
     let unsure = (found.iter())
         .filter(|(from, to)| cut[0].contains(from) || cut[1].contains(to))
         .map(|p| p.0)
@@ -140,6 +149,7 @@ pub fn pair(
     Pairs {
         there: found.into_iter().collect(),
         unsure,
+        likely: likely.into_iter().collect(),
     }
 }
 

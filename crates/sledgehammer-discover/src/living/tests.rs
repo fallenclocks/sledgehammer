@@ -10,7 +10,7 @@ use sledgehammer_index::classes::{
     ArgumentReport, ClassReport, ClassesReport, Grade, MemberReport, MemberUser,
 };
 
-use super::carry::{carry, carry_with, By};
+use super::carry::{carry, carry_with, By, Carried, KindMoved};
 use super::code::{chosen, classes, code, groups, Code, FromFile, Trust};
 use super::map::{map, map_with_members, About, KindSeen, Map};
 use super::names::{NamedKind, NamedValue, Names, ValueType, NAMES_SCHEMA};
@@ -536,6 +536,7 @@ fn people_are_found_again_in_the_next_version() {
             &Pairs {
                 there: tables.iter().copied().collect(),
                 unsure: unsure.iter().copied().collect(),
+                ..Pairs::default()
             },
         );
         let kind = carried.kinds.iter().find(|m| m.from == last.0);
@@ -584,6 +585,19 @@ fn names_move_to_the_next_version() {
         person.values,
         [("person.feeling".to_owned(), value(0x30))].into()
     );
+
+    // One that looks different now is the same when both neighbours moved as far.
+    let at = |k: &KindMoved| k.from == old.societies[0];
+    let kind = carried.kinds.iter_mut().find(|k| at(k)).unwrap();
+    let place = kind.fields.iter().position(|f| f.from == 0x28).unwrap();
+    kind.fields[place].same = false;
+    let check = |carried: &Carried| {
+        names.carry(carried, &new).kinds["Person"].values["person.feeling"].check
+    };
+    assert!(!check(&carried));
+    let kind = carried.kinds.iter_mut().find(|k| at(k)).unwrap();
+    kind.fields[place + 1].to += 4;
+    assert!(check(&carried));
 
     // What is not sure has to be looked at.
     carried.kinds.iter_mut().for_each(|k| k.sure = false);
