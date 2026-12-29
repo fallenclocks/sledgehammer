@@ -64,8 +64,8 @@ Options:
   --counts              Print counts only, safe to share
   --code <code.json>    Find the functions too, and write them (sledgehammer.living-world-code/1).
                         Calling functions needs a copy, so with `live` only the file is read
-  --about <text>        Look for the functions of classes with this in their name first
-                        (repeatable)
+  --about <text>        Look for the functions of classes with this in their name first, and
+                        keep those that have few objects (repeatable)
   --minutes <N>         Stop calling functions after about this long (default 30)
   --old-exe <game.exe>  With --new-exe, for `carry` and `review`: the two program files, unpacked. Kinds with a
                         table are then found by the functions in it, which takes minutes
@@ -670,6 +670,7 @@ fn look(request: &Request) -> Result<(), String> {
         base,
         label: label.clone(),
         sizes,
+        wanted: about.iter().map(|a| a.to_lowercase()).collect(),
     };
     let seen: Vec<Moment<'_>> = match &data {
         Some(data) => vec![Moment::with_images(data, &data.images)],

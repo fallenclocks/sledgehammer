@@ -10,6 +10,7 @@
 //! - [`Kinds`] are the kinds of things, found by structure.
 //! - [`Values`] are what their members hold.
 //! - [`Ties`] are who belongs to whom.
+//! - [`ways`] lead from the program's own globals to the player and to lists of people.
 //! - [`map`](mod@map) puts them into a report.
 //! - [`code`](mod@code) finds the functions that change what is in it.
 //! - [`carry`](mod@carry) finds the kinds of a report again in another version of the game.
@@ -18,6 +19,7 @@
 //! looks like, and so does any other pair. Look at a few in the running game before relying
 //! on one.
 
+mod alone;
 pub mod carry;
 pub mod code;
 pub mod kinds;
@@ -28,11 +30,12 @@ pub mod parts;
 pub mod review;
 pub mod tables;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub mod ties;
 mod types;
 pub mod values;
 pub mod watch;
+pub mod ways;
 mod world;
 
 pub use kinds::Kinds;

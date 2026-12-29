@@ -13,6 +13,7 @@ mod directions_cli;
 mod first_look_cli;
 mod frozen_cli;
 mod guide_stream;
+mod library_cli;
 mod living_cli;
 mod marked_cli;
 mod pack_cli;
@@ -44,6 +45,12 @@ A game that nobody has mapped (reads files only; start here):
                                         list of types, names, scripts, save) and what to try
                                         first (sledgehammer.first-look/1); --counts prints
                                         no names
+
+From an install folder to a table of IDs (starts no game; run it again and again):
+  library <game folder> --want <wanted.json> [--work <folder>] [--loaded] [--pid <N>]
+        [--shown <id=number>]... [--again <step>]... [--json]
+                                        does every step it can do now, and says what comes
+                                        next: load a save, decide what a value is, ...
 
 Private offline projects (share only the report's counts.json):
   guide-stream <exe_sha256>             summarize framed recorder bytes on stdin
@@ -730,6 +737,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "first-look" {
         return first_look_cli::run_first_look(rest);
+    }
+    if command == "library" {
+        return library_cli::run_library(rest);
     }
     if command == "propagate" {
         return run_propagate(rest);

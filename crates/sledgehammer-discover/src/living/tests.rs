@@ -18,9 +18,10 @@ use super::review::{review, Decision, Decisions, DECISIONS_SCHEMA};
 use super::tables::Pairs;
 use super::ties::Sort;
 use super::values::Role;
+use super::ways::{in_both, Length};
 use super::{Looks, Moment};
 
-const PROGRAM: u64 = 0x1_4000_0000;
+pub(crate) const PROGRAM: u64 = 0x1_4000_0000;
 const HEAP: u64 = 0x2_0000_0000;
 const HEAP_LEN: usize = 0x20_0000;
 const NOBODY: u32 = u32::MAX;
@@ -39,7 +40,11 @@ const SIGN: u64 = PROGRAM + 0x380;
 /// The class of the player, who is one of a kind.
 const PLAYER: u64 = PROGRAM + 0x400;
 
-struct World {
+/// Globals of the program, from its start.
+pub(crate) const PLAYER_GLOBAL: u64 = 0x2040;
+pub(crate) const PEOPLE_GLOBAL: u64 = 0x2100;
+
+pub(crate) struct World {
     regions: Vec<Region>,
     heap: Vec<u8>,
     program: Vec<u8>,
@@ -126,7 +131,7 @@ impl Builder {
 
 /// The world at one moment. In the program's next version a person has 8 more bytes in
 /// front of the family, and everything was made in another order.
-fn world(next_version: bool, moment: u32) -> World {
+pub(crate) fn world(next_version: bool, moment: u32) -> World {
     let mut b = Builder {
         heap: vec![0; HEAP_LEN],
         next: 0x100,
@@ -159,6 +164,9 @@ fn world(next_version: bool, moment: u32) -> World {
 
     let player = b.make(0x40);
     b.put(player, &PLAYER.to_le_bytes());
+    // The health falls and the gold rises.
+    b.put(player + 0x10, &(87.5 - moment as f32).to_le_bytes());
+    b.put(player + 0x18, &(250 + moment * 3).to_le_bytes());
 
     let mut people = Vec::new();
     for i in 0..PEOPLE {
@@ -270,7 +278,12 @@ fn world(next_version: bool, moment: u32) -> World {
         private,
     };
     // Data that only the classes' tables of functions are in, and then the code.
-    let mut program = vec![0; 0x2000];
+    let mut program = vec![0; 0x3000];
+    // Globals: the player, and what has the list of everyone.
+    for (at, to) in [(PLAYER_GLOBAL, player), (PEOPLE_GLOBAL, all)] {
+        let at = at as usize;
+        program[at..at + 8].copy_from_slice(&to.to_le_bytes());
+    }
     let tables = [HOUSE, PARENT, CHILD, OWNER, LOCK, SIGN, PLAYER];
     for (i, table) in tables.into_iter().enumerate() {
         for slot in 0..4 {
@@ -286,6 +299,7 @@ fn world(next_version: bool, moment: u32) -> World {
                 executable: true,
                 ..region(PROGRAM + 0x1000, 0x1000, false, false)
             },
+            region(PROGRAM + 0x2000, 0x1000, true, false),
             region(HEAP, HEAP_LEN, true, true),
         ],
         heap: b.heap,
@@ -293,7 +307,7 @@ fn world(next_version: bool, moment: u32) -> World {
     }
 }
 
-fn look(next_version: bool) -> Map {
+pub(crate) fn look(next_version: bool) -> Map {
     look_with_members(next_version).0
 }
 
@@ -301,13 +315,14 @@ fn look_with_members(next_version: bool) -> (Map, Vec<Vec<u64>>) {
     let worlds: Vec<World> = (0..3).map(|m| world(next_version, m)).collect();
     let moments: Vec<Moment<'_>> = worlds
         .iter()
-        .map(|w| Moment::with_images(w, &[(PROGRAM, PROGRAM + 0x2000)]))
+        .map(|w| Moment::with_images(w, &[(PROGRAM, PROGRAM + 0x3000)]))
         .collect();
     let about = About {
         base: PROGRAM,
         moments: vec![0.0, 5.0, 10.0],
         label: vec![0x30, 0x18],
         sizes: [(PLAYER, 0x28)].into(),
+        wanted: vec!["player".into()],
         ..About::default()
     };
     let name = |table: u64| match table {
@@ -411,6 +426,41 @@ fn a_world_that_runs_by_itself_shows_families_homes_and_moods() {
     assert!(bare.kinds.iter().all(|k| k.name.is_none()) && labels(&bare) == 0);
 }
 
+#[test]
+fn ways_lead_from_globals_to_the_player_and_to_everyone() {
+    let map = look(false);
+    let player = (map.kinds.iter()).position(|k| k.name.as_deref() == Some("Player"));
+    let player = player.expect("the player");
+    let ways = &map.kinds[player].ways;
+    assert_eq!((ways[0].global, ways[0].steps.len()), (PLAYER_GLOBAL, 0));
+    // There is one player, and what it holds is told all the same.
+    let at = |offset: u32| map.kinds[player].fields.iter().find(|f| f.offset == offset);
+    let health = at(0x10).expect("the health");
+    assert_eq!(
+        (health.role, health.range),
+        (Role::Decimal, Some((85.5, 85.5)))
+    );
+    assert_eq!(at(0x18).map(|f| f.role), Some(Role::Number));
+
+    let people = map.societies[0];
+    let [way] = map.kinds[people].ways.as_slice() else {
+        panic!("{:?}", map.kinds[people].ways)
+    };
+    assert_eq!((way.global, way.steps[0].offset), (PEOPLE_GLOBAL, 0));
+    let list = way.list.expect("a list");
+    assert_eq!(
+        (list.at, list.length, list.step, list.in_place),
+        (Some(0), Length::End, 8, false)
+    );
+    assert!(map.card(people).unwrap().contains("global 0x2100 > +0x0"));
+
+    // Another start of the same program: everything is somewhere else but the globals.
+    assert_eq!(in_both(&map, people, &look(false), people), [way]);
+    let mut other = look(false);
+    other.build = "another version".into();
+    assert!(in_both(&map, people, &other, people).is_empty());
+}
+
 /// The world while it runs. It gets to its next moment when time passes.
 struct Running {
     moments: Vec<World>,
@@ -442,7 +492,7 @@ fn a_running_world_gives_the_same_map_as_copies_of_it() {
         now: AtomicUsize::new(0),
     };
     let looks = Looks::Running {
-        game: &Moment::with_images(&game, &[(PROGRAM, PROGRAM + 0x2000)]),
+        game: &Moment::with_images(&game, &[(PROGRAM, PROGRAM + 0x3000)]),
         times: 3,
         wait: &|| {
             game.now.fetch_add(1, Ordering::Relaxed);
@@ -452,6 +502,7 @@ fn a_running_world_gives_the_same_map_as_copies_of_it() {
         base: PROGRAM,
         label: vec![0x30, 0x18],
         sizes: [(PLAYER, 0x28)].into(),
+        wanted: vec!["player".into()],
         ..About::default()
     };
     let name = |table: u64| match table {

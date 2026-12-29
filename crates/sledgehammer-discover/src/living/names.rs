@@ -85,7 +85,7 @@ pub enum ValueType {
 
 impl ValueType {
     /// Its size in bytes.
-    const fn size(self) -> u8 {
+    pub(crate) const fn size(self) -> u8 {
         match self {
             Self::I8 | Self::U8 | Self::Bool => 1,
             Self::I16 | Self::U16 => 2,
@@ -255,6 +255,18 @@ fn narrower(sites: &[MemberSite], value: ValueType) -> Option<u8> {
     let sure = sites.iter().filter(|s| s.certain);
     let widest = sure.map(|s| s.width).max()?;
     (widest < value.size()).then_some(widest)
+}
+
+/// Signatures for the member at `offset` of the class with this table of functions, each in
+/// another function. None when no code surely uses it.
+pub(crate) fn field_signatures(
+    image: &PeImage<'_>,
+    classes: &Classes,
+    table: u32,
+    offset: u32,
+) -> Vec<Signature> {
+    let sites = classes.member_sites(table, offset.into());
+    signatures(image, &sites, offset).unwrap_or_default()
 }
 
 /// Signatures of those `sites` that surely use the member at `offset` of a class.

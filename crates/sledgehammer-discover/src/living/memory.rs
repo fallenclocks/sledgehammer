@@ -61,6 +61,8 @@ pub struct Moment<'s> {
     live: Vec<Region>,
     /// Everything of the program and its libraries, with what it is.
     programs: Vec<(Region, Place)>,
+    /// Where the program and each library start and end.
+    images: Vec<(u64, u64)>,
     /// For each 4 GB of address space, one more than its place in `leaves`.
     tops: Vec<u32>,
     leaves: Vec<Vec<u8>>,
@@ -86,6 +88,7 @@ impl<'s> Moment<'s> {
             source,
             live: Vec::new(),
             programs: Vec::new(),
+            images: images.to_vec(),
             tops: vec![0; (USER_END >> 32) as usize],
             leaves: Vec::new(),
         };
@@ -164,6 +167,11 @@ impl<'s> Moment<'s> {
     /// The regions of the program and its libraries.
     pub(super) fn programs(&self) -> &[(Region, Place)] {
         &self.programs
+    }
+
+    /// Where the program or library that was loaded at `base` ends.
+    pub(super) fn end_of(&self, base: u64) -> Option<u64> {
+        self.images.iter().find(|i| i.0 == base).map(|i| i.1)
     }
 
     /// Runs `job` on every piece of `regions`, on all cores, and returns the results by

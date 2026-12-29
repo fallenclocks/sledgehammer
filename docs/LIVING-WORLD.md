@@ -39,7 +39,7 @@ cargo run --release -p sledgehammer-discover -- living-world carry world.json wo
 | `--no-names` | Leave out class names and texts |
 | `--counts` | Print counts only, safe to share |
 | `--code <code.json>` | Also find [the functions behind the values](#the-functions-behind-it) and write them (`sledgehammer.living-world-code/1`) |
-| `--about <text>` | Look for the functions of classes with this in their name first (repeatable) |
+| `--about <text>` | Look for the functions of classes with this in their name first, and map things of that name that there is only one of, such as the player (repeatable) |
 | `--minutes <N>` | Stop calling functions after about this long (default 30) |
 | `--out <file.json>` | Write the map (`sledgehammer.living-world/1`) or the match (`sledgehammer.living-world-carry/1`) |
 
@@ -84,6 +84,18 @@ The page has these lists:
 Ties are only worked out for the kinds in these lists.
 
 **These are leads.** The tool sees that two people point at each other, not that they are married. Look at a few in the running game before relying on one, and record that the usual way.
+
+## Ways from the program
+
+A map is only of use to a mod when the mod can get there. So each kind also has the ways to it: from a global of the program, over the objects that hold each other, to the thing or to the list of all of them.
+
+```text
+global 0x3a040 > +0x20, a list with its end behind it, 8 bytes each
+```
+
+The tool looks backwards from the things for what points at them, up to a few steps, and keeps only ways that hold in every look. A list counts when it has the members of the kind. Things that there is only one of, such as the player or the clock, are looked for from the globals and from what stands on the ways to everything else. Say what you look for with `--about player` to get those too.
+
+A way can still hold by chance. Start the game again, map it once more and compare: a way that leads to the same kind both times is not a chance. [`library`](LIBRARY.md) does that for you.
 
 ## The functions behind it
 

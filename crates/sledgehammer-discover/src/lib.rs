@@ -128,6 +128,7 @@ pub mod frozen;
 pub mod frozen_types;
 pub mod goal_carry;
 pub mod goals_trace;
+pub mod library;
 pub mod lifecycle;
 pub mod living;
 pub mod marks;
