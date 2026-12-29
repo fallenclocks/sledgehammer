@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use sledgehammer_index::classes::{Classes, Grade};
+use sledgehammer_index::classes::{Classes, MemberSite};
 use sledgehammer_index::discover::{decorate_type_name, propose_field_signature};
 use sledgehammer_scan::{PeImage, Rva, Signature};
 
@@ -80,6 +80,18 @@ pub enum ValueType {
     F64,
     Bool,
     Ptr,
+}
+
+impl ValueType {
+    /// Its size in bytes.
+    const fn size(self) -> u8 {
+        match self {
+            Self::I8 | Self::U8 | Self::Bool => 1,
+            Self::I16 | Self::U16 => 2,
+            Self::I32 | Self::U32 | Self::F32 => 4,
+            Self::I64 | Self::U64 | Self::F64 | Self::Ptr => 8,
+        }
+    }
 }
 
 impl Names {
@@ -157,16 +169,17 @@ impl Names {
                     continue;
                 }
                 let class = kind.table.and_then(|t| u32::try_from(t).ok());
-                let found = class
-                    .ok_or("its kind has no class in the program".to_owned())
-                    .and_then(|class| signatures(image, classes, class, value.offset));
-                let signatures = match found {
-                    Ok(signatures) => signatures,
-                    Err(why) => {
-                        table.left_out.insert(id.clone(), why);
-                        continue;
-                    }
-                };
+                let sites = class.map(|c| classes.member_sites(c, value.offset.into()));
+                if let Some(width) = narrower(sites.as_deref().unwrap_or_default(), value.value) {
+                    table.too_wide.insert(id.clone(), width);
+                }
+                let found = sites
+                    .ok_or("its kind has no class in the program")
+                    .and_then(|sites| signatures(image, &sites, value.offset));
+                let signatures = found.unwrap_or_else(|why| {
+                    table.this_version.insert(id.clone(), why.into());
+                    Vec::new()
+                });
                 if signatures.len() == 1 {
                     table.single.insert(id.clone());
                 }
@@ -201,6 +214,12 @@ pub struct Table {
     pub json: serde_json::Value,
     /// IDs with one signature only. Nothing tells when an update leads it astray.
     pub single: BTreeSet<String>,
+    /// IDs without a signature, with the reason. The offset is right for this version of the
+    /// game. Only [`Names::carry`] can find it in another one.
+    pub this_version: BTreeMap<String, String>,
+    /// IDs whose type is larger than what the code uses there, in bytes. To write one would
+    /// also change what stands next to it.
+    pub too_wide: BTreeMap<String, u8>,
     /// IDs that are not in it, with the reason.
     pub left_out: BTreeMap<String, String>,
 }
@@ -221,17 +240,27 @@ struct Owner {
     value: ValueType,
 }
 
-/// Signatures of instructions that surely use the member at `offset` of a class.
+/// The most bytes that code surely uses of a value, when its type has more.
+fn narrower(sites: &[MemberSite], value: ValueType) -> Option<u8> {
+    let sure = sites.iter().filter(|s| s.certain);
+    let widest = sure.map(|s| s.width).max()?;
+    (widest < value.size()).then_some(widest)
+}
+
+/// Signatures of those `sites` that surely use the member at `offset` of a class.
 fn signatures(
     image: &PeImage<'_>,
-    classes: &Classes,
-    class: u32,
+    sites: &[MemberSite],
     offset: u32,
-) -> Result<Vec<Signature>, String> {
-    let sites = classes.member_sites(class, offset.into());
-    let sure: Vec<_> = sites.iter().filter(|s| s.grade == Grade::Sure).collect();
+) -> Result<Vec<Signature>, &'static str> {
+    // The map shows that the class has this member, so the grade is not needed for that.
+    let sure: Vec<_> = sites.iter().filter(|s| s.certain).collect();
     if sure.is_empty() {
-        return Err("no code was found that surely uses it".into());
+        return Err(if sites.is_empty() {
+            "no code was found that uses it"
+        } else {
+            "code that may use it was found, but not surely"
+        });
     }
     let (mut found, mut functions) = (Vec::new(), BTreeSet::new());
     for site in sure.into_iter().take(TRIED) {
@@ -251,7 +280,30 @@ fn signatures(
         }
     }
     if found.is_empty() {
-        return Err("no instruction that uses it can be told from others for sure".into());
+        return Err("no instruction that uses it can be told from others for sure");
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use sledgehammer_index::classes::Grade;
+
+    use super::*;
+
+    #[test]
+    fn a_type_larger_than_what_the_code_uses_is_told() {
+        let site = |width, certain| MemberSite {
+            function: 0x1000,
+            at: 0x1010,
+            grade: Grade::Sure,
+            certain,
+            width,
+        };
+        let sites = [site(1, true), site(8, false)];
+        assert_eq!(narrower(&sites, ValueType::I32), Some(1));
+        assert_eq!(narrower(&sites, ValueType::Bool), None);
+        assert_eq!(narrower(&[site(8, true)], ValueType::I32), None);
+        assert_eq!(narrower(&[site(1, false)], ValueType::I32), None);
+    }
 }

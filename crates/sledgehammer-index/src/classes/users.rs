@@ -116,7 +116,6 @@ pub struct MemberUsers {
     pub left_out: usize,
 }
 
-/// What speaks for a function that may use the same member.
 /// An instruction that reads or writes a member of a class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemberSite {
@@ -126,8 +125,14 @@ pub struct MemberSite {
     pub at: u32,
     /// How sure it is that the function works on this class.
     pub grade: Grade,
+    /// The function has the class because of a fact. For a member that surely exists, that is
+    /// enough. The grade also asks whether objects of the class reach that far.
+    pub certain: bool,
+    /// Bytes that it reads or writes.
+    pub width: u8,
 }
 
+/// What speaks for a function that may use the same member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Evidence {
     /// The object is the same, or comes from the same place.
@@ -212,6 +217,8 @@ impl Classes {
                     function: f.start,
                     at: access.at,
                     grade: self.user_grade(n as usize, access.value, place),
+                    certain: self.anchored(self.kin.id(n as usize, access.value), place.0),
+                    width: access.width,
                 })
             })
             .collect();

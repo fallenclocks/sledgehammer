@@ -146,9 +146,9 @@ What was found then leads to more (`led` in the file): when a person in both ver
 }
 ```
 
-`living-world ids map.json names.json game.exe --out ids.json` finds the functions that surely use each value and makes IDs with up to three signatures, each in another function. FableExt takes them with `fablex addrlib merge`. After an update, `carry` with `--names names.json --names-out names-new.json` moves the names. What was not found surely gets `"check": true` and no ID until you have looked at it and taken that out.
+`living-world ids map.json names.json game.exe --out ids.json` finds the functions that surely use each value and makes IDs with up to three signatures, each in another function. A value without such code gets an ID too, with its offset and no signature. FableExt then knows it in the listed versions of the game only, and says on others that it is missing, so no mod uses an old offset there. FableExt takes the IDs with `fablex addrlib merge`. After an update, `carry` with `--names names.json --names-out names-new.json` moves the names. What was not found surely gets `"check": true` and no ID until you have looked at it and taken that out.
 
-Only values of kinds with a table can get an ID, and only where the program file is unpacked and has code that surely belongs to the class.
+Signatures need a kind with a table, an unpacked program file, and code that surely belongs to the class. On a new version a signature can work before anyone has made a new map. An offset alone needs the map and `carry` first.
 
 Some games keep a label for each class, such as a hash of its name, at a place that leads from every object. `--label` writes it to the map, as bytes in hex from address to address. `carry` does not use the labels to find anything. It counts how many of its finds have the same label in both versions, which tells how far it can be trusted.
 
@@ -225,7 +225,7 @@ Most of the changed ones had grown too much for the limits, so `carry` now follo
 
 A few more sure finds are wrong among classes with fewer than 12 members and among those without a name in both, which the table leaves out.
 
-**Names and IDs.** 621 values of 48 classes in 2.21 got names by a script. 201 of them could become IDs, 108 with one signature only. For nearly all others no code was found that surely uses the value. `carry` found 591 in 2.51 and marked 131 of them to be checked. Of the 74 that point to a known class, all were followed right, and 9 of those had moved. The signatures alone found only 21 of the 201 in 2.51, and 2 of these led to another value.
+**Names and IDs.** 621 values of 48 classes in 2.21 got names by a script. All of them got an ID, 209 with signatures, 116 of these with one only. For nearly all others no code was found that surely uses the value, so their IDs have only the offset. 20 of the 209 were named with a larger type than the code uses, which `ids` now tells. `carry` found 591 in 2.51 and marked 131 of them to be checked. Of the 74 that point to a known class, all were followed right, and 9 of those had moved. The signatures alone found only 21 of the 209 in 2.51, and 2 of these led to another value. With both versions merged, FableExt's table had an offset for all 621 in 2.21 and for 458 in 2.51.
 
 ## Limits
 

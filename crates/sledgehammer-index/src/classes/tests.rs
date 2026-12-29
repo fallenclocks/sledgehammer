@@ -182,7 +182,8 @@ fn the_instructions_that_use_a_member_are_told() {
     assert_eq!(functions, [f(0), f(1), f(2)].into());
     assert!(sites
         .iter()
-        .all(|s| s.grade == Grade::Sure && s.at >= s.function));
+        .all(|s| s.grade == Grade::Sure && s.certain && s.at >= s.function));
+    assert!(sites.iter().all(|s| s.width == 4));
     assert_eq!(one_class().classes().member_sites(table(0), 0x4c), []);
 }
 
