@@ -625,7 +625,7 @@ fn look(request: &Request) -> Result<(), String> {
     let mut classes: HashMap<u64, String> = HashMap::new();
     if *names {
         // A file that is scrambled as a whole says nothing before the game has started.
-        let running = data.as_ref().map(RunningData::image);
+        let running = data.as_ref().map(|data| data.image(&exe));
         let image = match &running {
             Some(image) => PeImage::from_mapped(image, base),
             None => PeImage::from_file_bytes(&exe),
@@ -671,7 +671,10 @@ fn look(request: &Request) -> Result<(), String> {
         label: label.clone(),
         sizes,
     };
-    let seen: Vec<Moment<'_>> = sources.iter().map(|copy| Moment::new(*copy)).collect();
+    let seen: Vec<Moment<'_>> = match &data {
+        Some(data) => vec![Moment::with_images(data, &data.images)],
+        None => sources.iter().map(|copy| Moment::new(*copy)).collect(),
+    };
     let looks = match seen.as_slice() {
         [game] if how == Copying::Live => Looks::Running {
             game,
