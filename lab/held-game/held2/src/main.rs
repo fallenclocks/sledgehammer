@@ -62,7 +62,7 @@ fn main() {
         "names" => {
             let parts = copy.at.iter().map(|&(a, len, off)| Part { start: a, bytes: &copy.bytes[off..off + len as usize], program: copy.modules.iter().zip(&copy.sizes).any(|(m, s)| (*m..m + s).contains(&a)) }).collect();
             let held = Held::new(parts);
-            let found = find(&held, None, &|l| eprintln!("{:6.1}s {l}", t.elapsed().as_secs_f32()));
+            let found = find(&held, None, &[], &|l| eprintln!("{:6.1}s {l}", t.elapsed().as_secs_f32()));
             for f in &found { eprintln!("{} good of {} types, {:?}", f.good, f.types.len(), f.layout); }
             let report = member_lists::report("held", found);
             print!("{}", member_lists::counts(&report));

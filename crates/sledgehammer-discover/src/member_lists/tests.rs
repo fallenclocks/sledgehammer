@@ -111,7 +111,7 @@ impl Memory {
                 program: true,
             },
         ]);
-        find(&held, program, &|_| {})
+        find(&held, program, &[], &|_| {})
     }
 }
 
@@ -354,4 +354,106 @@ fn the_report_says_which_places_are_sure() {
     let text = counts(&report);
     assert!(text.contains(&format!("types: {TYPES}\n")), "{text}");
     assert!(text.contains("leads outside the type: 0"), "{text}");
+}
+
+/// The 32-bit hash that some engines use for names.
+fn joaat(text: &str) -> u32 {
+    let mut h = text.bytes().fold(0_u32, |h, b| {
+        let h = h.wrapping_add(b.into());
+        let h = h.wrapping_add(h << 10);
+        h ^ h >> 6
+    });
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+/// A list with hashes for names, places in a second row, and an empty entry at the end. Only
+/// the names of every third type are texts of the program.
+fn only_hashes(m: &mut Memory, truth: &[Truth], with_sizes: bool) {
+    let table = m.table(0);
+    for (t, of) in truth.iter().enumerate() {
+        if t % 3 == 0 {
+            m.text(&of.name);
+        }
+        let entry = m.room(64);
+        let records = m.room(8 * of.members.len() + 8);
+        let places = m.room(4 * of.members.len());
+        m.put_half(entry, joaat(&of.name));
+        m.put(entry + 24, records);
+        m.put(entry + 32, places);
+        for (i, (name, place, kind)) in of.members.iter().enumerate() {
+            if t % 3 == 0 {
+                m.text(name);
+            }
+            let record = m.room(24);
+            m.put_half(record, joaat(name));
+            m.put_half(record + 16, *kind as u32);
+            m.put(records + i as u64 * 8, record);
+            m.put_half(places + i as u64 * 4, *place);
+        }
+        if with_sizes {
+            let object = m.room(128);
+            m.put(object, table);
+            m.put_half(object + 48, joaat(&of.name));
+            m.put_half(object + 72, of.size);
+        }
+    }
+}
+
+/// Types whose members have names that come back, as in a real program.
+fn plain_truth(m: &mut Memory) -> Vec<Truth> {
+    let mut truth = m.truth();
+    for of in &mut truth {
+        let used = m.roll(9) as usize;
+        for (i, member) in of.members.iter_mut().enumerate() {
+            if i % 2 == 0 {
+                member.0 = format!("Common{}", used + i);
+            }
+        }
+    }
+    truth
+}
+
+#[test]
+fn names_that_are_only_hashes_are_found_by_everything_else() {
+    for with_sizes in [true, false] {
+        let mut m = Memory::new();
+        let truth = plain_truth(&mut m);
+        only_hashes(&mut m, &truth, with_sizes);
+        let found = m.find(None);
+        assert_eq!(found.len(), 1);
+        let shown = |name: &str, texts: &[String]| {
+            if texts.iter().any(|t| t == name) {
+                name.to_owned()
+            } else {
+                format!("#{:08X}", joaat(name))
+            }
+        };
+        let mut texts = Vec::new();
+        for of in truth.iter().step_by(3) {
+            texts.push(of.name.clone());
+            texts.extend(of.members.iter().map(|m| m.0.clone()));
+        }
+        let mut wanted = BTreeMap::new();
+        for of in &truth {
+            for (name, place, _) in &of.members {
+                let size = if with_sizes { of.size } else { 0 };
+                wanted.insert(
+                    (shown(&of.name, &texts), shown(name, &texts)),
+                    (*place, size),
+                );
+            }
+        }
+        let mut seen = BTreeMap::new();
+        for of in &found[0].types {
+            for member in &of.members {
+                let key = (of.name.clone(), member.name.clone());
+                seen.insert(key, (member.place.expect("placed"), of.size));
+            }
+        }
+        let missing = wanted.iter().find(|(k, v)| seen.get(*k) != Some(*v));
+        let extra = seen.iter().find(|(k, v)| wanted.get(*k) != Some(*v));
+        assert_eq!((missing, extra), (None, None));
+    }
 }

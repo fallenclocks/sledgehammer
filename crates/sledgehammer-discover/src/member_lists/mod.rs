@@ -11,11 +11,13 @@
 
 mod find;
 mod getters;
+mod hashed;
 mod held;
 mod report;
 mod slots;
 #[cfg(test)]
 mod tests;
+mod words;
 
 use sledgehammer_scan::pe::PeImage;
 
@@ -92,11 +94,48 @@ pub struct Program<'b> {
 /// Finds the lists in `held`. With the program, places that only a small function tells
 /// are read from there, as far as it holds the function in the open. `tell` gets a line for every
 /// step, with counts and no names.
+///
+/// When nothing has a name, lists that keep hashes in their place are looked for. `words` are
+/// further texts that such a hash can stand for. A name that stays unknown is given as `#` and
+/// its hash, which is the same in every version of the program.
 #[must_use]
-pub fn find(held: &Held<'_>, program: Option<Program<'_>>, tell: &dyn Fn(String)) -> Vec<Found> {
+pub fn find(
+    held: &Held<'_>,
+    program: Option<Program<'_>>,
+    words: &[String],
+    tell: &dyn Fn(String),
+) -> Vec<Found> {
     let slots = slots::Slots::new(held);
     tell("names and pointers marked".into());
-    find::Finder::new(slots, program).find(tell)
+    let found = find::Finder::new(slots, program).find(tell);
+    if found.is_empty() {
+        return hashed::Hashed::new(held).find(words, tell);
+    }
+    found
+}
+
+/// Finds the lists that stand ready in the program file itself, so no game has to run. What the
+/// game puts together only when it starts is not in there.
+#[must_use]
+pub fn read_file(
+    image: &PeImage<'_>,
+    words: &[String],
+    build: &str,
+    tell: &dyn Fn(String),
+) -> Option<crate::frozen_types::FrozenTypes> {
+    let parts = (image.data_sections())
+        .filter(|(s, _)| s.virtual_address.is_multiple_of(4096))
+        .map(|(s, bytes)| Part {
+            start: image.preferred_image_base() + u64::from(s.virtual_address),
+            bytes,
+            program: true,
+        });
+    let held = Held::new(parts.collect());
+    let program = Program {
+        base: image.preferred_image_base(),
+        image,
+    };
+    told(find(&held, Some(program), words, tell), build, tell)
 }
 
 /// Finds the lists in the copied `data` of a game. `image` is the program, on disk or as the
@@ -106,6 +145,7 @@ pub fn find(held: &Held<'_>, program: Option<Program<'_>>, tell: &dyn Fn(String)
 pub fn read(
     data: &sledgehammer_emu::process::GameData,
     image: &PeImage<'_>,
+    words: &[String],
     build: &str,
     tell: &dyn Fn(String),
 ) -> Option<crate::frozen_types::FrozenTypes> {
@@ -119,7 +159,14 @@ pub fn read(
         base: data.base,
         image,
     };
-    let found = find(&held, Some(program), tell);
+    told(find(&held, Some(program), words, tell), build, tell)
+}
+
+fn told(
+    found: Vec<Found>,
+    build: &str,
+    tell: &dyn Fn(String),
+) -> Option<crate::frozen_types::FrozenTypes> {
     for f in &found {
         tell(format!("{} types, {:?}", f.types.len(), f.layout));
     }
