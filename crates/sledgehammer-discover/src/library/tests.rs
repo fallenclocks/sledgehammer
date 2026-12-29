@@ -13,9 +13,10 @@ use super::numbers::{Found, Numbers, Shown, Where};
 use super::state::{
     report, Do, Now, Outcome, State, NAMES_IN_DATA, TYPES_IN_MEMORY, WORLD, WORLD_AGAIN,
 };
-use super::{fits, words_of, Answers, Wanted};
+use super::{fits, words_of, Answers, ValueAnswer, Wanted};
 use crate::living::map::Map;
 use crate::living::tests::{look, world, World, PEOPLE_GLOBAL, PLAYER_GLOBAL, PROGRAM};
+use crate::living::ways::{Entries, Length, Slots};
 
 fn wanted() -> Wanted {
     let wanted: Wanted = serde_json::from_value(json!({
@@ -90,6 +91,7 @@ fn made(wanted: &Wanted, answers: &Answers, known: &Known, again: &[Map], state:
         other_starts: again,
         on_screen: &state.on_screen,
         numbers: &state.numbers,
+        walks: &state.walks,
     })
 }
 
@@ -183,13 +185,13 @@ fn a_folder_becomes_a_table_step_by_step() {
     ];
     assert_eq!(ask.what, Do::Answer);
     assert_eq!(ask.about[..5], open, "what matters most first");
-    let found = known.candidates(&wanted, &answers, "b");
+    let found = known.candidates(&wanted, &answers, &BTreeMap::new(), "b");
     assert_eq!(found.things["player"][0].kind, player);
     assert_eq!(found.things["residents"][0].kind, people);
     assert_eq!(found.values["player.health"][0].field, "m_fHealth");
     assert_eq!(found.functions["game.save_game"][0].rva, "0x1200");
     assert!(found.values["player.gold"].is_empty());
-    let page = found.page(&wanted, &state.numbers);
+    let page = found.page(&wanted, &state.numbers, &state.walks);
     assert!(page.contains("Player.m_fHealth at +0x10, f32"), "{page}");
 
     let given = json!({
@@ -500,6 +502,7 @@ fn a_clock_in_the_programs_own_data_is_found_and_becomes_an_id() {
         other_starts: &[],
         on_screen: &state.on_screen,
         numbers: &state.numbers,
+        walks: &state.walks,
     });
     assert_eq!(made.table["ids"]["world.time"]["kind"], "data");
     assert_eq!(made.proofs["world.time"].trust(), Trust::Proven);
@@ -628,8 +631,8 @@ fn what_can_be_decided_is_told_apart_from_what_has_to_wait() {
     let made = made(&wanted, &answers, &known, &[], &state);
     let next = state.next(&wanted, &answers, &made, Now::default());
     let all = next.about.len();
-    let found = known.candidates(&wanted, &answers, "b");
-    let next = next.sorted(&found, &wanted, &state.numbers);
+    let found = known.candidates(&wanted, &answers, &BTreeMap::new(), "b");
+    let next = next.sorted(&found, &wanted, &state.numbers, &state.walks);
     assert!(
         next.about.contains(&"player.health".to_owned()),
         "a name fits"
@@ -650,7 +653,7 @@ fn people_walk_and_their_way_holds() {
     let mut score = |moves, again| {
         wanted.things.get_mut("residents").unwrap().moves = moves;
         known.again = again;
-        let found = known.candidates(&wanted, &Answers::new("b"), "b");
+        let found = known.candidates(&wanted, &Answers::new("b"), &BTreeMap::new(), "b");
         let one = found.things["residents"].iter().find(|c| c.kind == people);
         one.map_or(0, |c| c.score)
     };
@@ -678,4 +681,73 @@ fn a_refusal_ends_everything_with_the_running_game() {
     let next = state.next(&wanted, &answers, &made, now);
     assert_eq!((next.what, next.trouble.len()), (Do::Answer, 1));
     assert!(report(&state, &wanted, &made).contains("was not looked at"));
+}
+
+#[test]
+fn everyone_is_like_the_one_who_was_let_walk() {
+    use super::traces::{Walk, WayTo};
+    let mut wanted = wanted();
+    wanted.things.get_mut("residents").unwrap().moves = Some(true);
+    let mut map = look(false);
+    // Nothing else tells who the people are.
+    let people = map.societies[0];
+    (map.societies, map.world) = (Vec::new(), Vec::new());
+    map.kinds[people].table = Some(0x500);
+    let known = known(Some(map));
+    let found = |walks: &BTreeMap<String, Walk>| {
+        let all = known.candidates(&wanted, &Answers::new("b"), walks, "b");
+        all.things["residents"].first().map(|c| c.kind)
+    };
+    assert_ne!(found(&BTreeMap::new()), Some(people));
+    let way: WayTo = serde_json::from_value(json!({
+        "path": { "global": 0x40, "steps": [8], "offset": 0x20 }, "copies": 2, "table": 0x500,
+    }))
+    .unwrap();
+    let walk = Walk {
+        ways: vec![way],
+        ..Walk::default()
+    };
+    assert_eq!(found(&[("player".to_owned(), walk)].into()), Some(people));
+}
+
+#[test]
+fn a_pool_is_read_with_its_free_places() {
+    let wanted = wanted();
+    let mut map = look(false);
+    let people = map.societies[0];
+    let way = &mut map.kinds[people].ways[0];
+    way.list = Some(Entries {
+        at: Some(0x48),
+        length: Length::Slots,
+        step: 0x2100,
+        in_place: true,
+        slots: Some(Slots {
+            flags: 8,
+            count: 0x10,
+            free: 0x80,
+        }),
+    });
+    way.steps[0].offset = 0x48;
+    let mut answers = Answers::new("b");
+    let answer = json!({ "kind": people, "why": "they are people" });
+    let answer = serde_json::from_value(answer).unwrap();
+    answers.things.insert("residents".into(), answer);
+    let id: ValueAnswer = serde_json::from_value(
+        json!({ "kind": people, "offset": 0, "type": "u32", "why": "one each" }),
+    )
+    .unwrap();
+    answers.values.insert("resident.id".into(), id);
+    let known = known(Some(map));
+    let made = made(&wanted, &answers, &known, &[], &State::default());
+    let list = &made.table["records"]["residents"]["list"];
+    let part = |name: &str| json!(format!("world.residents_{name}"));
+    assert_eq!(
+        (&list["items"], &list["count"]),
+        (&part("first"), &part("count"))
+    );
+    assert_eq!(
+        (&list["flags"], &list["free"]),
+        (&part("flags"), &json!(0x80))
+    );
+    assert_eq!(list["stride"], 0x2100);
 }

@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use super::numbers::Numbers;
+use super::traces::Walk;
 use super::{fits, words_of, Answers, Need, Wanted};
 use crate::frozen_types::{FieldSeen, FrozenTypes, TypeSeen};
 use crate::living::map::{KindSeen, Map};
@@ -170,6 +171,16 @@ fn grade(field: &FieldSeen) -> u8 {
 }
 
 impl Known {
+    /// How large the objects with a table are.
+    #[must_use]
+    pub fn sizes(&self) -> HashMap<u64, u32> {
+        let kinds = self.map.iter().flat_map(|m| &m.kinds);
+        kinds
+            .filter_map(|k| Some((k.table?, u32::try_from(k.size).ok()?)))
+            .filter(|s| s.1 > 0)
+            .collect()
+    }
+
     /// Puts reports of one build together. Where two tell of the same type, the one that knows
     /// more places for sure wins, then the one with more leads, then the earlier one.
     #[must_use]
@@ -444,7 +455,13 @@ impl Known {
 
     /// What could be what, for everything that is wanted and has no answer yet.
     #[must_use]
-    pub fn candidates(&self, wanted: &Wanted, answers: &Answers, build: &str) -> Candidates {
+    pub fn candidates(
+        &self,
+        wanted: &Wanted,
+        answers: &Answers,
+        walks: &BTreeMap<String, Walk>,
+        build: &str,
+    ) -> Candidates {
         let open = |name: &String| !answers.has(name);
         let things = wanted.things.iter().filter(|(n, _)| open(n));
         let values = wanted.values.iter().filter(|(n, _)| open(n));
@@ -452,10 +469,12 @@ impl Known {
         Candidates {
             schema: CANDIDATES_SCHEMA.into(),
             build: build.into(),
-            things: things.map(|(n, t)| (n.clone(), self.things(t))).collect(),
+            things: things
+                .map(|(n, t)| (n.clone(), self.things(t, walks)))
+                .collect(),
             values: values
                 .map(|(n, v)| {
-                    let whose = answers.things.get(&v.of).map(|a| a.kind);
+                    let whose = answers.things.get(&v.of).and_then(|a| a.kind);
                     (n.clone(), self.values(v, &wanted.things[&v.of], whose))
                 })
                 .collect(),
@@ -465,10 +484,17 @@ impl Known {
         }
     }
 
-    fn things(&self, thing: &super::Thing) -> Vec<ThingCandidate> {
+    fn things(&self, thing: &super::Thing, walks: &BTreeMap<String, Walk>) -> Vec<ThingCandidate> {
         let Some(map) = &self.map else {
             return Vec::new();
         };
+        // Who was let walk, such as the player, is often one of the people.
+        let walked: Vec<u64> = (walks.values())
+            .flat_map(|walk| {
+                let first = walk.ways.iter().filter(|w| w.spot == 0);
+                first.filter_map(|w| w.table).chain(walk.table)
+            })
+            .collect();
         let mut out = Vec::new();
         for (kind, k) in map.kinds.iter().enumerate() {
             let name = self.name_of(kind);
@@ -488,6 +514,8 @@ impl Known {
                 score += led;
                 why.push(format!("{class}.{} leads there", field.name));
             }
+            let is_walker = k.table.is_some_and(|t| walked.contains(&t));
+            let one_of_them = thing.moves == Some(true) && k.members >= 6 && is_walker;
             let beside = thing.one && k.members == 1 && self.is_beside_everyone(k);
             if beside {
                 score += 10;
@@ -507,6 +535,10 @@ impl Known {
                     score += 15 - place.min(10) as i32;
                     why.push("it stands in the world".into());
                 }
+                if one_of_them {
+                    score += 25;
+                    why.push("one of them walked and stood when somebody moved it".into());
+                }
                 if k.members < 6 {
                     score -= 20;
                     why.push(format!("against it: there are only {}", k.members));
@@ -521,6 +553,10 @@ impl Known {
                     (true, false) => "against it: some of them move".into(),
                     (false, true) => "against it: none of them moved".into(),
                 });
+            }
+            if thing.moves == Some(false) && is_walker {
+                score -= 25;
+                why.push("against it: one of them walked when somebody moved it".into());
             }
             let holds = |w: &&Way| match &self.again {
                 Some(again) => again.iter().any(|a| w.is_same(a)),
@@ -538,7 +574,9 @@ impl Known {
             if named + led == 0 && !beside {
                 why.push("no name speaks for it".into());
             }
-            let leads = named + led > 0 || beside || (!thing.one && (society || place.is_some()));
+            let leads = named + led > 0
+                || beside
+                || (!thing.one && (society || one_of_them || place.is_some()));
             if score > 0 && leads {
                 out.push(ThingCandidate {
                     score,
@@ -804,7 +842,12 @@ fn whole_number(kind: &str) -> Option<ValueType> {
 impl Candidates {
     /// A page to read, with what matters most first. Everything without an answer is on it.
     #[must_use]
-    pub fn page(&self, wanted: &Wanted, numbers: &BTreeMap<String, Numbers>) -> String {
+    pub fn page(
+        &self,
+        wanted: &Wanted,
+        numbers: &BTreeMap<String, Numbers>,
+        walks: &BTreeMap<String, Walk>,
+    ) -> String {
         let mut out = String::from(
             "What each wanted thing could be, best first. The order is only a guess: decide by \
              what the names and values mean.\n",
@@ -835,6 +878,39 @@ impl Candidates {
                     );
                 }
                 none(&mut out, all.is_empty());
+                if let Some(walk) = walks.get(name).filter(|w| !w.ways.is_empty()) {
+                    let _ = writeln!(
+                        out,
+                        "       {} ways lead to what walked and stood{}:",
+                        walk.ways.len(),
+                        match walk.restarted {
+                            true => ", also after a restart",
+                            false => ". Some only by chance: try them after a restart of the game",
+                        }
+                    );
+                    let mut told: BTreeMap<usize, usize> = BTreeMap::new();
+                    for way in &walk.ways {
+                        let of_spot = told.entry(way.spot).or_default();
+                        *of_spot += 1;
+                        if *of_spot > TOLD {
+                            continue;
+                        }
+                        let copies = match way.copies {
+                            1 => String::new(),
+                            n => format!(" and {} more times", n - 1),
+                        };
+                        let at = way.path.offset;
+                        let answer = way.answer();
+                        let spot = match way.spot {
+                            0 => "",
+                            _ => ", at another spot",
+                        };
+                        let _ = writeln!(
+                            out,
+                            "       {answer} (its position at +{at:#x}{copies}{spot})"
+                        );
+                    }
+                }
                 for (id, found) in numbers {
                     let led = found.led_by();
                     if led.is_empty() || wanted.values.get(id).is_none_or(|v| v.of != *name) {
@@ -874,11 +950,20 @@ impl Candidates {
                     "       had what the screen showed ({}){}:",
                     found.shown.join(", "),
                     match found.places.iter().any(|p| p.moved) {
+                        true if !found.restarted
+                            && found.places.iter().any(|p| p.steps.is_some()) =>
+                        {
+                            ". Some ways hold only by chance: try them after a restart of the game"
+                        }
                         true => "",
                         false => ". It has to change in the game and be passed again",
                     }
                 );
                 for spot in found.places.iter().take(TOLD) {
+                    if spot.steps.is_some() {
+                        let _ = writeln!(out, "       by a way: {}", spot.answer());
+                        continue;
+                    }
                     if spot.global.is_some() {
                         let (answer, hint) = (spot.answer(), spot.hint());
                         let _ = writeln!(out, "       in the program's own data: {answer}{hint}");

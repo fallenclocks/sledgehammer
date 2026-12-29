@@ -9,15 +9,19 @@ use sledgehammer_discover::first_look::{look, user_folders, Options};
 use sledgehammer_discover::frozen_types::{FrozenTypes, FROZEN_TYPES_SCHEMA};
 use sledgehammer_discover::library::ids::{make, Made, Sources};
 use sledgehammer_discover::library::join::{Known, NamedFunction};
-use sledgehammer_discover::library::numbers::{Found, Shown, Where};
+use sledgehammer_discover::library::numbers::{Found, Numbers, Shown, Where};
 use sledgehammer_discover::library::state::{
     report, Do, Now, Outcome, State, NAMES_IN_DATA, NAMES_IN_PROGRAM, STATE_SCHEMA,
     TYPES_IN_MEMORY, WORLD, WORLD_AGAIN,
 };
+use sledgehammer_discover::library::traces::{self, Moved, Sizes, Traces};
 use sledgehammer_discover::library::{Answers, Wanted};
 use sledgehammer_discover::living::map::{Map, LIVING_WORLD_SCHEMA};
+use sledgehammer_discover::living::trace::{Does, Eyes};
+use sledgehammer_discover::living::Moment;
 use sledgehammer_discover::naming::file_sha256;
 use sledgehammer_discover::program_types;
+use sledgehammer_emu::frozen::Source;
 use sledgehammer_index::classes::Classes;
 use sledgehammer_index::{self_names, type_list};
 use sledgehammer_scan::{CodeState, PeImage};
@@ -49,9 +53,12 @@ Options:
   --shown <id=number>   What the game's screen shows for an ID right now (repeatable), such as
                         417, 41.25 or 12:16. It is compared with what the game has at that
                         place. Without a place, it is looked for
+  --walks <thing>       Somebody lets this thing walk straight ahead right now, such as the player
+  --stands <thing>      The same, and it stands still. Walk, stand and walk again: what does the
+                        same is the thing, and the ways to it are looked for
   --copy <how>          How to read a game with readable code: auto, clone or pause, and for the
                         world also live. See `living-world --help`
-  --forget <id>         Drop the numbers that were shown for an ID (repeatable)
+  --forget <id>         Drop the numbers that were shown for an ID, or the walks of a thing
   --again <step>        Do a step again, such as world
   --types <list.json>   Take in a list of types that `types` wrote (repeatable)
   --world <map.json>    Take in a map that `living-world` wrote
@@ -72,6 +79,7 @@ struct Request {
     shown: Vec<(String, String)>,
     again: Vec<String>,
     forget: Vec<String>,
+    moves: Vec<(String, Does)>,
     types: Vec<PathBuf>,
     world: Option<PathBuf>,
     copy: Option<String>,
@@ -96,6 +104,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
         shown: Vec::new(),
         again: Vec::new(),
         forget: Vec::new(),
+        moves: Vec::new(),
         types: Vec::new(),
         world: None,
         copy: None,
@@ -124,6 +133,8 @@ fn parse(args: &[String]) -> Result<Request, String> {
             }
             "--again" => request.again.push(value()?.clone()),
             "--types" => request.types.push(value()?.into()),
+            "--walks" => request.moves.push((value()?.clone(), Does::Walks)),
+            "--stands" => request.moves.push((value()?.clone(), Does::Stands)),
             "--forget" => request.forget.push(value()?.clone()),
             "--copy" => {
                 let how = value()?;
@@ -220,6 +231,14 @@ fn run(request: Request) -> Result<ExitCode, String> {
     for id in &request.forget {
         work.state.on_screen.remove(id);
         work.state.numbers.remove(id);
+        work.state.walks.remove(id);
+        let file = work.file(TRACES);
+        if file.exists() {
+            let mut traces: Traces = read_json(&file)?;
+            traces.numbers.remove(id);
+            traces.walkers.remove(id);
+            write_compact(&file, &traces)?;
+        }
     }
     let exe =
         std::fs::read(&work.state.exe).map_err(|e| format!("{}: {e}", work.state.exe.display()))?;
@@ -248,12 +267,23 @@ fn run(request: Request) -> Result<ExitCode, String> {
     if request.loaded && pid.is_none() {
         return Err("--loaded was given, and the game does not run".into());
     }
+    if !request.moves.is_empty() {
+        // First of all: somebody lets it walk right now.
+        let game = open_game(pid.ok_or("--walks and --stands need the running game")?)?;
+        let sizes = known(&work)?.sizes();
+        follow(&mut work, &wanted, &request.moves, &game, &sizes)?;
+        println!();
+    }
     let mut made;
     let next = loop {
         let known = known(&work)?;
         made = put_together(&work, &wanted, &answers, &known, &image)?;
         let next = work.state.next(&wanted, &answers, &made, now);
         let Do::Run(step) = next.what else { break next };
+        // Whoever moves something waits for what came of it, so the long steps come later.
+        if !request.moves.is_empty() {
+            break next;
+        }
         with_game(
             &mut work,
             step,
@@ -270,7 +300,7 @@ fn run(request: Request) -> Result<ExitCode, String> {
             &seen,
             (&wanted, &answers),
             &request.shown,
-            pid,
+            &open_game(pid.ok_or("--shown needs the running game")?)?,
             &image,
         )?;
         let known = known(&work)?;
@@ -282,12 +312,12 @@ fn run(request: Request) -> Result<ExitCode, String> {
         work.state.next(&wanted, &answers, &made, now)
     };
     let known = known(&work)?;
-    let candidates = known.candidates(&wanted, &answers, &work.state.build);
-    let next = next.sorted(&candidates, &wanted, &work.state.numbers);
+    let candidates = known.candidates(&wanted, &answers, &work.state.walks, &work.state.build);
+    let next = next.sorted(&candidates, &wanted, &work.state.numbers, &work.state.walks);
     write_json(&work.file("candidates.json"), &candidates)?;
     write_text(
         &work.file("candidates.md"),
-        &candidates.page(&wanted, &work.state.numbers),
+        &candidates.page(&wanted, &work.state.numbers, &work.state.walks),
     )?;
     write_json(&work.file("ids.json"), &made.table)?;
     write_json(&work.file("proofs.json"), &made.proofs)?;
@@ -314,6 +344,12 @@ fn run(request: Request) -> Result<ExitCode, String> {
         }
         for name in &next.by_screen {
             println!("  {name}");
+        }
+        for name in &next.by_moving {
+            println!(
+                "\nBy moving it: let {name} walk straight ahead and pass --walks {name}, then \
+                 stand still and pass --stands {name}, then walk again"
+            );
         }
         if !next.nothing.is_empty() {
             println!(
@@ -580,6 +616,7 @@ fn put_together(
         other_starts: &other,
         on_screen: &work.state.on_screen,
         numbers: &work.state.numbers,
+        walks: &work.state.walks,
     }))
 }
 
@@ -725,15 +762,12 @@ fn compare(
     known: &Known,
     (wanted, answers): (&Wanted, &Answers),
     shown: &[(String, String)],
-    pid: Option<u32>,
+    game: &Game,
     image: &PeImage<'_>,
 ) -> Result<(), String> {
-    let pid = pid.ok_or("--shown needs the running game")?;
-    let (base, read) = reader(pid)?;
-    let word = |at: u64| {
-        let mut bytes = [0; 8];
-        read(at, &mut bytes).then_some(bytes)
-    };
+    let mut traces = traces(work, game.start)?;
+    let (base, word) = (game.base, |at: u64| game.word(at));
+    let moment = Moment::with_images(&*game.data, &game.images);
     for (id, text) in shown {
         let number = Shown::parse(text).ok_or("--shown needs a number or a time")?;
         let Some(place) = made.reads.get(id) else {
@@ -748,16 +782,11 @@ fn compare(
                 );
                 continue;
             }
-            // Without an answer, every single thing could be the one.
-            let answer = answers.things.get(&value.of);
-            let roots = match answer.zip(made.roots.get(&value.of)) {
-                Some((thing, (global, steps))) => vec![(thing.kind, *global, steps.clone())],
-                None => known.alone(),
-            };
+            let roots = roots(known, answers, made, &value.of);
             let numbers = work.state.numbers.entry(id.clone()).or_default();
             // Only the first number is looked for in all of the program's data.
             let program = match numbers.shown.is_empty() {
-                true => own_data(image, base, &read),
+                true => own_data(image, base, &|at, into| game.data.read(at, into)),
                 false => Vec::new(),
             };
             let looked = Cell::new(Instant::now());
@@ -771,44 +800,33 @@ fn compare(
                     Some(looked.replace(Instant::now()).elapsed().as_secs_f64())
                 }),
             };
-            let some = |left| match left {
-                1 => "1 place has".into(),
-                n => format!("{n} places have"),
-            };
-            match numbers.look(known, &at, text) {
-                Err(why) => println!("{id}: {why}"),
-                Ok(Found::Nowhere(0)) => println!("{id}: no place has this number"),
-                Ok(Found::Nowhere(left)) => println!(
-                    "{id}: {} had every number before, and not this one, so it was not counted. If \
-                     an earlier one was wrong, begin again with --forget {id}",
-                    some(left).replace(" have", "").replace(" has", "")
-                ),
-                Ok(_) if numbers.best().is_some() => println!(
-                    "{id}: {}. Answer: {}",
-                    match numbers.places.len() {
-                        1 => "one place is left".into(),
-                        n => format!("{n} places are left that always agree, so take the first"),
-                    },
-                    numbers.places[0].answer()
-                ),
-                Ok(Found::Same(left)) => println!(
-                    "{id}: {} this number, which was passed before. Only another one tells more, so \
-                     change it in the game first",
-                    some(left)
-                ),
-                Ok(Found::Left(left)) => {
-                    let (what, then) = match numbers.ran {
-                        true => (" and ran on like this clock", "Pass the time again when half an hour or more is over in the game"),
-                        false => ("", "Change it in the game and pass the new one"),
-                    };
-                    println!("{id}: {} this number{what}. {then}", some(left));
-                    if left <= 5 || numbers.ran {
-                        for spot in numbers.places.iter().take(5) {
-                            println!("  {}{}", spot.answer(), spot.hint());
-                        }
-                    }
+            let by_way = numbers.places.iter().any(|p| p.steps.is_some());
+            let new_start = by_way && !traces.numbers.contains_key(id);
+            let mut found = numbers.look(known, &at, text);
+            // The ways were found in an earlier start of the game.
+            if new_start {
+                if matches!(found, Ok(Found::Left(_) | Found::Same(_))) {
+                    numbers.restarted = true;
+                } else {
+                    println!(
+                        "{id}: no way from the last start of the game holds, so this begins again"
+                    );
+                    *numbers = Numbers::default();
+                    found = Ok(Found::Nowhere(0));
                 }
             }
+            if !matches!(number, Shown::Time(_)) && !numbers.restarted {
+                let trace = traces.numbers.entry(id.clone()).or_default();
+                let left = trace.look(&moment, text);
+                match &left {
+                    Err(why) => println!("{id}: {why}"),
+                    Ok(left) => println!("{id}: in all of the game's memory, {}", says(*left)),
+                }
+                if left.is_ok() && traces::join(numbers, trace, &moment, base, &known.sizes()) > 0 {
+                    found = Ok(Found::Left(numbers.places.len()));
+                }
+            }
+            tell(id, numbers, found);
             continue;
         };
         let Some(has) = place.value(base, &word) else {
@@ -830,17 +848,179 @@ fn compare(
             work.state.numbers.remove(id);
         }
     }
+    write_compact(&work.file(TRACES), &traces)?;
     work.keep()
+}
+
+/// Things from which a value is looked for. Without an answer, every single thing could be the
+/// one.
+fn roots(known: &Known, answers: &Answers, made: &Made, of: &str) -> Vec<(usize, u64, Vec<u32>)> {
+    let kind = answers.things.get(of).and_then(|a| a.kind);
+    match kind.zip(made.roots.get(of)) {
+        Some((kind, (global, steps))) => vec![(kind, *global, steps.clone())],
+        None => known.alone(),
+    }
+}
+
+/// How many places are left, in words.
+fn says(found: Found) -> String {
+    let some = |left| match left {
+        1 => "1 place has".into(),
+        n => format!("{n} places have"),
+    };
+    match found {
+        Found::Nowhere(0) => "no place has this number".into(),
+        Found::Nowhere(left) => format!(
+            "none of the {left} places that are left has this number, so it was not counted"
+        ),
+        Found::Same(left) | Found::Left(left) => format!("{} it", some(left)),
+    }
+}
+
+/// Says what came of a number, and what to do next.
+fn tell(id: &str, numbers: &Numbers, found: Result<Found, String>) {
+    let some = |left| match left {
+        1 => "1 place has".into(),
+        n => format!("{n} places have"),
+    };
+    let ways = numbers.places.iter().any(|p| p.steps.is_some());
+    match found {
+        Err(why) => println!("{id}: {why}"),
+        Ok(Found::Nowhere(0)) => {
+            println!("{id}: nothing that the map leads to has this number");
+        }
+        Ok(Found::Nowhere(left)) => println!(
+            "{id}: {left} places had every number before, and not this one, so it was not \
+             counted. If an earlier one was wrong, begin again with --forget {id}"
+        ),
+        Ok(_) if numbers.best().is_some() => println!(
+            "{id}: {}. Answer: {}",
+            match numbers.places.len() {
+                1 => "one place is left".into(),
+                n => format!("{n} places are left that always agree, so take the first"),
+            },
+            numbers.places[0].answer()
+        ),
+        Ok(Found::Same(left)) => println!(
+            "{id}: {} this number, which was passed before. Only another one tells more, so \
+             change it in the game first",
+            some(left)
+        ),
+        Ok(Found::Left(left)) if ways && !numbers.restarted => {
+            println!(
+                "{id}: {left} ways lead to it, and some only by chance. End the game, start it \
+                 again, load a save and pass the number then: the right ones still hold"
+            );
+        }
+        Ok(Found::Left(left)) => {
+            let (what, then) = match numbers.ran {
+                true => (
+                    " and ran on like this clock",
+                    "Pass the time again when half an hour or more is over in the game",
+                ),
+                false => ("", "Change it in the game and pass the new one"),
+            };
+            println!("{id}: {} this number{what}. {then}", some(left));
+            if left <= 5 || numbers.ran {
+                for spot in numbers.places.iter().take(5) {
+                    println!("  {}{}", spot.answer(), spot.hint());
+                }
+            }
+        }
+    }
+}
+
+/// Looks for a thing while somebody lets it walk or stand.
+fn follow(
+    work: &mut Work,
+    wanted: &Wanted,
+    moves: &[(String, Does)],
+    game: &Game,
+    sizes: &Sizes,
+) -> Result<(), String> {
+    let mut traces = traces(work, game.start)?;
+    let moment = Moment::with_images(&*game.data, &game.images);
+    for (name, does) in moves {
+        let thing = (wanted.things.get(name)).ok_or(format!("nobody asked for '{name}'"))?;
+        if !thing.one {
+            return Err(format!("there are many of '{name}', and nobody moves them"));
+        }
+        let walk = work.state.walks.entry(name.clone()).or_default();
+        walk.places = traces.walkers.remove(name).unwrap_or_default();
+        let eyes = Eyes::running(&moment);
+        let next = match does {
+            Does::Walks => "Now let it stand still and pass --stands",
+            Does::Stands => "Now let it walk again and pass --walks",
+        };
+        match walk.look(&eyes, game.base, game.start, *does, sizes) {
+            Err(why) => println!("{name}: {why}"),
+            Ok(Moved::Nothing) => println!(
+                "{name}: nothing did this, so it was not counted. It has to go on for as long as \
+                 this looks, without a turn or a stop"
+            ),
+            Ok(Moved::Places(all, spot)) => println!(
+                "{name}: {all} places did the same so far, {spot} of them at one spot. {next} {name}"
+            ),
+            Ok(Moved::Ways(ways)) => println!(
+                "{name}: {ways} ways lead to what moved, and some only by chance. End the game, \
+                 start it again, load a save, and let it walk and stand again: the right ones \
+                 still hold"
+            ),
+            Ok(Moved::Held(ways)) if !walk.restarted => println!(
+                "{name}: {ways} ways from the last start of the game hold so far. {next} {name}"
+            ),
+            Ok(Moved::Held(ways)) => println!(
+                "{name}: {ways} ways still hold after a restart. Answer: {}",
+                walk.ways[0].answer()
+            ),
+        }
+        if !walk.places.is_empty() {
+            (traces.walkers).insert(name.clone(), std::mem::take(&mut walk.places));
+        }
+    }
+    write_compact(&work.file(TRACES), &traces)?;
+    work.keep()
+}
+
+/// Addresses in the running game. They are worth nothing in its next start.
+const TRACES: &str = "traces.json";
+
+fn traces(work: &Work, start: u64) -> Result<Traces, String> {
+    let file = work.file(TRACES);
+    let mut traces: Traces = match file.exists() {
+        true => read_json(&file)?,
+        false => Traces::default(),
+    };
+    traces.begin(start);
+    Ok(traces)
 }
 
 /// How long to wait between two looks at a clock.
 const CLOCK: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// The running game. Only its data is read, and only what is asked for.
+struct Game {
+    /// Tells this start of the game from others.
+    start: u64,
+    /// Where the program is.
+    base: u64,
+    data: Box<dyn Source>,
+    /// Where the program and its libraries begin and end.
+    images: Vec<(u64, u64)>,
+}
+
+impl Game {
+    fn word(&self, at: u64) -> Option<[u8; 8]> {
+        let mut bytes = [0; 8];
+        self.data.read(at, &mut bytes).then_some(bytes)
+    }
+}
+
 /// Reads bytes of the game.
-type Reads = Box<dyn Fn(u64, &mut [u8]) -> bool>;
+type Reads<'a> = &'a dyn Fn(u64, &mut [u8]) -> bool;
 
 /// What the program can change of its own data, each part with its place from the program's start.
-fn own_data(image: &PeImage<'_>, base: u64, read: &Reads) -> Vec<(u64, Vec<u8>)> {
+fn own_data(image: &PeImage<'_>, base: u64, read: Reads<'_>) -> Vec<(u64, Vec<u8>)> {
     const WRITABLE: u32 = 0x8000_0000;
     const PIECE: usize = 0x1000;
     let sections = image.sections().iter();
@@ -860,23 +1040,21 @@ fn own_data(image: &PeImage<'_>, base: u64, read: &Reads) -> Vec<(u64, Vec<u8>)>
 }
 
 #[cfg(not(windows))]
-fn reader(_: u32) -> Result<(u64, Reads), String> {
+fn open_game(_: u32) -> Result<Game, String> {
     Err("reading a running game needs Windows".into())
 }
 
-/// Where the program is, and how to read the game while it runs. Only its data is read, and only
-/// what is asked for, so this needs no memory of its own.
 #[cfg(windows)]
-fn reader(pid: u32) -> Result<(u64, Reads), String> {
-    use sledgehammer_emu::frozen::Source as _;
+fn open_game(pid: u32) -> Result<Game, String> {
     use sledgehammer_emu::process::RunningData;
 
     let game = RunningData::open(pid).map_err(|e| e.to_string())?;
-    let base = *game.modules().first().ok_or("no program")?;
-    Ok((
-        base,
-        Box::new(move |at, into: &mut [u8]| game.read(at, into)),
-    ))
+    Ok(Game {
+        start: game.started()?,
+        base: *game.modules().first().ok_or("no program")?,
+        images: game.images.clone(),
+        data: Box::new(game),
+    })
 }
 
 #[cfg(test)]

@@ -38,8 +38,8 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, GetThreadPriority, GetThreadTimes, OpenProcess,
-    OpenThread, SetThreadPriority, PROCESS_CREATE_PROCESS, PROCESS_QUERY_INFORMATION,
+    GetCurrentProcess, GetCurrentThread, GetProcessTimes, GetThreadPriority, GetThreadTimes,
+    OpenProcess, OpenThread, SetThreadPriority, PROCESS_CREATE_PROCESS, PROCESS_QUERY_INFORMATION,
     PROCESS_SUSPEND_RESUME, PROCESS_VM_READ, THREAD_QUERY_INFORMATION,
 };
 
@@ -888,6 +888,21 @@ impl RunningData {
             exe: modules[0].path.clone(),
             images: modules.iter().map(|m| (m.base, m.base + m.size)).collect(),
         })
+    }
+
+    /// When the game was started, which tells two starts of it apart. A process ID can come
+    /// again. The number counts from a day long ago and is only good to be compared.
+    ///
+    /// # Errors
+    /// When Windows does not say.
+    pub fn started(&self) -> Result<u64, String> {
+        let mut times = [FILETIME::default(); 4];
+        let [made, ended, kernel, user] = &mut times;
+        // SAFETY: `game` is open with the right to be asked, and the four places are writable.
+        if unsafe { GetProcessTimes(self.game.0, made, ended, kernel, user) } == 0 {
+            return Err(last_error("asking when the game was started"));
+        }
+        Ok(u64::from(made.dwHighDateTime) << 32 | u64::from(made.dwLowDateTime))
     }
 
     /// The program as it is in memory, with zeros where its code is. Its header comes from

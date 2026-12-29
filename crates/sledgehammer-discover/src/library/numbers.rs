@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::ids::number;
 use super::join::Known;
 use crate::living::names::ValueType;
+use crate::living::trace::Path;
 
 /// Places that are kept. With more, the number was too common, such as 0 or 1.
 const KEPT: usize = 20_000;
@@ -93,7 +94,7 @@ impl Shown {
 
     /// How a value can stand for this: its type, by what it is divided, and whether it is a whole
     /// number of hours with the minutes behind it.
-    fn forms(self) -> &'static [(ValueType, u32, bool)] {
+    pub(super) fn forms(self) -> &'static [(ValueType, u32, bool)] {
         use ValueType::{F32, F64, I32};
         match self {
             Self::Number(_) => &[(F32, 1, false), (I32, 1, false), (F64, 1, false)],
@@ -120,6 +121,9 @@ pub struct Numbers {
     pub shown: Vec<String>,
     /// The places that had them all.
     pub places: Vec<Spot>,
+    /// They were found in one start of the game and were right in another.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restarted: bool,
     /// They were watched for a while, and ran on together like a clock.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ran: bool,
@@ -135,6 +139,10 @@ pub struct Spot {
     /// Or where it is from the start of the program.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub global: Option<u64>,
+    /// With these, the global holds an address: what to add before each further address is
+    /// read. The value is `offset` behind the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<u32>>,
     /// Single things that lead to it, by their place in the map, the nearest first, and the
     /// pointers to follow from each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -197,7 +205,13 @@ impl Spot {
     #[must_use]
     pub fn answer(&self) -> String {
         let place = match (self.global, self.kind) {
-            (Some(global), _) => format!("\"global\": \"{global:#x}\""),
+            (Some(global), _) => match &self.steps {
+                None => format!("\"global\": \"{global:#x}\""),
+                Some(steps) => format!(
+                    "\"global\": \"{global:#x}\", \"steps\": {steps:?}, \"offset\": {}",
+                    self.offset
+                ),
+            },
             (_, kind) => format!(
                 "\"kind\": {}, \"offset\": {}",
                 kind.unwrap_or_default(),
@@ -273,7 +287,16 @@ impl Where<'_> {
 
     fn bytes(&self, spot: &Spot) -> Option<[u8; 8]> {
         if let Some(global) = spot.global {
-            return (self.word)(self.base + global);
+            let Some(steps) = &spot.steps else {
+                return (self.word)(self.base + global);
+            };
+            let path = Path {
+                global,
+                steps: steps.clone(),
+                offset: spot.offset,
+            };
+            let word = |at: u64| Some(u64::from_le_bytes((self.word)(at)?));
+            return (self.word)(path.place(self.base, &word)?);
         }
         let to = |(thing, path): &(usize, Vec<u32>)| self.object(*thing, path);
         let at = spot.from.iter().find_map(to)?;
@@ -286,7 +309,7 @@ impl Numbers {
     #[must_use]
     pub fn sure(&self) -> Option<&Spot> {
         match self.places.as_slice() {
-            [one] if one.moved => Some(one),
+            [one] if one.moved && self.holds(one) => Some(one),
             _ => None,
         }
     }
@@ -297,11 +320,27 @@ impl Numbers {
     pub fn best(&self) -> Option<&Spot> {
         let enough = match self.ran {
             true => self.minutes_apart() >= APART,
-            false => self.shown.len() >= 3,
+            // Another start of the game tells as much as another number.
+            false => self.shown.len() + usize::from(self.restarted) >= 3,
         };
         let copies = enough && self.places.len() <= COPIES && self.places.iter().all(|p| p.moved);
         self.sure()
-            .or_else(|| self.places.first().filter(|_| copies))
+            .or_else(|| self.places.first().filter(|s| copies && self.holds(s)))
+    }
+
+    /// A way that was found backwards from an address can hold by chance, until the game was
+    /// started again.
+    const fn holds(&self, spot: &Spot) -> bool {
+        spot.steps.is_none() || self.restarted
+    }
+
+    /// Takes in places that the search of all memory left, with the ways to them.
+    pub fn take_in(&mut self, shown: &[String], spots: Vec<Spot>) {
+        // Those that are here already had only the numbers since they were found.
+        self.places.retain(|p| p.moved && p.steps.is_none());
+        self.places.extend(spots);
+        self.shown = shown.to_vec();
+        self.restarted = false;
     }
 
     /// The most minutes between the first time on the screen and another, on a clock of 12 hours.
@@ -515,6 +554,7 @@ fn first(known: &Known, at: &Where, shown: Shown) -> Vec<Spot> {
     let blank = |kind, global| Spot {
         kind,
         global,
+        steps: None,
         from: Vec::new(),
         offset: 0,
         value: ValueType::I32,
@@ -543,6 +583,7 @@ fn first(known: &Known, at: &Where, shown: Shown) -> Vec<Spot> {
                 divide,
                 minutes_behind,
                 from: Vec::new(),
+                steps: None,
                 ..*spot
             };
             if one.fits(bytes, shown) {

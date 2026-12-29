@@ -10,6 +10,8 @@ const USER_END: u64 = 1 << 47;
 const PAGES_PER_LEAF: usize = 1 << 20;
 /// Bytes that one thread scans at a time.
 const CHUNK: u64 = 4 << 20;
+/// Bytes that are kept to compare them with what is there later.
+const AT_ONCE: u64 = 1 << 30;
 /// Small reads that lie this close together become one.
 const NEAR: u64 = 4096;
 const LARGEST_READ: u64 = 1 << 20;
@@ -150,6 +152,19 @@ impl<'s> Moment<'s> {
         value.is_multiple_of(8) && self.place(value) == Place::Heap
     }
 
+    /// Whether the game can change what is at `address`.
+    #[must_use]
+    pub fn is_live(&self, address: u64) -> bool {
+        self.place(address).is_live()
+    }
+
+    /// Whether `address` is in the program or library that was loaded at `base`.
+    #[must_use]
+    pub fn is_in(&self, base: u64, address: u64) -> bool {
+        self.end_of(base)
+            .is_some_and(|end| (base..end).contains(&address))
+    }
+
     /// Whether `from..to` is live memory of one piece.
     #[must_use]
     pub fn is_one_piece(&self, from: u64, to: u64) -> bool {
@@ -190,16 +205,57 @@ impl<'s> Moment<'s> {
             .collect();
         in_parallel(pieces.len(), |i| {
             let (start, len) = pieces[i];
-            let mut bytes = vec![0; len as usize];
-            if !self.source.read(start, &mut bytes) {
-                for (n, page) in bytes.chunks_mut(PAGE as usize).enumerate() {
-                    if !self.source.read(start + n as u64 * PAGE, page) {
-                        page.fill(0);
-                    }
+            job(start, &self.piece(start, len))
+        })
+    }
+
+    /// Runs `job` on every piece of live memory as it is now and as `later` has it. For a game
+    /// that runs, `later` is the same and `gap` lets time pass between the two. Only what is
+    /// being compared is in memory, so this needs no copy of the game. The job also gets the
+    /// seconds between the two.
+    pub(super) fn scan_twice<T: Send>(
+        &self,
+        later: &Self,
+        gap: std::time::Duration,
+        job: impl Fn(u64, &[u64], &[u64], f32) -> T + Sync,
+    ) -> Vec<T> {
+        let pieces: Vec<(u64, u64)> = (self.live.iter())
+            .flat_map(|r| {
+                (0..r.len.div_ceil(CHUNK))
+                    .map(|i| (r.start + i * CHUNK, CHUNK.min(r.len - i * CHUNK)))
+            })
+            .collect();
+        let workers = std::thread::available_parallelism().map_or(1, usize::from);
+        // Many at once, so that the waiting does not add up.
+        let at_once = (AT_ONCE / CHUNK) as usize / workers.min(pieces.len().max(1));
+        let batches: Vec<&[(u64, u64)]> = pieces.chunks(at_once.max(1)).collect();
+        let done = in_parallel(batches.len(), |b| {
+            let start = std::time::Instant::now();
+            let before: Vec<Vec<u64>> = (batches[b].iter())
+                .map(|&(start, len)| self.piece(start, len))
+                .collect();
+            std::thread::sleep(gap);
+            let both = batches[b].iter().zip(before);
+            both.map(|(&(at, len), before)| {
+                let now = later.piece(at, len);
+                job(at, &before, &now, start.elapsed().as_secs_f32())
+            })
+            .collect::<Vec<T>>()
+        });
+        done.into_iter().flatten().collect()
+    }
+
+    /// The words of a piece of memory, with zeros for pages that cannot be read.
+    fn piece(&self, start: u64, len: u64) -> Vec<u64> {
+        let mut bytes = vec![0; len as usize];
+        if !self.source.read(start, &mut bytes) {
+            for (n, page) in bytes.chunks_mut(PAGE as usize).enumerate() {
+                if !self.source.read(start + n as u64 * PAGE, page) {
+                    page.fill(0);
                 }
             }
-            job(start, &words(&bytes))
-        })
+        }
+        words(&bytes)
     }
 
     /// The live regions, for [`scan`](Self::scan).

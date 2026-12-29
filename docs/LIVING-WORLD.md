@@ -93,6 +93,8 @@ A map is only of use to a mod when the mod can get there. So each kind also has 
 global 0x3a040 > +0x20, a list with its end behind it, 8 bytes each
 ```
 
+Large games often keep people in a pool: one block with room for a fixed number, and a row of bytes that tells which places are free. The map finds such blocks by their description, where the two addresses, the number of places and the size of one fit each other. A way to one ends with `a list with places that can be free, a pool`.
+
 The tool looks backwards from the things for what points at them, up to a few steps, and keeps only ways that hold in every look. A list counts when it has the members of the kind. Things that there is only one of, such as the player or the clock, are looked for from the globals and from what stands on the ways to everything else. Say what you look for with `--about player` to get those too.
 
 A way can still hold by chance. Start the game again, map it once more and compare: a way that leads to the same kind both times is not a chance. [`library`](LIBRARY.md) does that for you.

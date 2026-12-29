@@ -970,3 +970,135 @@ fn the_functions_behind_a_value_come_from_calls_and_from_the_file() {
     };
     assert!(found.check(&other).is_err(), "it belongs to one build");
 }
+
+#[test]
+fn a_crowd_of_small_numbers_is_not_the_one_who_walks() {
+    use super::trace::{spots, Walker};
+    let mut all: Vec<Walker> = (0..600u32)
+        .map(|i| {
+            // Small numbers that all change some way, each on a page of its own.
+            let turn = i as f32 * 2.4;
+            let by = [turn.cos(), turn.sin(), 0.1].map(|x| x * 1.4);
+            Walker {
+                address: 0x10_0000 + u64::from(i) * 0x1000,
+                at: [1.6 + turn.sin(), turn.cos(), 0.5],
+                speed: 1.4,
+                by,
+            }
+        })
+        .collect();
+    let by = [1.0, 0.9, 0.0];
+    let speed = 1.3454;
+    let player = |i: u64| Walker {
+        address: 0x90_0000 + i * 0x1000,
+        at: [-300.0, 800.0, 45.0 + (i % 3) as f32 * 0.3],
+        speed,
+        by,
+    };
+    all.extend((0..80).map(player));
+    // Many places in one row of numbers are one.
+    all.extend((0..500).map(|i| Walker {
+        address: 0x200_0000 + i * 16,
+        at: [50.0, 50.0, 50.0],
+        speed,
+        by,
+    }));
+    // Around the player are some that go a little to one side. They are a part of that spot.
+    all.extend((0..30).map(|i| Walker {
+        address: 0xC0_0000 + i * 0x1000,
+        by: [1.05, 0.7, 0.0],
+        at: [-299.0, 801.0, 45.0],
+        speed,
+    }));
+    let found = spots(&all, 3);
+    assert_eq!(found.len(), 3);
+    assert!(found[1].iter().all(|w| w.at[0].abs() < 3.0));
+    assert!(found[0].iter().all(|w| w.at[0] < -200.0) && found[0].len() >= 110);
+}
+
+#[test]
+fn a_way_over_the_end_of_an_object_is_noticed() {
+    use super::trace::Path;
+    let word = |at: u64| match at {
+        0x1010 => Some(0x5000),
+        0x5000 => Some(0x1100),
+        0x5140 | 0x5040 => Some(0x6000),
+        _ => Some(0),
+    };
+    let sizes = [(0x100, 0x140)].into();
+    let path = |step| Path {
+        global: 0x10,
+        steps: vec![step],
+        offset: 8,
+    };
+    assert!(path(0x140).leaves(0x1000, &word, &sizes));
+    assert!(!path(0x40).leaves(0x1000, &word, &sizes));
+}
+
+/// Where the pool of cars is described, in an object that a global leads to.
+const CARS_GLOBAL: u64 = 0x2200;
+
+/// The world, and a pool with room for 40 cars.
+fn with_cars(taken: impl Fn(u64) -> bool) -> World {
+    let mut w = world(false, 0);
+    let heap = |at: u64| (at - HEAP) as usize;
+    let (first, step, count) = (HEAP + HEAP_LEN as u64 - 0x6_0000, 0x2100_u64, 40_u64);
+    let mut put = |at: u64, bytes: &[u8]| {
+        w.heap[heap(at)..heap(at) + bytes.len()].copy_from_slice(bytes);
+    };
+    let flags = first + count * step;
+    for i in 0..count {
+        let at = first + i * step;
+        // A car of its own class. What was there before leaves other things in a free place.
+        let table = if taken(i) { SIGN } else { i };
+        put(at, &table.to_le_bytes());
+        put(at + 8, &(i as u32 * 3).to_le_bytes());
+        let used = 7 + i as u8 % 5;
+        put(flags + i, &[if taken(i) { used } else { used | 0x80 }]);
+    }
+    let hub = first - 0x400;
+    for (at, value) in [(0x48, first), (0x50, flags), (0x58, step << 32 | count)] {
+        put(hub + at, &value.to_le_bytes());
+    }
+    let at = CARS_GLOBAL as usize;
+    w.program[at..at + 8].copy_from_slice(&hub.to_le_bytes());
+    w
+}
+
+#[test]
+fn a_pool_tells_who_is_there() {
+    use super::pools::pools;
+    use super::ways::{ways, Goal};
+    let w = with_cars(|i| i % 3 != 1);
+    let image = [(PROGRAM, PROGRAM + 0x3000)];
+    let moments = [Moment::with_images(&w, &image)];
+    let kinds = super::Kinds::find(&moments[0], HashMap::new(), &|_| {});
+    let found = pools(&moments[0]);
+    let [pool] = found.as_slice() else {
+        panic!("{found:?}")
+    };
+    assert_eq!((pool.step, pool.things.len()), (0x2100, 27));
+    assert_eq!(
+        pool.thing(pool.first + 0x2100 * 2 + 9),
+        Some(pool.first + 0x2100 * 2)
+    );
+    assert_eq!(pool.thing(pool.first + 0x2100 + 9), None, "a free place");
+    let kind = pool.kind(&kinds).expect("cars");
+    let slots = pool.slots;
+    assert_eq!((slots.flags, slots.count, slots.free), (8, 16, 0x80));
+
+    let looks = Looks::Copies(&moments);
+    let goals = [Goal::All(kind)];
+    let found = [(kind, pool.clone())];
+    let to = ways(&looks, &kinds, PROGRAM, &goals, &found, &|_| None);
+    let [way] = to[0].as_slice() else {
+        panic!("{to:?}")
+    };
+    assert_eq!((way.global, way.steps[0].offset), (CARS_GLOBAL, 0x48));
+    let list = way.list.expect("a list");
+    assert_eq!(
+        (list.at, list.length, list.step),
+        (Some(0x48), Length::Slots, 0x2100)
+    );
+    assert_eq!(list.slots, Some(slots));
+}

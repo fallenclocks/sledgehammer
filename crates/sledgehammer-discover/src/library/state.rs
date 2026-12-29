@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::ids::{Made, Trust};
 use super::join::Candidates;
 use super::numbers::Numbers;
+use super::traces::Walk;
 use super::{Answers, Need, Wanted};
 
 /// Schema of [`State`].
@@ -46,6 +47,9 @@ pub struct State {
     /// Places of values without a name that had what the screen showed.
     #[serde(default)]
     pub numbers: BTreeMap<String, Numbers>,
+    /// Things that were found by letting them walk and stand, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub walks: BTreeMap<String, Walk>,
 }
 
 /// How a step ended.
@@ -132,6 +136,9 @@ pub struct Next {
     /// Values that the screen is the shortest way to.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub by_screen: Vec<String>,
+    /// Things that are found by letting them walk and stand.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub by_moving: Vec<String>,
     /// Wanted things that nothing speaks for yet.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nothing: Vec<String>,
@@ -249,6 +256,7 @@ impl State {
                     .into(),
                 about: open,
                 by_screen: Vec::new(),
+                by_moving: Vec::new(),
                 nothing: Vec::new(),
                 trouble: Vec::new(),
             };
@@ -278,6 +286,7 @@ impl State {
                     .into(),
                 about: unseen,
                 by_screen: Vec::new(),
+                by_moving: Vec::new(),
                 nothing: Vec::new(),
                 trouble: Vec::new(),
             };
@@ -298,6 +307,7 @@ impl Next {
         found: &Candidates,
         wanted: &Wanted,
         numbers: &BTreeMap<String, Numbers>,
+        walks: &BTreeMap<String, Walk>,
     ) -> Self {
         if self.what != Do::Answer {
             return self;
@@ -309,6 +319,7 @@ impl Next {
                 && numbers.iter().any(|(id, n)| {
                     wanted.values.get(id).is_some_and(|v| v.of == name) && !n.led_by().is_empty()
                 });
+            let sure = sure || walks.get(&name).is_some_and(|w| w.best().is_some());
             let some = found.things.get(&name).is_some_and(|c| !c.is_empty())
                 || found.values.get(&name).is_some_and(|c| !c.is_empty())
                 || found.functions.get(&name).is_some_and(|c| !c.is_empty());
@@ -317,12 +328,16 @@ impl Next {
                 self.about.push(name);
             } else if value.is_some_and(|v| wanted.things[&v.of].one) {
                 self.by_screen.push(name);
+            } else if (wanted.things.get(&name)).is_some_and(|t| t.one && t.moves == Some(true)) {
+                self.by_moving.push(name);
             } else {
                 self.nothing.push(name);
             }
         }
         if self.about.is_empty() {
-            self.text = if self.by_screen.is_empty() {
+            self.text = if self.by_screen.is_empty() && !self.by_moving.is_empty() {
+                "No name fits, so let what is left walk and stand, as told below."
+            } else if self.by_screen.is_empty() {
                 "Nothing speaks for any place of what is left. Put it under \"none\" in \
                  answers.json, each with the reason."
             } else {
@@ -342,6 +357,7 @@ fn say(what: Do, text: &str) -> Next {
         text: text.into(),
         about: Vec::new(),
         by_screen: Vec::new(),
+        by_moving: Vec::new(),
         nothing: Vec::new(),
         trouble: Vec::new(),
     }
