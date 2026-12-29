@@ -36,6 +36,8 @@ Wait for "the game's own noise is known", about a minute. Then play.
 
 **What it needs:** free memory of a quarter more than the game uses, besides 3 GB, because it keeps a copy to compare with. It says so at the start when that is missing.
 
+**Pictures are only taken while the game is in front.** It says "pictures of the game arrive" when the first is there, and tells when none could be taken for 20 seconds.
+
 **What it leaves out:** a picture that is the same as the one before. Pictures end at 9,000 or 2 GB. An overlay on top of the game is in the pictures too.
 
 **Everything stays in that folder on your PC.** It holds pictures of the game, your voice and the game's data, though not its code. Never put it anywhere shared.

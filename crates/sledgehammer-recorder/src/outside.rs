@@ -45,6 +45,8 @@ const OTHER: usize = 6;
 const ROOM: (u32, u64) = (9000, 2 << 30);
 /// Time between two marks for the same value.
 const AGAIN: Duration = Duration::from_secs(2);
+/// Without a picture for so long, that is said.
+const UNSEEN: Duration = Duration::from_secs(20);
 /// Quietest voice.
 const VOICE: f64 = 500.0;
 /// Free memory that stays free.
@@ -162,6 +164,9 @@ pub fn record(
             while !over.load(Ordering::Relaxed) {
                 if side.tick(options) || stop.load(Ordering::Relaxed) {
                     ended.store(true, Ordering::Relaxed);
+                }
+                if let Some(news) = side.news.take() {
+                    say(&news);
                 }
                 std::thread::sleep(TICK);
             }
@@ -332,6 +337,11 @@ struct Side {
     tried: Option<Instant>,
     kept: Option<(Instant, Frame)>,
     asked: Option<Instant>,
+    /// Since when no picture can be taken, and whether that was said.
+    unseen: Instant,
+    told_unseen: bool,
+    /// Something to say.
+    news: Option<String>,
 }
 
 impl Side {
@@ -386,6 +396,9 @@ impl Side {
             tried: None,
             kept: None,
             asked: None,
+            unseen: started,
+            told_unseen: false,
+            news: None,
         })
     }
 
@@ -438,9 +451,22 @@ impl Side {
     fn picture(&mut self, label: &str, always: bool) {
         // The game is not in front, or its window is too small: nothing to see.
         let at = self.now();
-        let Ok((frame, _)) = crate::capture::game_window_full() else {
-            return;
+        let frame = match crate::capture::game_window_full() {
+            Ok((frame, _)) => frame,
+            Err(why) => {
+                // Nobody should play for an hour and find out then.
+                if !self.told_unseen && self.unseen.elapsed() > UNSEEN {
+                    self.told_unseen = true;
+                    self.news = Some(format!("no pictures right now: {why}"));
+                }
+                return;
+            }
         };
+        self.unseen = Instant::now();
+        if self.told_unseen || self.kept.is_none() {
+            self.told_unseen = false;
+            self.news = Some("pictures of the game arrive".into());
+        }
         let frame = frame.resize_fit(DEFAULT_MAX_SIDE);
         let same = self
             .kept
