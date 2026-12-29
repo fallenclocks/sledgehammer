@@ -147,7 +147,14 @@ A framework keeps this file. It holds no addresses and nothing from a game, so i
 
 ## Measured
 
-**On a large commercial game with scrambled code, the first try gave no ID.** The steps ran without trouble: the names took 142 seconds and the world 97, with 9,100 kinds of things, ways to 342 of them and at most 5.5 GB of memory. But the game's names were not read, and the search by screen numbers did not look at the program's own data, where the clock is, nor for money in cents. It does now. In a copy of that game's memory, one amount of money left 7 places, with both known ones among them. The time alone fitted 51,755 places, and that is why the command now watches a clock run. That leaves 50 places after the second time, with the right one second. **The whole command was not tried again on a commercial game yet.**
+**On a large commercial game with scrambled code, the first try gave no ID.** The steps ran without trouble: the names took 142 seconds and the world 97, with 9,100 kinds of things, ways to 342 of them and at most 5.5 GB of memory. But the game's names were not read, and the search by screen numbers did not look at the program's own data, where the clock is, nor for money in cents. It does now. In a copy of that game's memory, one amount of money left 7 places, with both known ones among them. The time alone fitted 51,755 places, and that is why the command now watches a clock run. That leaves 50 places after the second time, with the right one second.
+
+**A second try, with somebody playing in a town, found the clock.** Two times from the screen were enough for the command to offer the right place, and it was the same place after a restart. The money it missed, and it could not tell the player from 134 others. That is why it now [follows numbers through all memory](#when-a-step-finds-nothing) and [asks for a walk](#a-player-without-a-name). On a copy of that game's memory, with the player's true place known from work by hand:
+
+- **Money:** one amount left 445 places in 6 seconds, all 8 true ones among them. From those 8, the right way came first of 22.
+- **The player:** the copy has only one second-long look at a walk, where a running game gives seven. 739,083 places seemed to move. The player's spot came first by a small lead, and the third of the 60 ways to it leads to an object of the player and held in every look. The walk took 11 seconds and 1.3 GB. **Two of the rules for this were made on this copy.**
+
+**Neither was tried in the running game yet, nor after a restart of it.**
 
 The rest was measured on small games that were made for this test and run under Wine, so that every answer could be checked against its source. They have a player, 640 residents, 40 settlements and a clock among other things, and a list of types like that of a large commercial game. **The rules were tuned on them.**
 

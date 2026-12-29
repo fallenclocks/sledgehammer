@@ -11,7 +11,7 @@
 //! that holds by chance does not survive another start of the game, so test them there.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -398,6 +398,10 @@ fn walked(a: [f32; 3], b: [f32; 3], seconds: f32) -> Option<[f32; 3]> {
     if !a.iter().chain(&b).all(good) {
         return None;
     }
+    // A place that was empty and is filled now did not walk there.
+    if [a, b].contains(&[0.0; 3]) {
+        return None;
+    }
     let by = apart(a, b);
     let step = length(by);
     // Directions and parts of a turn stay within one.
@@ -547,20 +551,23 @@ pub fn spots(all: &[Walker], most: usize) -> Vec<Vec<Walker>> {
         firsts.extend(ways);
     }
     let sizes = in_parallel(firsts.len(), |n| pages(&around(&all[firsts[n]])));
-    let mut order: Vec<(usize, usize)> = sizes.into_iter().zip(firsts).collect();
-    order.sort_unstable_by_key(|&(size, i)| (std::cmp::Reverse(size), i));
+    let firsts = firsts.into_iter().map(std::cmp::Reverse);
+    let mut order: BinaryHeap<_> = sizes.into_iter().zip(firsts).collect();
     let mut taken: HashSet<usize> = HashSet::new();
     let mut out = Vec::new();
-    for (_, first) in order {
-        if out.len() == most {
-            break;
-        }
-        if taken.contains(&first) {
+    while let Some((size, first)) = order.pop().filter(|_| out.len() < most) {
+        let mut spot = around(&all[first.0]);
+        spot.retain(|i| !taken.contains(i));
+        // What a larger spot took is gone from this one, so it may not be the next any more.
+        let left = pages(&spot);
+        if left < size {
+            if left > 0 {
+                order.push((left, first));
+            }
             continue;
         }
-        let mut spot = around(&all[first]);
-        spot.retain(|i| taken.insert(*i));
         spot.sort_unstable();
+        taken.extend(&spot);
         out.push(spot.into_iter().map(|i| all[i]).collect());
     }
     out

@@ -1003,9 +1003,17 @@ fn a_crowd_of_small_numbers_is_not_the_one_who_walks() {
         speed,
         by,
     }));
+    // Around the player are some that go a little to one side. They are a part of that spot.
+    all.extend((0..30).map(|i| Walker {
+        address: 0xC0_0000 + i * 0x1000,
+        by: [1.05, 0.7, 0.0],
+        at: [-299.0, 801.0, 45.0],
+        speed,
+    }));
     let found = spots(&all, 3);
     assert_eq!(found.len(), 3);
-    assert!(found[0].iter().all(|w| w.at[0] < -200.0) && found[0].len() == 80);
+    assert!(found[1].iter().all(|w| w.at[0].abs() < 3.0));
+    assert!(found[0].iter().all(|w| w.at[0] < -200.0) && found[0].len() >= 110);
 }
 
 #[test]
