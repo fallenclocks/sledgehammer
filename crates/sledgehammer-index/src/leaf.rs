@@ -343,3 +343,45 @@ fn decode_leaf(
     }
     Ok((end, tails, graph))
 }
+
+#[cfg(test)]
+mod tests {
+    use sledgehammer_scan::testing::{section_rva, PeBuilder, SCN_CODE};
+
+    use super::*;
+
+    fn read(code: &[u8]) -> Option<Getter> {
+        let file = PeBuilder::new()
+            .section(".text", SCN_CODE, [code, &[0xCC; 32]].concat())
+            .build_file();
+        getter(&PeImage::from_file_bytes(&file).unwrap(), section_rva(0))
+    }
+
+    #[test]
+    fn a_getter_tells_the_place_of_its_member() {
+        let of = |argument, place| Some(Getter { argument, place });
+        // lea rax, [rdx+0x128]
+        assert_eq!(read(b"\x48\x8D\x82\x28\x01\0\0\xC3"), of(1, 0x128));
+        // movzx eax, byte ptr [rcx+0x19]
+        assert_eq!(read(b"\x0F\xB6\x41\x19\xC3"), of(0, 0x19));
+        // mov rax, [rcx]
+        assert_eq!(read(b"\x48\x8B\x01\xC3"), of(0, 0));
+        // movss xmm0, [rdx+0x40]
+        assert_eq!(read(b"\xF3\x0F\x10\x42\x40\xC3"), of(1, 0x40));
+    }
+
+    #[test]
+    fn other_small_functions_tell_nothing() {
+        for code in [
+            &b"\x48\x8B\x41\x08\x90\xC3"[..], // something more before the return
+            b"\x48\x8B\x44\xD1\x08\xC3",      // an element of a list
+            b"\x48\x8B\x49\x08\xC3",          // loads into another register
+            b"\x48\x89\x41\x08\xC3",          // writes
+            b"\x48\x8D\x05\x10\0\0\0\xC3",    // a fixed address
+            b"\x48\x8D\x41\xF8\xC3",          // before the object
+            b"\xB8\x01\0\0\0\xC3",            // a number
+        ] {
+            assert_eq!(read(code), None, "{code:02X?}");
+        }
+    }
+}

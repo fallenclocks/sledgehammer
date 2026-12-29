@@ -217,7 +217,9 @@ impl<'h, 'b> Finder<'h, 'b> {
                     let mut seen = HashSet::new();
                     let entries = records[from..].iter();
                     let len = entries
-                        .take_while(|&&r| self.slots.member(r + name).is_some_and(|n| seen.insert(n)))
+                        .take_while(|&&r| {
+                            self.slots.member(r + name).is_some_and(|n| seen.insert(n))
+                        })
                         .count();
                     if len >= 4 {
                         let names: Vec<u64> =
@@ -245,7 +247,9 @@ impl<'h, 'b> Finder<'h, 'b> {
                 Form::Rows { step } => {
                     let step = step as i64;
                     // Behind the name itself, which can be a hash.
-                    let places = (8 - step..=step - 4).step_by(4).filter(|p| ![0, 4].contains(p));
+                    let places = (8 - step..=step - 4)
+                        .step_by(4)
+                        .filter(|p| ![0, 4].contains(p));
                     out.extend(places.map(|p| (of, p)));
                     for record in (8 - step..step).step_by(8).filter(|&r| r != 0) {
                         let form = Form::Pairs {
@@ -264,13 +268,17 @@ impl<'h, 'b> Finder<'h, 'b> {
                 }
                 Form::Pointers { name } => {
                     let name = name as i64;
-                    let places = (0..=252).step_by(4).filter(|p| ![name, name + 4].contains(p));
+                    let places = (0..=252)
+                        .step_by(4)
+                        .filter(|p| ![name, name + 4].contains(p));
                     out.extend(places.map(|p| (of, p)));
                 }
                 Form::Pairs { .. } => {}
             }
             out.retain(|&shape| self.fits(shape, list));
-            out.into_iter().map(|s| (s, list.len.min(20) as f64)).collect::<Vec<_>>()
+            out.into_iter()
+                .map(|s| (s, list.len.min(20) as f64))
+                .collect::<Vec<_>>()
         });
         let mut sums: BTreeMap<Shape, (f64, usize)> = BTreeMap::new();
         for (shape, weight) in votes.into_iter().flatten() {
@@ -305,13 +313,20 @@ impl<'h, 'b> Finder<'h, 'b> {
     /// lists that are known to fit.
     fn ways(&self, shapes: &[Shape], lists: &[Vec<&List>]) -> Vec<Option<(u64, Length)>> {
         let mut starts: HashMap<u64, Vec<(u32, u32, u64)>> = HashMap::new();
-        for (s, &(form, _)) in shapes.iter().enumerate() {
+        for (s, &(form, place)) in shapes.iter().enumerate() {
+            // What an entry holds has to stand in it, and not in the one before or behind it.
+            let (held, step) = match form {
+                Form::Pointers { .. } => (0, 8),
+                Form::Rows { step } => (place, step as i64),
+                Form::Pairs { step, record } => (record, step as i64),
+            };
+            let names: Vec<u64> = (0..step)
+                .step_by(8)
+                .filter(|name| (0..step).contains(&(name + held)))
+                .map(|name| name as u64)
+                .collect();
             for list in &lists[s] {
-                let names = match form {
-                    Form::Pointers { .. } => 0..1,
-                    _ => 0..form.step() / 8,
-                };
-                for name in names.map(|n| n * 8) {
+                for &name in &names {
                     let at = list.at - name;
                     let to = (s as u32, list.len as u32, name);
                     starts.entry(at).or_default().push(to);
@@ -358,6 +373,7 @@ impl<'h, 'b> Finder<'h, 'b> {
     fn is_list(&self, (form, place): Shape, first: u64, len: usize) -> bool {
         let mut names = HashSet::new();
         let (mut unknown, mut placed, mut up, mut last) = (0, 0, 0, None);
+        let mut hashes = 0;
         for i in 0..len {
             let Some((name, record)) = self.entry(form, first, i) else {
                 return false;
@@ -365,6 +381,7 @@ impl<'h, 'b> Finder<'h, 'b> {
             let Some(word) = self.held().word(name) else {
                 return false;
             };
+            hashes += usize::from(self.slots.is_hash(word));
             match self.slots.member(name) {
                 Some(text) if names.insert(text) => {}
                 Some(_) => return false,
@@ -382,12 +399,11 @@ impl<'h, 'b> Finder<'h, 'b> {
             up += usize::from(last.is_some_and(|l| number >= l));
             last = Some(number);
         }
-        let by_hash = || {
-            let word = |i| self.held().word(first + i as u64 * form.step());
-            len > 1 && (0..len).all(|i| word(i).is_some_and(|w| w >> 47 != 0))
-                && (0..len).map(word).is_sorted()
-        };
-        if matches!(form, Form::Pairs { .. }) || by_hash() {
+        if hashes > 0 && hashes + unknown == len {
+            // That such a number has a text says enough. Places can be missing.
+            return true;
+        }
+        if matches!(form, Form::Pairs { .. }) {
             return placed * 2 >= len;
         }
         placed == len && up * 10 >= (len - 1) * 8
@@ -421,19 +437,19 @@ impl<'h, 'b> Finder<'h, 'b> {
         owners
     }
 
-    /// The place near each of `at` that has the most different names, and how many.
+    /// The place near each of `at` that has the most different names, and how many. Where two
+    /// are about as good, one of them belongs to a neighbour, and the closer one is taken.
     fn label(&self, at: &[u64]) -> (i64, usize) {
-        let mut best = (0, 0);
-        for by in (-NEAR..=NEAR).step_by(8) {
-            let names: HashSet<&str> = at
-                .iter()
-                .filter_map(|&a| self.slots.name(plus(a, by)))
-                .collect();
-            if names.len() > best.1 {
-                best = (by, names.len());
-            }
-        }
-        best
+        let counts: Vec<(i64, usize)> = (-NEAR..=NEAR)
+            .step_by(8)
+            .map(|by| {
+                let names = at.iter().filter_map(|&a| self.slots.name(plus(a, by)));
+                (by, names.collect::<HashSet<&str>>().len())
+            })
+            .collect();
+        let most = counts.iter().map(|c| c.1).max().unwrap_or(0);
+        let good = counts.into_iter().filter(|c| c.1 * 10 >= most * 9);
+        good.min_by_key(|c| c.0.abs()).unwrap_or((0, 0))
     }
 
     /// For the shapes whose owners have no name: who points to an owner and has one. Gives the
@@ -445,7 +461,10 @@ impl<'h, 'b> Finder<'h, 'b> {
             for (o, owner) in owners.iter().enumerate() {
                 for by in (0..=BODY).step_by(8) {
                     let to = (s as u32, o as u32, by);
-                    starts.entry(owner.at.wrapping_sub(by)).or_default().push(to);
+                    starts
+                        .entry(owner.at.wrapping_sub(by))
+                        .or_default()
+                        .push(to);
                 }
             }
         }
@@ -531,29 +550,40 @@ impl<'h, 'b> Finder<'h, 'b> {
     }
 
     /// Where a record says what kind of value it has: a pointer to another record, and the
-    /// distance of the name there.
-    fn kind(&self, records: &[u64], types: &HashSet<&str>) -> Option<(i64, i64)> {
+    /// distance of the name there. `types` are the types of the list with their sizes, and
+    /// `to_size` is how far the size stands from the name in them.
+    fn kind(
+        &self,
+        records: &[u64],
+        types: &HashMap<&str, u32>,
+        to_size: i64,
+    ) -> Option<(i64, i64)> {
         let sample: Vec<u64> = (records.iter().copied())
             .step_by(records.len().div_ceil(2000).max(1))
             .collect();
-        let mut best = (0, None);
+        let mut best = ((0, 0), None);
         for at in (0..=120).step_by(8) {
             for name in (0..=64).step_by(8) {
-                let names: Vec<&str> = sample
+                let names: Vec<(&str, u64)> = sample
                     .iter()
                     .filter_map(|&r| self.held().word(plus(r, at)))
                     .filter(|&p| p >> 47 == 0 && self.held().find(p).is_some())
-                    .filter_map(|p| self.slots.name(plus(p, name)))
+                    .filter_map(|p| Some((self.slots.name(plus(p, name))?, p)))
                     .collect();
-                let different: HashSet<&str> = names.iter().copied().collect();
-                let known = different.iter().filter(|n| types.contains(*n)).count();
+                let different: HashSet<&str> = names.iter().map(|n| n.0).collect();
+                let known = different.iter().filter(|n| types.contains_key(*n)).count();
+                let same = |&&(n, p): &&(&str, u64)| {
+                    let size = self.held().half(plus(p, name + to_size));
+                    size.is_some() && size.as_ref() == types.get(n)
+                };
+                let score = (names.len(), names.iter().filter(same).count());
                 // A kind is shared by many members, and some kinds are types of the list.
                 let fits = names.len() * 10 > sample.len()
                     && different.len() >= 3
                     && different.len() * 2 < names.len()
                     && known >= 3;
-                if fits && names.len() > best.0 {
-                    best = (names.len(), Some((at, name)));
+                if fits && score > best.0 {
+                    best = (score, Some((at, name)));
                 }
             }
         }
@@ -611,6 +641,19 @@ impl<'h, 'b> Finder<'h, 'b> {
         if same * 3 > owners.len() {
             return Err("the size is the length of the name".into());
         }
+        let (mut placed, mut places) = (0, 0);
+        for members in types.values().filter(|m| m.len() >= 3) {
+            let all = || members.values().filter_map(|m| m.place);
+            placed += all().count();
+            places += all().collect::<HashSet<u32>>().len();
+        }
+        if places * 5 < placed * 3 {
+            return Err("many members would share a place".into());
+        }
+        let names = || types.values().flat_map(|m| m.values().map(|m| &m.name));
+        if names().collect::<HashSet<_>>().len() * 5 < names().count() * 2 {
+            return Err("the same few names stand everywhere".into());
+        }
         let sizes: BTreeSet<u32> = types.keys().map(|t| t.1).collect();
         let good = types
             .iter()
@@ -632,8 +675,8 @@ impl<'h, 'b> Finder<'h, 'b> {
         }
 
         let records: Vec<u64> = types.values().flat_map(|m| m.keys().copied()).collect();
-        let names: HashSet<&str> = types.keys().map(|t| t.0).collect();
-        let kind = self.kind(&records, &names);
+        let sizes: HashMap<&str, u32> = types.keys().copied().collect();
+        let kind = self.kind(&records, &sizes, by_size - by_name);
         if let Some((at, to_name)) = kind {
             let to_size = to_name + by_size - by_name;
             for (record, member) in types.values_mut().flatten() {
@@ -678,7 +721,10 @@ impl<'h, 'b> Finder<'h, 'b> {
             by_form.entry(Form::Rows { step }).or_default().push(list);
         }
         for (name, list) in self.pointers() {
-            by_form.entry(Form::Pointers { name }).or_default().push(list);
+            by_form
+                .entry(Form::Pointers { name })
+                .or_default()
+                .push(list);
         }
         let lists: usize = by_form.values().map(Vec::len).sum();
         tell(format!("{lists} lists of names"));
@@ -720,11 +766,20 @@ impl<'h, 'b> Finder<'h, 'b> {
         let mut found: Vec<Found> = in_parallel(shapes.len(), |s| {
             let (by, names, _) = labels[s];
             let read = |by, owners: &[Owner]| {
-                self.read(shapes[s], ways[s].ok_or("nobody owns the lists")?, by, owners)
+                self.read(
+                    shapes[s],
+                    ways[s].ok_or("nobody owns the lists")?,
+                    by,
+                    owners,
+                )
             };
             let mut result = read(by, &owners[s]);
             for (by, more, owners) in &up[s] {
-                let other = if *more > names { read(*by, owners) } else { continue };
+                let other = if *more > names {
+                    read(*by, owners)
+                } else {
+                    continue;
+                };
                 let good = |r: &Result<Found, String>| r.as_ref().map_or(0, |f| f.good);
                 if result.is_err() || good(&other) > good(&result) {
                     result = other;

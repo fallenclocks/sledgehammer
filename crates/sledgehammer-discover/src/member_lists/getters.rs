@@ -26,14 +26,19 @@ pub(super) fn fill(held: &Held<'_>, program: Program<'_>, missing: &mut [Missing
     let mut known: HashMap<u32, Option<leaf::Getter>> = HashMap::new();
     let mut read = |address: u64| {
         let at = rva(address)?;
-        let getter = known.entry(at).or_insert_with(|| leaf::getter(program.image, at));
+        let getter = known
+            .entry(at)
+            .or_insert_with(|| leaf::getter(program.image, at));
         getter.map(|g| (at, g))
     };
     let mut places: Vec<BTreeSet<(u32, u32)>> = vec![BTreeSet::new(); missing.len()];
-    // No slot: the record holds the function itself.
+    // No slot: the record holds the function itself. A slot behind the last one belongs to the
+    // next table, so the first slot that gives a place is the one.
     for slot in std::iter::once(None).chain((0..SLOTS).map(Some)) {
+        let open: Vec<bool> = places.iter().map(BTreeSet::is_empty).collect();
         for at in (0..RECORD).step_by(8) {
             let found: Vec<(usize, u32, u32)> = (missing.iter().enumerate())
+                .filter(|(i, _)| open[*i])
                 .filter_map(|(i, (record, _, _))| {
                     let word = held.word(record + at)?;
                     let (code, getter) = match slot {

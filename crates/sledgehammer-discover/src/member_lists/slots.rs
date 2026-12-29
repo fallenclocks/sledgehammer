@@ -63,8 +63,14 @@ impl<'b> Hashes<'b> {
         let parts = held.parts();
         let mut names = HashMap::new();
         let of_parts = in_parallel(parts.len(), |i| {
-            let bytes = if parts[i].program { parts[i].bytes } else { &[] };
-            texts(bytes).map(|t| (fnv(t.as_bytes()), t)).collect::<Vec<_>>()
+            let bytes = if parts[i].program {
+                parts[i].bytes
+            } else {
+                &[]
+            };
+            texts(bytes)
+                .map(|t| (fnv(t.as_bytes()), t))
+                .collect::<Vec<_>>()
         });
         for (hash, text) in of_parts.into_iter().flatten() {
             // Smaller numbers are taken for pointers.
@@ -185,6 +191,11 @@ impl<'h, 'b> Slots<'h, 'b> {
                     .get(i / 64)
                     .is_some_and(|w| w >> (i % 64) & 1 != 0)
         })
+    }
+
+    /// Whether `word` is the hash of a known text.
+    pub(super) fn is_hash(&self, word: u64) -> bool {
+        self.hashes.get(word).is_some()
     }
 
     /// The name at `address`: a pointer to it, its hash, or a short text in place, as

@@ -93,11 +93,7 @@ pub struct Program<'b> {
 /// are read from there, as far as the file holds it in the open. `tell` gets a line for every
 /// step, with counts and no names.
 #[must_use]
-pub fn find(
-    held: &Held<'_>,
-    program: Option<Program<'_>>,
-    tell: &dyn Fn(String),
-) -> Vec<Found> {
+pub fn find(held: &Held<'_>, program: Option<Program<'_>>, tell: &dyn Fn(String)) -> Vec<Found> {
     let slots = slots::Slots::new(held);
     tell("names and pointers marked".into());
     find::Finder::new(slots, program).find(tell)

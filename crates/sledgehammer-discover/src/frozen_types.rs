@@ -24,8 +24,8 @@ pub struct FrozenTypes {
     pub schema: String,
     /// SHA-256 of the program file.
     pub build: String,
-    /// `clone` when the game played on, `pause` when it stood still for the copy, `file` when
-    /// the program file was read and no game.
+    /// `clone` when the game played on, `pause` when it stood still for the copy, `data` when
+    /// only its data was read, and `file` when the program file was read and no game.
     pub copied_by: String,
     /// Where the game's records keep what, for reading them in the running game.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -205,7 +205,7 @@ pub struct FieldSeen {
     /// The value is in a block of its own, and `offset` counts from there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub apart: bool,
-    /// In a program file: how sure the offset is, `sure` or `lead`.
+    /// In a program file or a game's data: how sure the offset is, `sure` or `lead`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grade: Option<String>,
     /// Why it is only a lead: `outside` the type, out of `order`, `shared` with another field,
@@ -216,7 +216,8 @@ pub struct FieldSeen {
     /// The entry describes a part of the field beside it, such as the elements of a list.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub part: bool,
-    /// RVA of the entry, or of the call that hands the field over.
+    /// RVA of the entry, of the call that hands the field over, or in a game's data of the
+    /// small function that told the place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<u32>,
 }
