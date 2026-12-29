@@ -535,7 +535,16 @@ fn a_clock_is_found_by_watching_it_run() {
         let now = game();
         let decimal = |minutes: f64| ((minutes / 60.0) as f32).to_bits().cast_signed();
         let minute = now.floor() as i32;
-        let mut words = vec![minute / 60, minute % 60, decimal(now), minute, -1];
+        // The same minute with the hour 0, which 12:10 can also mean, stands before all.
+        let mut words = vec![
+            0,
+            minute % 60,
+            minute / 60,
+            minute % 60,
+            decimal(now),
+            minute,
+            -1,
+        ];
         words.extend([
             decimal(735.0 + 9.0 * time.get()),
             -1,
@@ -584,23 +593,23 @@ fn a_clock_is_found_by_watching_it_run() {
     let Found::Left(left) = look(&mut numbers, "12:10") else {
         panic!("it runs");
     };
-    assert!(numbers.ran && (3..=4).contains(&left), "{left}");
-    assert_eq!(numbers.places[0].global, Some(0x1000));
+    assert!(numbers.ran && (4..=5).contains(&left), "{left}");
+    assert_eq!(numbers.places[0].global, Some(0x1008));
     assert!(numbers.places[0].minutes_behind);
-    // A few minutes later proves little, half an hour does. All three are copies of one clock,
+    // A few minutes later proves little, half an hour does. All are copies of one clock,
     // so no time ever leaves one alone.
     look(&mut numbers, &shown());
     assert!(numbers.best().is_none());
     time.set(100.0);
     assert_eq!(look(&mut numbers, &shown()), Found::Left(3));
-    assert_eq!(numbers.best().unwrap().global, Some(0x1000));
+    assert_eq!(numbers.best().unwrap().global, Some(0x1008));
 
     // A clock that comes less than two minutes far is not lost to one that runs faster by chance.
     time.set(0.0);
     speed.set(6.0);
     let mut numbers = Numbers::default();
     look(&mut numbers, "12:10");
-    assert_eq!(numbers.places[0].global, Some(0x1000));
+    assert_eq!(numbers.places[0].global, Some(0x1008));
 
     // While time stands still, only the screen can tell them apart.
     runs.set(false);

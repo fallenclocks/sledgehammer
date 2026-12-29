@@ -4,7 +4,7 @@
 //! always lead to, and in the program's own data, where many games keep the clock. A few numbers
 //! one after the other leave one place there, where a search of the whole memory leaves many.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -388,6 +388,8 @@ struct Watched {
     spot: Spot,
     /// Minutes that it ran on in each look.
     steps: Vec<f64>,
+    /// The time that it had at first, and the last time.
+    start: f64,
     last: f64,
 }
 
@@ -410,11 +412,11 @@ impl Watched {
 }
 
 /// Watches places that can be a clock for a while, and says whether any runs like one. Keeps all
-/// of those. The likely ones come first: an hour with its minute, then what most others run
-/// along with. When none runs, time may stand still, and only those that moved like no clock are
+/// of those. The likely ones come first: an hour with its minute, then what most others agree
+/// with. When none runs, time may stand still, and only those that moved like no clock are
 /// gone.
 fn running(at: &Where, spots: Vec<Spot>, shown: Shown) -> (Vec<Spot>, bool) {
-    let (Shown::Time(_), Some(wait)) = (shown, at.wait) else {
+    let (Shown::Time(from), Some(wait)) = (shown, at.wait) else {
         return (spots, false);
     };
     let now = |spot: &Spot| at.bytes(spot).and_then(|b| spot.minutes(b));
@@ -422,6 +424,7 @@ fn running(at: &Where, spots: Vec<Spot>, shown: Shown) -> (Vec<Spot>, bool) {
         .filter_map(|spot| {
             now(&spot).map(|last| Watched {
                 spot,
+                start: last,
                 steps: Vec::new(),
                 last,
             })
@@ -457,13 +460,25 @@ fn running(at: &Where, spots: Vec<Spot>, shown: Shown) -> (Vec<Spot>, bool) {
     }
     let sure = far(&watched, &seconds);
     let (mut run, rest): (Vec<_>, Vec<_>) = watched.into_iter().partition(|w| w.runs(&seconds));
-    let mut fars: Vec<f64> = run.iter().map(Watched::far).collect();
-    fars.sort_by(f64::total_cmp);
-    let along = |w: &Watched| {
-        let from = fars.partition_point(|f| *f < w.far() - MINUTE);
-        fars.partition_point(|f| *f <= w.far() + MINUTE) - from
+    // Copies of the clock say the same time and run as far. Counted by whole minutes, with those
+    // beside them.
+    #[allow(clippy::cast_possible_truncation)]
+    let cell = |w: &Watched| (w.start.round() as i32, w.far().round() as i32);
+    let mut cells: HashMap<(i32, i32), usize> = HashMap::new();
+    for w in &run {
+        *cells.entry(cell(w)).or_default() += 1;
+    }
+    let along = |w: &Watched| -> usize {
+        let (start, far) = cell(w);
+        let beside = (-1..=1).flat_map(|s| (-1..=1).map(move |f| (start + s, far + f)));
+        beside.filter_map(|c| cells.get(&c)).sum()
     };
-    run.sort_by_key(|w| (!w.spot.minutes_behind, std::cmp::Reverse(along(w))));
+    // Midnight is also written as 12:10, but noon is as likely and looks less like chance.
+    let other_half = |w: &Watched| (w.start - f64::from(from)).rem_euclid(DAY) >= DAY / 2.0;
+    run.sort_by_key(|w| {
+        let pair = w.spot.minutes_behind;
+        (!pair, other_half(w), std::cmp::Reverse(along(w)))
+    });
     let ran = !run.is_empty();
     let mut kept: Vec<Spot> = (run.into_iter())
         .map(|w| Spot {
