@@ -494,3 +494,23 @@ fn lists_that_end_with_an_empty_entry_are_found() {
     let without_size = truth.into_iter().map(|t| Truth { size: 0, ..t });
     same(&read(&found), &wanted(&without_size.collect::<Vec<_>>()));
 }
+
+#[test]
+fn enumerations_are_no_types() {
+    let mut memory = Memory::new();
+    let truth = memory.truth();
+    for t in &truth {
+        let rows = memory.room((2 * t.members.len() + 1) * 24);
+        for i in 0..2 * t.members.len() as u64 {
+            let name = memory.text(&format!("{}_VALUE_{i}", t.name));
+            memory.put(rows + i * 24, i);
+            memory.put(rows + i * 24 + 8, name);
+            memory.put(rows + i * 24 + 16, name + 4);
+        }
+        let owner = memory.room(48);
+        let name = memory.text(&t.name);
+        memory.put(owner, name);
+        memory.put(owner + 32, rows);
+    }
+    assert_eq!(memory.find(None).len(), 0);
+}

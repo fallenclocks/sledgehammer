@@ -237,7 +237,18 @@ impl<'h, 'b> Finder<'h, 'b> {
                 return false;
             }
         }
-        are_places(&numbers)
+        are_places(&numbers) && !self.are_addresses(shape, list)
+    }
+
+    /// Whether the numbers at the place of `shape` are halves of addresses. Those of texts that
+    /// stand one behind the other rise as well.
+    fn are_addresses(&self, (form, place): Shape, list: &List) -> bool {
+        let is_address = |&i: &usize| {
+            let record = self.entry(form, list.at, i).map(|e| e.1);
+            let word = record.and_then(|r| self.held().word(plus(r, place) & !7));
+            word.is_some_and(|w| self.held().find(w).is_some())
+        };
+        (0..list.len).filter(is_address).count() * 2 > list.len
     }
 
     /// Whether the names of a list are in order: as texts, or by their hashes.
@@ -812,6 +823,17 @@ impl<'h, 'b> Finder<'h, 'b> {
         }
         if places * 5 < placed * 3 {
             return Err("many members would share a place".into());
+        }
+        // Every second name of an enumeration, say, comes with 0, 2 and 4.
+        let steps = types.values().filter(|m| m.len() >= CLEAR).map(|members| {
+            let places: BTreeSet<u32> = members.values().filter_map(|m| m.place).collect();
+            let places: Vec<u32> = places.into_iter().collect();
+            let steps: HashSet<u32> = places.windows(2).map(|w| w[1] - w[0]).collect();
+            steps.len() < 2
+        });
+        let steps: Vec<bool> = steps.collect();
+        if by_size.is_none() && steps.iter().filter(|&&even| even).count() * 2 > steps.len() {
+            return Err("the numbers only count the names".into());
         }
         let names = || types.values().flat_map(|m| m.values().map(|m| &m.name));
         if names().collect::<HashSet<_>>().len() * 5 < names().count() * 2 {
