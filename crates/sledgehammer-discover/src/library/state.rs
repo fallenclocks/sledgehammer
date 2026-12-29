@@ -75,6 +75,8 @@ pub enum Outcome {
     Failed,
 }
 
+/// A list of names that stands ready in the program file. No game has to run for it.
+pub const NAMES_IN_PROGRAM: &str = "names-in-program";
 /// The game's own list of names, read from its data. The menu is enough for it, and it works
 /// for a game whose code cannot be read.
 pub const NAMES_IN_DATA: &str = "names-in-data";
@@ -137,6 +139,7 @@ fn help(step: &str) -> &'static str {
         "types-in-file" => {
             "Usual. The list in the running game's memory, which comes later, often has more"
         }
+        NAMES_IN_PROGRAM => "Usual. Most games only make the list when they start",
         "own-names" => "Usual. Functions then come from `goals`, see the skill",
         TYPES_IN_MEMORY => "Usual. The list in the data is enough when that step found one",
         NAMES_IN_DATA => {

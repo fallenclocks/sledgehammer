@@ -12,7 +12,7 @@ use sledgehammer_scan::{PeImage, Rva};
 
 use super::join::{type_of, Known};
 use super::numbers::Numbers;
-use super::{Answers, Need, Thing, Wanted};
+use super::{is_hash, Answers, Need, Thing, Wanted};
 use crate::living::names::{field_signatures, ValueType};
 use crate::living::ways::{Length, Way};
 
@@ -441,7 +441,7 @@ impl Maker<'_> {
                 class: class.clone(),
                 offset,
                 value: value.ok_or("its type is not clear: put \"type\" into the answer")?,
-                named: f.grade.as_deref() != Some("lead"),
+                named: f.grade.as_deref() != Some("lead") && !is_hash(&f.name),
                 kind,
             });
         }

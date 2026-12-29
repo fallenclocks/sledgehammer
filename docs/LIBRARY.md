@@ -39,7 +39,7 @@ Everything it writes stays on your PC. `candidates.md` holds names from the game
 
 ## What it does
 
-1. **The files.** It takes the [first look](FIRST-LOOK.md), then the types, members and functions that the program file names. An anti-cheat in the folder ends the work here.
+1. **The files.** It takes the [first look](FIRST-LOOK.md), then the types, members and functions that the program file names. Some games have their whole list of classes and members ready in the program file, and then it is read here, before the game runs. An anti-cheat in the folder ends the work here.
 2. **The names.** At the main menu it reads the game's own list of classes and members, [from its data alone](GAME-TYPES.md#from-the-games-data-alone) and then with its code. A game with scrambled code only gets the first.
 3. **The world.** With a save loaded, it [maps the world](LIVING-WORLD.md): the kinds of things, what each value does, who belongs to whom, and the [way from the program to each of them](LIVING-WORLD.md#ways-from-the-program).
 4. **The candidates.** It joins the names with the map. A kind of thing without a class name gets one when its size and places fit one of the game's types clearly better than any other. The page says so, because that is a guess. For each wanted entry it lists what it could be, best first, and why.
@@ -53,6 +53,7 @@ A step that found nothing does not end the work. The command says what it means 
 | What happened | What it means |
 | --- | --- |
 | No types in the program file | Usual. The list in the running game's memory comes later and often has more |
+| Names such as `#1A2B3C4D` | The game keeps only a hash of each name. Judge those by the type and by what the value did. The hash stays the same after an update |
 | No list of names in the running game | Things have no names. Look at them with `living-world show`, and find the player's values by `--shown` |
 | A step failed twice | The command goes on without it. The log with its name says why. When the cause is gone, use `--again` |
 | The gate refused to look at the running game | The work goes on with the files only. Nothing here goes around the gate |

@@ -10,8 +10,8 @@ use sledgehammer_discover::library::ids::{make, Made, Sources};
 use sledgehammer_discover::library::join::{Known, NamedFunction};
 use sledgehammer_discover::library::numbers::same;
 use sledgehammer_discover::library::state::{
-    report, Do, Now, Outcome, State, NAMES_IN_DATA, STATE_SCHEMA, TYPES_IN_MEMORY, WORLD,
-    WORLD_AGAIN,
+    report, Do, Now, Outcome, State, NAMES_IN_DATA, NAMES_IN_PROGRAM, STATE_SCHEMA,
+    TYPES_IN_MEMORY, WORLD, WORLD_AGAIN,
 };
 use sledgehammer_discover::library::{Answers, Wanted};
 use sledgehammer_discover::living::map::{Map, LIVING_WORLD_SCHEMA};
@@ -410,6 +410,31 @@ fn from_files(work: &mut Work, image: &PeImage<'_>) -> Result<(), String> {
             ))
         })?;
     }
+    if !work.state.is_over(NAMES_IN_PROGRAM) {
+        let to = work.file("names-program.json");
+        let args = [
+            "types".into(),
+            work.state.exe.to_string_lossy().into_owned(),
+            "--data-only".into(),
+            "--out".into(),
+            to.to_string_lossy().into_owned(),
+        ];
+        work.step(NAMES_IN_PROGRAM, |work| {
+            // What an earlier try left is no result of this one.
+            if to.exists() {
+                std::fs::remove_file(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+            }
+            let log = work.file(&format!("{NAMES_IN_PROGRAM}.log"));
+            // It is a short cut. Whatever keeps it from working, the running game can tell more.
+            if let Err(why) = child(&args, &log, LONGEST[0]) {
+                return Ok((false, why.trim_start_matches("error: ").to_owned()));
+            }
+            let report: FrozenTypes = read_json(&to)?;
+            let fields: usize = report.types.iter().map(|t| t.fields.len()).sum();
+            let types = report.types.len();
+            Ok((fields > 0, format!("{types} types with {fields} fields")))
+        })?;
+    }
     if !work.state.scrambled && !work.state.is_over("own-names") {
         work.step("own-names", |work| {
             let report = self_names::learn(image, &work.state.build);
@@ -477,6 +502,7 @@ fn known(work: &Work) -> Result<Known, String> {
     let mut files: Vec<PathBuf> =
         vec![work.file("types-memory.json"), work.file("names-data.json")];
     files.extend((1..9).map(|i| work.file(&format!("types-memory-{i}.json"))));
+    files.push(work.file("names-program.json"));
     files.push(work.file("types-file.json"));
     for path in files.iter().filter(|p| p.exists()) {
         reports.push(read_json(path)?);

@@ -104,6 +104,7 @@ fn word(world: &World) -> impl Fn(u64) -> Option<[u8; 8]> + '_ {
 fn names_are_read_as_words() {
     assert_eq!(words_of("m_fMaxHealth"), ["max", "health"]);
     assert_eq!(words_of("maxHP"), ["max", "hp"]);
+    assert!(words_of("#DEAD10CC").is_empty());
     assert_eq!(words_of("CSaveGameManager"), ["save", "game", "manager"]);
     let asked = ["health".to_owned(), "hit points".into()];
     let not = ["max".to_owned()];

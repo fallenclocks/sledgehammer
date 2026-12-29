@@ -289,9 +289,19 @@ impl Answers {
     }
 }
 
-/// The words of a name: `m_fMaxHealth` has `max` and `health`.
+/// Whether this stands for a name that the game keeps only as a hash, such as `#1A2B3C4D`. It
+/// is good for finding the same thing again after an update, and says nothing.
+#[must_use]
+pub fn is_hash(name: &str) -> bool {
+    name.starts_with('#')
+}
+
+/// The words of a name: `m_fMaxHealth` has `max` and `health`. A hash has none.
 #[must_use]
 pub fn words_of(name: &str) -> Vec<String> {
+    if is_hash(name) {
+        return Vec::new();
+    }
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
     let letters: Vec<char> = name.chars().collect();
