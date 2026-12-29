@@ -137,6 +137,7 @@ For lists with nothing but hashes, the places come first: four or more records, 
 | Made-up Windows program, names as text or only as hashes | 1,868 | 1,868 | 0 | 0 |
 | A large commercial game, main menu | 12,452 | 12,429 | 0 | 23 |
 | Another one, its program file alone | 43,279 | 43,279 | 0 | 0 |
+| The same game, running, main menu | 43,279 | 43,279 | 0 | 0 |
 
 The truth comes from the debug information of Spring, from ROOT's own functions, and from the made-up program itself. ROOT lists 755 fields, so 324 were missed. For CPython it comes from reading its documented tables, which hold 319 entries. Two of the 96 types found there are no types at all. The version before gave nothing for CPython, and the rules for lists with an empty entry at the end were made on it, so it is no blind test.
 
@@ -145,7 +146,7 @@ The first commercial game has nearly half of its functions scrambled in the file
 - **The rules were improved on this same copy**, so it is no blind test. The first built version told 8,120 places right and 2,205 wrong there.
 - **Most of the answer key comes from the same copy**, read by hand. A check from outside is 2,344 places known from the program file alone: the reader names a member at every one of them. Another 2,746 members were found by name only, without a place. The search took 9 seconds and 0.5 GB of memory.
 
-**The second commercial game is scrambled as a whole, and its data is not.** Its list of 6,953 types stands ready in the program file and is read in a second, with no game running. It keeps nothing but 32-bit hashes. The texts in the file name about 5% of the types and 9% of the fields, and a word list taken from the running game about 10% and 36%. The rest are known by their hash. In a copy of the running game, with the data of the program file put in, the search takes about a minute and a half and also gives the size of all but 7 types, with none wrong. The key was read by hand from the same file, places were not compared with objects in the game, and the rules were made on it, so this is no blind test either.
+**The second commercial game is scrambled as a whole, and its data is not.** Its list of 6,953 types stands ready in the program file and is read in a second, with no game running. It keeps nothing but 32-bit hashes. The texts in the file name about 5% of the types and 9% of the fields, and a word list taken from the running game about 10% and 36%. The rest are known by their hash. At the main menu of the running game, the copy takes a second and the search under two minutes, and it also gives the size of all but 7 types, with none wrong. The key was read by hand from the same file, places were not compared with objects in the game, and the rules were made on it, so this is no blind test either.
 
 **Programs without such a list**: OpenTTD, Hedgewars, SuperTuxKart, Warzone 2100, LibreOffice, Chromium and GIMP. The command finds nothing, which is right. FFmpeg keeps its options in such lists, but many of them share a place, so it is refused as well. (Warzone 2100 and Chromium were tried with an earlier version only.) The first version did find 58 types in OpenTTD that are none, and a few false ones in ROOT and Spring. The rules against them were made on these three, so they are no test of those rules any more.
 
