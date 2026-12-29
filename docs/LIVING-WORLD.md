@@ -129,7 +129,7 @@ An update can shuffle the order of the tables, so `carry` first measures on its 
 
 What was found then leads to more (`led` in the file): when a person in both versions points to something in the same place, that is the same thing too, however much the update changed it. Such a match is `sure` when it comes from a sure one that always points there, and the thing kept about its size.
 
-A match that is not sure yet becomes so when a sure one always points to it, when its table shares by far the most functions with the new one, or when it is far ahead once those are ruled out that surely belong elsewhere. For a named value, `carry` also looks at its neighbours: if the nearest ones on both sides still do the same and moved as far, it needs no check, even when it looks different in another save.
+A match that is not sure yet becomes so when a sure one always points to it, when its table shares by far the most functions with the new one, when it is far ahead once those are ruled out that surely belong elsewhere, or when three or more of its values have the same smallest and largest number in both versions, at least two more than with any other kind. What a game defines, such as prices and speeds, stays the same in another save. For a named value, `carry` also looks at its neighbours: if the nearest ones on both sides still do the same and moved as far, it needs no check, even when it looks different in another save.
 
 **Names for an address library.** When you know what a value is, write it down in a file of names. `kind` is the number that `show` gives, and the values are named by the ID that mods will use:
 
@@ -147,6 +147,25 @@ A match that is not sure yet becomes so when a sure one always points to it, whe
   }
 }
 ```
+
+`living-world review old.json new.json --names names.json` shows what is left to decide, and nobody has to play for it: it reads the two maps. Each kind is shown once, whatever number of its values have names. The page tells how it was found, puts its values in both versions side by side, says what surely found kinds lead to it, and lists what else it could be and where the first of those differs. Pass the same program files as for `carry`. Without `--names` it shows every kind that is not sure.
+
+Your answers go into a file, and `carry` and `review` take it with `--decided decisions.json`:
+
+```json
+{
+  "schema": "sledgehammer.living-world-decisions/1",
+  "from": "<build of the old map>",
+  "to": "<build of the new map>",
+  "kinds": [
+    { "from": 412, "to": 398, "why": "the same constants at +0x40 to +0x58" },
+    { "from": 77, "not": [81], "why": "starts with a list, the new one does not" }
+  ],
+  "values": { "weapon.damage": 104 }
+}
+```
+
+`kinds` has the numbers from the page. A kind with `to` is sure, with all its named values. One with `not` is looked for again among the others. `values` tells where a single value is now, in bytes from the start of the object, when the kind is right and the value is not. The answers count as facts, so `carry` can also find what is near them. They fit these two versions only. The page and the answers come from the game's memory: keep both private. When the page does not tell two kinds apart, leave the kind out: its values stay marked to be checked.
 
 `living-world ids map.json names.json game.exe --out ids.json` finds the functions that surely use each value and makes IDs with up to three signatures, each in another function. A value without such code gets an ID too, with its offset and no signature. FableExt then knows it in the listed versions of the game only, and says on others that it is missing, so no mod uses an old offset there. FableExt takes the IDs with `fablex addrlib merge`. After an update, `carry` with `--names names.json --names-out names-new.json` moves the names. What was not found surely gets `"check": true` and no ID until you have looked at it and taken that out.
 
@@ -186,8 +205,8 @@ The method was made while looking at Cataclysm. The first run on Dungeon Crawl d
 
 | Versions | Could be found | Said | Right | Of the sure ones |
 | --- | --- | --- | --- | --- |
-| 0.47.04 to 0.47.05, a small update | 279 | 243 | 234 | 219 of 219 |
-| 0.44.12 to 0.47.04, about two years | 246 | 160 | 148 | 115 of 118 |
+| 0.47.04 to 0.47.05, a small update | 279 | 243 | 234 | 221 of 221 |
+| 0.44.12 to 0.47.04, about two years | 246 | 160 | 148 | 118 of 121 |
 
 People were found again, as sure, both times.
 
