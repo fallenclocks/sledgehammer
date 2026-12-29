@@ -11,6 +11,8 @@
 //! - [`Values`] are what their members hold.
 //! - [`Ties`] are who belongs to whom.
 //! - [`ways`] lead from the program's own globals to the player and to lists of people.
+//! - [`trace`] finds a single place by what it does, such as the player's position while the
+//!   player walks, and how the program gets there.
 //! - [`map`](mod@map) puts them into a report.
 //! - [`code`](mod@code) finds the functions that change what is in it.
 //! - [`carry`](mod@carry) finds the kinds of a report again in another version of the game.
@@ -32,6 +34,7 @@ pub mod tables;
 #[cfg(test)]
 pub(crate) mod tests;
 pub mod ties;
+pub mod trace;
 mod types;
 pub mod values;
 pub mod watch;

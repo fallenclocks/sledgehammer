@@ -22,6 +22,9 @@ pub mod numbers;
 pub mod state;
 #[cfg(test)]
 mod tests;
+pub mod traces;
+#[cfg(test)]
+mod traces_tests;
 
 /// Schema of [`Wanted`].
 pub const WANTED_SCHEMA: &str = "sledgehammer.wanted/1";
@@ -184,7 +187,15 @@ pub struct Answers {
 #[serde(deny_unknown_fields)]
 pub struct ThingAnswer {
     /// Its place in the map.
-    pub kind: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<usize>,
+    /// Or the global that leads to it, from the start of the program, in hex. For a thing that
+    /// was found by moving it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global: Option<String>,
+    /// With `global`: what to add before each further address is read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<u32>,
     /// Why.
     pub why: String,
 }
@@ -202,12 +213,16 @@ pub struct ValueAnswer {
     /// Or the kind of the map that has it, where nothing has names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<usize>,
-    /// Bytes from the start of the object, with `kind`.
+    /// Bytes from the start of the object, with `kind` or `steps`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<u32>,
     /// Or where it is from the start of the program, in hex, for a value that is in no object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub global: Option<String>,
+    /// With these, the global holds an address: what to add before each further address is
+    /// read. The value is `offset` behind the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<u32>>,
     /// How much the game has for one that mods see, such as 100 for an amount in cents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub divide: Option<u32>,
@@ -240,7 +255,10 @@ impl Answers {
     #[must_use]
     pub fn in_program(&self, wanted: &Wanted, thing: &str) -> bool {
         let mut own = wanted.values.iter().filter(|(_, v)| v.of == thing);
-        own.any(|(id, _)| self.values.get(id).is_some_and(|a| a.global.is_some()))
+        own.any(|(id, _)| {
+            let answer = self.values.get(id);
+            answer.is_some_and(|a| a.global.is_some() && a.steps.is_none())
+        })
     }
 
     /// An empty file for a build.

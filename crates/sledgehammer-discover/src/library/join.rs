@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use super::numbers::Numbers;
+use super::traces::Walk;
 use super::{fits, words_of, Answers, Need, Wanted};
 use crate::frozen_types::{FieldSeen, FrozenTypes, TypeSeen};
 use crate::living::map::{KindSeen, Map};
@@ -455,7 +456,7 @@ impl Known {
             things: things.map(|(n, t)| (n.clone(), self.things(t))).collect(),
             values: values
                 .map(|(n, v)| {
-                    let whose = answers.things.get(&v.of).map(|a| a.kind);
+                    let whose = answers.things.get(&v.of).and_then(|a| a.kind);
                     (n.clone(), self.values(v, &wanted.things[&v.of], whose))
                 })
                 .collect(),
@@ -804,7 +805,12 @@ fn whole_number(kind: &str) -> Option<ValueType> {
 impl Candidates {
     /// A page to read, with what matters most first. Everything without an answer is on it.
     #[must_use]
-    pub fn page(&self, wanted: &Wanted, numbers: &BTreeMap<String, Numbers>) -> String {
+    pub fn page(
+        &self,
+        wanted: &Wanted,
+        numbers: &BTreeMap<String, Numbers>,
+        walks: &BTreeMap<String, Walk>,
+    ) -> String {
         let mut out = String::from(
             "What each wanted thing could be, best first. The order is only a guess: decide by \
              what the names and values mean.\n",
@@ -835,6 +841,26 @@ impl Candidates {
                     );
                 }
                 none(&mut out, all.is_empty());
+                if let Some(walk) = walks.get(name).filter(|w| !w.ways.is_empty()) {
+                    let _ = writeln!(
+                        out,
+                        "       {} ways lead to what walked and stood{}:",
+                        walk.ways.len(),
+                        match walk.restarted {
+                            true => ", also after a restart",
+                            false => ". Some only by chance: try them after a restart of the game",
+                        }
+                    );
+                    for way in walk.ways.iter().take(TOLD) {
+                        let copies = match way.copies {
+                            1 => String::new(),
+                            n => format!(" and {} more times", n - 1),
+                        };
+                        let at = way.path.offset;
+                        let answer = way.answer();
+                        let _ = writeln!(out, "       {answer} (its position at +{at:#x}{copies})");
+                    }
+                }
                 for (id, found) in numbers {
                     let led = found.led_by();
                     if led.is_empty() || wanted.values.get(id).is_none_or(|v| v.of != *name) {
@@ -874,11 +900,20 @@ impl Candidates {
                     "       had what the screen showed ({}){}:",
                     found.shown.join(", "),
                     match found.places.iter().any(|p| p.moved) {
+                        true if !found.restarted
+                            && found.places.iter().any(|p| p.steps.is_some()) =>
+                        {
+                            ". Some ways hold only by chance: try them after a restart of the game"
+                        }
                         true => "",
                         false => ". It has to change in the game and be passed again",
                     }
                 );
                 for spot in found.places.iter().take(TOLD) {
+                    if spot.steps.is_some() {
+                        let _ = writeln!(out, "       by a way: {}", spot.answer());
+                        continue;
+                    }
                     if spot.global.is_some() {
                         let (answer, hint) = (spot.answer(), spot.hint());
                         let _ = writeln!(out, "       in the program's own data: {answer}{hint}");

@@ -90,6 +90,7 @@ fn made(wanted: &Wanted, answers: &Answers, known: &Known, again: &[Map], state:
         other_starts: again,
         on_screen: &state.on_screen,
         numbers: &state.numbers,
+        walks: &state.walks,
     })
 }
 
@@ -189,7 +190,7 @@ fn a_folder_becomes_a_table_step_by_step() {
     assert_eq!(found.values["player.health"][0].field, "m_fHealth");
     assert_eq!(found.functions["game.save_game"][0].rva, "0x1200");
     assert!(found.values["player.gold"].is_empty());
-    let page = found.page(&wanted, &state.numbers);
+    let page = found.page(&wanted, &state.numbers, &state.walks);
     assert!(page.contains("Player.m_fHealth at +0x10, f32"), "{page}");
 
     let given = json!({
@@ -500,6 +501,7 @@ fn a_clock_in_the_programs_own_data_is_found_and_becomes_an_id() {
         other_starts: &[],
         on_screen: &state.on_screen,
         numbers: &state.numbers,
+        walks: &state.walks,
     });
     assert_eq!(made.table["ids"]["world.time"]["kind"], "data");
     assert_eq!(made.proofs["world.time"].trust(), Trust::Proven);
@@ -629,7 +631,7 @@ fn what_can_be_decided_is_told_apart_from_what_has_to_wait() {
     let next = state.next(&wanted, &answers, &made, Now::default());
     let all = next.about.len();
     let found = known.candidates(&wanted, &answers, "b");
-    let next = next.sorted(&found, &wanted, &state.numbers);
+    let next = next.sorted(&found, &wanted, &state.numbers, &state.walks);
     assert!(
         next.about.contains(&"player.health".to_owned()),
         "a name fits"

@@ -13,8 +13,10 @@ use sledgehammer_scan::{PeImage, Rva};
 
 use super::join::{type_of, Known};
 use super::numbers::{is_one, one, Numbers};
-use super::{is_hash, Answers, Need, Thing, Wanted};
+use super::traces::Walk;
+use super::{is_hash, Answers, Need, Thing, ThingAnswer, Wanted};
 use crate::living::names::{field_signatures, ValueType};
+use crate::living::trace::Path;
 use crate::living::ways::{Length, Way};
 
 /// What an ID rests on.
@@ -141,6 +143,8 @@ pub struct Sources<'a> {
     pub on_screen: &'a BTreeMap<String, Vec<String>>,
     /// Places that were found by such numbers, by ID.
     pub numbers: &'a BTreeMap<String, Numbers>,
+    /// Things that were found by letting them walk and stand.
+    pub walks: &'a BTreeMap<String, Walk>,
 }
 
 struct Maker<'a> {
@@ -158,7 +162,7 @@ struct Root {
     ids: Vec<String>,
     global: u64,
     steps: Vec<u32>,
-    kind: usize,
+    kind: Option<usize>,
 }
 
 /// Makes the IDs.
@@ -178,7 +182,7 @@ pub fn make(from: Sources<'_>) -> Made {
     for (name, thing) in &wanted.things {
         match answers.things.get(name) {
             Some(answer) => {
-                if let Some(root) = maker.thing(name, thing, answer.kind, &answer.why) {
+                if let Some(root) = maker.thing_of(name, thing, answer) {
                     let way = (root.global, root.steps.clone());
                     maker.made.roots.insert(name.clone(), way);
                     roots.insert(name, root);
@@ -221,6 +225,8 @@ struct Place {
     kind: Option<usize>,
     /// Where it is from the start of the program, for one that is in no object.
     global: Option<u64>,
+    /// With these, the global holds an address and the value is in the object at their end.
+    steps: Option<Vec<u32>>,
     divide: u32,
 }
 
@@ -279,6 +285,91 @@ impl Maker<'_> {
         self.made.proofs.insert(id.into(), proof);
     }
 
+    /// Adds what leads to a thing, by its kind or by a way that the answer gives.
+    fn thing_of(&mut self, name: &str, thing: &Thing, answer: &ThingAnswer) -> Option<Root> {
+        let (Some(global), kind) = (&answer.global, answer.kind) else {
+            if let Some(kind) = answer.kind {
+                return self.thing(name, thing, kind, &answer.why);
+            }
+            let why = "the answer needs a kind or a global".into();
+            self.made.left_out.insert(name.into(), why);
+            return None;
+        };
+        let global = match self.in_data(global) {
+            Ok(global) => global,
+            Err(why) => {
+                self.made.left_out.insert(name.into(), why);
+                return None;
+            }
+        };
+        if !thing.one {
+            let why = "a way to one of them is no way to all";
+            self.made.left_out.insert(name.into(), why.into());
+            return None;
+        }
+        let walk = self.from.walks.get(name);
+        let same = |p: &Path| p.global == global && p.steps == answer.steps;
+        let held = walk.is_some_and(|w| w.restarted && w.ways.iter().any(|w| same(&w.path)));
+        let why = format!("{} (found by letting it walk and stand)", answer.why);
+        let about = format!("Leads to: {}", thing.about);
+        let mut root = self.led(
+            &thing.root,
+            &about,
+            (global, &answer.steps),
+            thing.need,
+            held.then_some(true),
+            &why,
+        );
+        root.kind = kind;
+        Some(root)
+    }
+
+    /// The place of a global that an answer has.
+    fn in_data(&self, global: &str) -> Result<u64, String> {
+        let hex = global.trim_start_matches("0x").trim_start_matches("0X");
+        let at = u64::from_str_radix(hex, 16).map_err(|_| "its global is no hex number")?;
+        let mut sections = self.from.image.sections().iter();
+        match sections.any(|s| s.contains(at) && !s.is_executable()) {
+            true => Ok(at),
+            false => Err(format!("{global} is not in the program's data")),
+        }
+    }
+
+    /// Adds a global and the pointers behind it, for a way that no map has.
+    fn led(
+        &mut self,
+        id: &str,
+        about: &str,
+        (global, steps): (u64, &[u32]),
+        need: Need,
+        restart: Option<bool>,
+        why: &str,
+    ) -> Root {
+        let signatures = self.global_signatures(global);
+        let proof = Proof {
+            need,
+            signatures: signatures.len(),
+            restart,
+            why: why.into(),
+            seen: true,
+            ..Proof::default()
+        };
+        let entry = json!({ "kind": "data", "description": about, "signatures": signatures });
+        self.add(id, entry, global, proof);
+        let mut root = Root {
+            ids: vec![id.into()],
+            global,
+            steps: steps.to_vec(),
+            kind: None,
+        };
+        for (i, &offset) in steps.iter().enumerate() {
+            let step = format!("{id}_way_{}", i + 1);
+            self.pointer(&step, None, None, offset, need, restart);
+            root.ids.push(step);
+        }
+        root
+    }
+
     /// Adds the global and the pointers that lead to a thing, and its list.
     fn thing(&mut self, name: &str, thing: &Thing, kind: usize, why: &str) -> Option<Root> {
         let Some((way, restart)) = self.way(kind) else {
@@ -305,7 +396,7 @@ impl Maker<'_> {
             ids: vec![thing.root.clone()],
             global: way.global,
             steps: Vec::new(),
-            kind,
+            kind: Some(kind),
         };
         let hops = way.steps.len() - usize::from(way.list.is_some_and(|l| l.at.is_some()));
         for (i, step) in way.steps[..hops].iter().enumerate() {
@@ -452,6 +543,7 @@ impl Maker<'_> {
             let value = answer.value.or_else(|| type_of(f, seen));
             return Ok(Place {
                 global: None,
+                steps: None,
                 divide: answer.divide.unwrap_or(1).max(1),
                 class: class.clone(),
                 offset,
@@ -461,18 +553,14 @@ impl Maker<'_> {
             });
         }
         if let Some(global) = &answer.global {
-            let hex = global.trim_start_matches("0x").trim_start_matches("0X");
-            let at = u64::from_str_radix(hex, 16).map_err(|_| "its global is no hex number")?;
-            let sections = self.from.image.sections();
-            if !sections
-                .iter()
-                .any(|s| s.contains(at) && !s.is_executable())
-            {
-                return Err(format!("{global} is not in the program's data"));
-            }
+            let at = self.in_data(global)?;
             return Ok(Place {
                 class: "Unknown".into(),
-                offset: 0,
+                offset: answer
+                    .offset
+                    .filter(|_| answer.steps.is_some())
+                    .unwrap_or(0),
+                steps: answer.steps.clone(),
                 value: answer.value.ok_or("the answer needs a \"type\"")?,
                 named: false,
                 kind: None,
@@ -500,6 +588,7 @@ impl Maker<'_> {
             named: false,
             kind: Some(kind),
             global: None,
+            steps: None,
             divide: answer.divide.unwrap_or(1).max(1),
         })
     }
@@ -557,6 +646,7 @@ impl Maker<'_> {
         let known = self.from.known;
         let table = place.kind.and_then(|k| known.map.as_ref()?.kinds[k].table);
         let signatures = match place.global {
+            Some(_) if place.steps.is_some() => Vec::new(),
             Some(global) => self.global_signatures(global),
             None => self.signatures(table, place.offset),
         };
@@ -569,6 +659,7 @@ impl Maker<'_> {
                 && n.places.iter().any(|s| {
                     (s.kind, s.global, s.offset) == (place.kind, place.global, place.offset)
                         && (s.value, s.divide) == (place.value, place.divide)
+                        && s.steps == place.steps
                 })
         });
         on_screen.extend(spot.into_iter().flat_map(|n| n.shown.clone()));
@@ -582,6 +673,27 @@ impl Maker<'_> {
             on_screen: on_screen.clone(),
             why: answer.why.clone(),
         };
+        if let (Some(global), Some(steps)) = (place.global, &place.steps) {
+            if !self.from.wanted.things[&value.of].one {
+                return Err("a way to one of them is no way to all".into());
+            }
+            let held = self.from.numbers.get(id).is_some_and(|n| n.restarted);
+            let restart = (held && spot.is_some()).then_some(true);
+            let made = entry(&place.class, place.value, signatures, &value.about);
+            let mut proof = proof;
+            proof.seen = true;
+            proof.restart = restart;
+            self.add(id, made, place.offset.into(), proof);
+            let about = format!("Leads to: {}", value.about);
+            let root = format!("{id}_root");
+            let way = (global, steps.as_slice());
+            let root = self.led(&root, &about, way, value.need, restart, &answer.why);
+            for used in &root.ids {
+                self.shown(used, &on_screen);
+            }
+            self.recipe(id, value, &place, root.ids, root.global, root.steps);
+            return Ok(());
+        }
         if let Some(global) = place.global {
             let entry = json!({
                 "kind": "data",
@@ -604,7 +716,7 @@ impl Maker<'_> {
         let made = entry(&place.class, place.value, signatures, &value.about);
         self.add(id, made, place.offset.into(), proof);
 
-        let Some((root, kind)) = root.zip(place.kind) else {
+        let Some((root, kind)) = root.and_then(|r| Some((r, place.kind?))) else {
             let mut why = format!(
                 "nothing leads there yet: `{}` has no answer with a way to it",
                 value.of
@@ -615,7 +727,7 @@ impl Maker<'_> {
             self.made.left_out.insert(format!("{id} way"), why);
             return Ok(());
         };
-        let Some(path) = known.path(root.kind, kind) else {
+        let Some(path) = root.kind.and_then(|from| known.path(from, kind)) else {
             let why = "its place is known, and no way to it from the thing was found";
             self.made.left_out.insert(format!("{id} way"), why.into());
             return Ok(());
@@ -637,27 +749,9 @@ impl Maker<'_> {
         }
         let thing = &self.from.wanted.things[&value.of];
         if thing.one {
-            let object: Vec<String> = root.ids.iter().chain(&hops).cloned().collect();
-            let mut recipe = json!({ "kind": "field", "object": object, "field": id });
-            if place.divide > 1 {
-                recipe["divide"] = json!(place.divide);
-            }
-            if let Some(function) = &value.reads {
-                self.gameplay.insert(function.clone(), recipe.clone());
-            }
-            if let Some(item) = &value.item {
-                self.items.insert(item.clone(), recipe);
-            }
+            let object = root.ids.iter().chain(&hops).cloned().collect();
             let steps = root.steps.iter().copied().chain(path.iter().map(|p| p.1));
-            let read = Read {
-                global: root.global,
-                steps: steps.collect(),
-                offset: place.offset,
-                value: place.value,
-                divide: place.divide,
-                here: false,
-            };
-            self.made.reads.insert(id.into(), read);
+            self.recipe(id, value, &place, object, root.global, steps.collect());
         } else if let (Some(record), Some(list)) = (&value.record, self.records.get_mut(&value.of))
         {
             if record == "id" {
@@ -679,6 +773,37 @@ impl Maker<'_> {
             }
         }
         Ok(())
+    }
+
+    /// How to read a value in the object that these IDs lead to.
+    fn recipe(
+        &mut self,
+        id: &str,
+        value: &super::Value,
+        place: &Place,
+        object: Vec<String>,
+        global: u64,
+        steps: Vec<u32>,
+    ) {
+        let mut recipe = json!({ "kind": "field", "object": object, "field": id });
+        if place.divide > 1 {
+            recipe["divide"] = json!(place.divide);
+        }
+        if let Some(function) = &value.reads {
+            self.gameplay.insert(function.clone(), recipe.clone());
+        }
+        if let Some(item) = &value.item {
+            self.items.insert(item.clone(), recipe);
+        }
+        let read = Read {
+            global,
+            steps,
+            offset: place.offset,
+            value: place.value,
+            divide: place.divide,
+            here: false,
+        };
+        self.made.reads.insert(id.into(), read);
     }
 
     fn function(&mut self, id: &str, answer: &super::FunctionAnswer) -> Result<(), String> {
