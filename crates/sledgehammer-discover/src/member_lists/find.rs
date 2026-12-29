@@ -389,7 +389,7 @@ impl<'h, 'b> Finder<'h, 'b> {
                 None if word >> 47 != 0 => unknown += 1,
                 None => return false,
             }
-            if unknown * 10 > len {
+            if unknown > 1.max(len / 10) {
                 return false;
             }
             let Some(number) = self.held().half(plus(record, place)) else {
@@ -402,6 +402,9 @@ impl<'h, 'b> Finder<'h, 'b> {
         if hashes > 0 && hashes + unknown == len {
             // That such a number has a text says enough. Places can be missing.
             return true;
+        }
+        if unknown * 10 > len {
+            return false;
         }
         if matches!(form, Form::Pairs { .. }) {
             return placed * 2 >= len;
@@ -442,6 +445,8 @@ impl<'h, 'b> Finder<'h, 'b> {
     fn label(&self, at: &[u64]) -> (i64, usize) {
         let counts: Vec<(i64, usize)> = (-NEAR..=NEAR)
             .step_by(8)
+            // The pointer itself is no name, also when what it leads to can be read as one.
+            .filter(|&by| by != 0)
             .map(|by| {
                 let names = at.iter().filter_map(|&a| self.slots.name(plus(a, by)));
                 (by, names.collect::<HashSet<&str>>().len())
@@ -499,6 +504,7 @@ impl<'h, 'b> Finder<'h, 'b> {
         for (((s, _), holders), (by, names)) in groups.iter().zip(labels) {
             let s = *s as usize;
             if names > 1 && names * 10 >= most[s] * 8 && out[s].len() < 8 {
+                let holders = self.pointed_back(holders, owners[s], by);
                 let up = holders.iter().map(|&(at, o)| Owner {
                     at,
                     ..owners[s][o as usize]
@@ -507,6 +513,40 @@ impl<'h, 'b> Finder<'h, 'b> {
             }
         }
         out
+    }
+
+    /// Of the records that lead to an owner, those that it points back to, when nearly every
+    /// owner does so from the same place. The others belong to something else that uses the
+    /// type. `holders` are addresses with the number of the owner, and `name` is where the name
+    /// stands from there.
+    fn pointed_back(&self, holders: &[(u64, u32)], owners: &[Owner], name: i64) -> Vec<(u64, u32)> {
+        let named: Vec<(u64, u32)> = (holders.iter().copied())
+            .filter(|h| self.slots.of_type(plus(h.0, name)).is_some())
+            .collect();
+        let all: HashSet<u32> = named.iter().map(|h| h.1).collect();
+        // From which place of the owner, and to which one of the record.
+        let mut votes: BTreeMap<(i64, i64), HashSet<u32>> = BTreeMap::new();
+        for &(at, o) in &named {
+            for from in (-(BODY as i64)..=NEAR).step_by(8) {
+                let Some(word) = self.held().word(plus(owners[o as usize].at, from)) else {
+                    continue;
+                };
+                let to = word.wrapping_sub(at).cast_signed();
+                if (-NEAR..=NEAR).contains(&to) {
+                    votes.entry((from, to)).or_default().insert(o);
+                }
+            }
+        }
+        let best = votes.into_iter().max_by_key(|v| v.1.len());
+        match best {
+            Some(((from, to), known)) if known.len() * 10 >= all.len() * 9 => {
+                let back = |h: &(u64, u32)| {
+                    self.held().word(plus(owners[h.1 as usize].at, from)) == Some(plus(h.0, to))
+                };
+                named.into_iter().filter(back).collect()
+            }
+            _ => holders.to_vec(),
+        }
     }
 
     /// The largest place in the list of `owner`.
@@ -654,6 +694,11 @@ impl<'h, 'b> Finder<'h, 'b> {
         if names().collect::<HashSet<_>>().len() * 5 < names().count() * 2 {
             return Err("the same few names stand everywhere".into());
         }
+        let words = names().filter(|n| n.len() > 2).count();
+        let type_words = types.keys().filter(|t| t.0.len() > 2).count();
+        if words * 2 < names().count() || type_words * 2 < types.len() {
+            return Err("most names have one or two letters".into());
+        }
         let sizes: BTreeSet<u32> = types.keys().map(|t| t.1).collect();
         let good = types
             .iter()
@@ -661,6 +706,10 @@ impl<'h, 'b> Finder<'h, 'b> {
                 members.len() > 1 && members.values().filter_map(|m| m.place).max() < Some(*size)
             })
             .count();
+        let long = types.values().filter(|m| m.len() > 1).count();
+        if good * 5 < long * 3 {
+            return Err(format!("only {good} of {long} types hold their members"));
+        }
         if good < FEWEST || sizes.len() < 12.min(good / 5) {
             return Err(format!("{} sizes for {good} types", sizes.len()));
         }

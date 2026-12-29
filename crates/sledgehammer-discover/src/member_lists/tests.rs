@@ -253,6 +253,14 @@ fn hashed(memory: &mut Memory, truth: &[Truth]) {
                 _ => memory.put_half(record + 40, *place),
             }
         }
+        // Another record uses the type and has a name of its own.
+        if n % 3 == 0 {
+            let user = memory.room(64);
+            let name = memory.text(&format!("UserOf{n}"));
+            memory.put(user + 16, name);
+            memory.put(user + 32, body);
+            memory.put_half(user + 44, t.size + 8);
+        }
         memory.put(body + 0x40, rows);
         memory.put(body + 0x48, rows + t.members.len() as u64 * 16);
     }
