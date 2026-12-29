@@ -134,7 +134,7 @@ pub struct NamedFunction {
 /// Everything that is known of a build.
 #[derive(Default)]
 pub struct Known {
-    types: Vec<TypeSeen>,
+    pub(super) types: Vec<TypeSeen>,
     by_name: HashMap<String, usize>,
     /// The map.
     pub map: Option<Map>,

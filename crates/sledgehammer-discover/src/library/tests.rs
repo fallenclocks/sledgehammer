@@ -337,7 +337,7 @@ fn what_the_running_game_tells_beats_leads_from_the_file() {
         vec![report(None, &[8, 16]), report(Some("lead"), &[8, 16, 20])],
         None,
     );
-    assert_eq!((known.types().len(), known.types()[0].fields.len()), (1, 2));
+    assert_eq!((known.types.len(), known.types[0].fields.len()), (1, 2));
 }
 
 #[test]
