@@ -30,6 +30,10 @@ const PAIRS: usize = 20;
 const ROUNDS: usize = 8;
 /// Least likeness of a find.
 const LIKE: f64 = 0.6;
+/// Likeness that a find needs when only its rivals are gone.
+const WELL: f64 = 0.8;
+/// Lead that it needs before they are.
+const CLOSE: f64 = 0.1;
 /// Lead from which a find is sure.
 pub const SURE: f64 = 0.3;
 
@@ -94,6 +98,22 @@ pub struct FieldMoved {
     pub to: u32,
     /// It still does the same.
     pub same: bool,
+}
+
+impl KindMoved {
+    /// Whether the value of the kind is surely the one it was, when the kind is: it still
+    /// does the same, or the nearest ones on both sides that do moved exactly as far. Another
+    /// world can make a value look different.
+    #[must_use]
+    pub fn kept(&self, field: &FieldMoved) -> bool {
+        let far = |f: &FieldMoved| i64::from(f.to) - i64::from(f.from);
+        let same = || self.fields.iter().filter(|f| f.same);
+        let before = same().rfind(|f| f.from < field.from);
+        let behind = same().find(|f| f.from > field.from);
+        field.same
+            || before.is_some_and(|f| far(f) == far(field))
+                && behind.is_some_and(|f| far(f) == far(field))
+    }
 }
 
 /// A place in the other map with how much speaks for it.
@@ -179,11 +199,34 @@ pub fn carry_with(old: &Map, new: &Map, tables: &Pairs) -> Carried {
     sure.extend(leads.iter().filter(|l| *l.1 >= SURE).map(|l| *l.0));
     let led = follow(old, new, &mut found, &mut sure, &known);
     let rest = the_rest(old, new, &found);
-    let mut pairs: Vec<(usize, usize)> = found
-        .iter()
-        .map(|(&k, &j)| (k, j))
-        .chain(rest.iter().copied())
+    found.extend(rest.iter().copied());
+    let scores: HashMap<usize, Vec<Candidate>> = (looked_for.iter().zip(&candidates))
+        .map(|(&k, all)| {
+            let all = all.iter();
+            let score = |&(s, j): &Candidate| (s + one.around(&other, &found, &order, k, j), j);
+            (k, all.map(score).collect())
+        })
         .collect();
+    let same_size = |k: usize, j: usize| old.kinds[k].size == new.kinds[j].size;
+    let how = |k: usize| {
+        if leads.contains_key(&k) {
+            By::Looks
+        } else if named.contains_key(&k) {
+            By::Code
+        } else {
+            By::Led
+        }
+    };
+    let agreed = Agreed::new(old, new, &found, tables, &how);
+    loop {
+        let before = sure.len();
+        agreed.confirm(&mut sure);
+        left_over(&scores, &found, &leads, &same_size, &mut sure);
+        if sure.len() == before {
+            break;
+        }
+    }
+    let mut pairs: Vec<(usize, usize)> = found.iter().map(|(&k, &j)| (k, j)).collect();
     pairs.sort_unstable();
     let kinds = in_parallel(pairs.len(), |i| {
         let (from, to) = pairs[i];
@@ -300,12 +343,7 @@ fn follow(
     for _ in 0..ROUNDS {
         let told = in_parallel(ask.len(), |i| {
             let (one, other) = (&old.kinds[ask[i].0], &new.kinds[ask[i].1]);
-            let to = |kind: &KindSeen| -> HashMap<u32, (usize, bool)> {
-                let most = kind.fields.iter().filter(|f| f.share >= 0.5);
-                most.filter_map(|f| Some((f.offset, (f.to?, f.share >= 1.0))))
-                    .collect()
-            };
-            let (here, there) = (to(one), to(other));
+            let (here, there) = (leads_to(one), leads_to(other));
             if here.is_empty() || there.is_empty() {
                 return Vec::new();
             }
@@ -349,6 +387,141 @@ fn follow(
         sure.extend(ask.iter().filter(kept).map(|a| a.0));
     }
     led
+}
+
+/// What else makes a find sure: that all sure ones agree on it which lead to it, or that its
+/// table shares more functions with this one than with any other. Neither had a say in finding
+/// it by its looks.
+struct Agreed {
+    found: HashMap<usize, usize>,
+    /// For each find those that every member of it leads to, in both maps.
+    leads: Vec<(usize, Vec<usize>)>,
+    by_table: Vec<usize>,
+}
+
+impl Agreed {
+    fn new(
+        old: &Map,
+        new: &Map,
+        found: &HashMap<usize, usize>,
+        tables: &Pairs,
+        by: &dyn Fn(usize) -> By,
+    ) -> Self {
+        let all: Vec<(usize, usize)> = found.iter().map(|(&k, &j)| (k, j)).collect();
+        let leads: Vec<Vec<(usize, usize, bool)>> = in_parallel(all.len(), |i| {
+            let (one, other) = (&old.kinds[all[i].0], &new.kinds[all[i].1]);
+            let (here, there) = (leads_to(one), leads_to(other));
+            if here.is_empty() || there.is_empty() {
+                return Vec::new();
+            }
+            // Without what was found: a pair of values must not rest on what it is to prove.
+            let fields = align(&one.fields, &other.fields, &|_, _| 0.0).1;
+            if !starts(one, &fields) {
+                return Vec::new();
+            }
+            (fields.iter())
+                .filter_map(|f| {
+                    let (k, j) = (here.get(&f.from)?, there.get(&f.to)?);
+                    Some((k.0, j.0, k.1 && j.1))
+                })
+                .collect()
+        });
+        let back: HashMap<usize, usize> = all.iter().map(|&(k, j)| (j, k)).collect();
+        let mut against: HashSet<usize> = HashSet::new();
+        for (k, j, _) in leads.iter().flatten() {
+            if found.get(k).is_some_and(|to| to != j) {
+                against.insert(*k);
+            }
+            against.extend(back.get(j).filter(|from| *from != k));
+        }
+        let fits = |k: usize, j: usize| {
+            let (a, b) = (old.kinds[k].size, new.kinds[j].size);
+            // A table that was cut can be the wrong one. Another size speaks for that.
+            let kept = by(k) != By::Code || a == b;
+            found.get(&k) == Some(&j)
+                && !against.contains(&k)
+                && kept
+                && 3 * a.abs_diff(b) < a.max(b)
+        };
+        let by_table = |&&(k, j): &&(usize, usize)| {
+            let table = old.kinds[k].table.and_then(|t| tables.likely.get(&t));
+            // Sister classes share the functions of their parent, and are led to from the same
+            // place. Only the looks tell them apart.
+            by(k) == By::Looks
+                && table.is_some()
+                && table.copied() == new.kinds[j].table
+                && fits(k, j)
+        };
+        Self {
+            by_table: all.iter().filter(by_table).map(|p| p.0).collect(),
+            leads: (all.iter().zip(&leads))
+                .map(|(p, to)| {
+                    let to = to.iter().filter(|l| l.2 && fits(l.0, l.1));
+                    (p.0, to.map(|l| l.0).collect())
+                })
+                .collect(),
+            found: found.clone(),
+        }
+    }
+
+    /// Adds the finds that this makes sure.
+    fn confirm(&self, sure: &mut HashSet<usize>) {
+        debug_assert!(sure.iter().all(|k| self.found.contains_key(k)));
+        sure.extend(&self.by_table);
+        loop {
+            let before = sure.len();
+            for (k, to) in &self.leads {
+                if sure.contains(k) {
+                    sure.extend(to);
+                }
+            }
+            if sure.len() == before {
+                break;
+            }
+        }
+    }
+}
+
+/// Adds the finds that are far enough ahead once the ones are gone that surely belong elsewhere.
+fn left_over(
+    scores: &HashMap<usize, Vec<Candidate>>,
+    found: &HashMap<usize, usize>,
+    leads: &HashMap<usize, f64>,
+    same_size: &dyn Fn(usize, usize) -> bool,
+    sure: &mut HashSet<usize>,
+) {
+    let gone: HashSet<usize> = sure.iter().map(|k| found[k]).collect();
+    let mut wanted: HashMap<usize, Vec<Candidate>> = HashMap::new();
+    for (&k, all) in scores.iter().filter(|s| !sure.contains(s.0)) {
+        for &(score, j) in all {
+            wanted.entry(j).or_default().push((score, k));
+        }
+    }
+    let ahead: Vec<usize> = (leads.iter())
+        .filter(|&(k, &lead)| !sure.contains(k) && lead >= CLOSE && same_size(*k, found[k]))
+        .map(|l| *l.0)
+        .filter(|&k| {
+            let j = found[&k];
+            let of = |all: &[Candidate], me: usize| all.iter().find(|c| c.1 == me).map(|c| c.0);
+            let Some(score) = of(&scores[&k], j) else {
+                return false;
+            };
+            let here = scores[&k]
+                .iter()
+                .filter(|c| c.1 != j && !gone.contains(&c.1));
+            let there = wanted[&j].iter().filter(|c| c.1 != k);
+            let next = here.chain(there).map(|c| c.0).fold(0.0, f64::max);
+            score >= WELL && score - next >= SURE
+        })
+        .collect();
+    sure.extend(ahead);
+}
+
+/// What most members of a kind lead to, by the place in them, and whether all do.
+fn leads_to(kind: &KindSeen) -> HashMap<u32, (usize, bool)> {
+    let most = kind.fields.iter().filter(|f| f.share >= 0.5);
+    most.filter_map(|f| Some((f.offset, (f.to?, f.share >= 1.0))))
+        .collect()
 }
 
 /// Kinds that are the only one left on both sides of those with the same table, when another
@@ -739,5 +912,42 @@ impl Carried {
             );
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_find_is_sure_when_its_rivals_belong_elsewhere() {
+        // 1 looks like 11 and nearly as much like 12, which surely is 2.
+        let scores = HashMap::from([
+            (1, vec![(1.0, 11), (0.85, 12)]),
+            (2, vec![(1.5, 12), (0.9, 11)]),
+        ]);
+        let found = HashMap::from([(1, 11), (2, 12)]);
+        let ask = |lead: f64, sure: &[usize], same: bool| {
+            let mut sure: HashSet<usize> = sure.iter().copied().collect();
+            let leads = HashMap::from([(1, lead)]);
+            left_over(&scores, &found, &leads, &|_, _| same, &mut sure);
+            sure.contains(&1)
+        };
+        assert!(ask(0.1, &[2], true));
+        assert!(!ask(0.1, &[], true));
+        assert!(!ask(0.05, &[2], true));
+        assert!(!ask(0.1, &[2], false));
+    }
+
+    #[test]
+    fn what_sure_finds_lead_to_is_sure() {
+        let agreed = Agreed {
+            found: (1..=5).map(|k| (k, k)).collect(),
+            leads: vec![(1, vec![2]), (2, vec![3]), (4, vec![5])],
+            by_table: Vec::new(),
+        };
+        let mut sure = HashSet::from([1]);
+        agreed.confirm(&mut sure);
+        assert_eq!(sure, [1, 2, 3].into());
     }
 }

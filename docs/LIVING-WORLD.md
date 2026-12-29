@@ -129,6 +129,8 @@ An update can shuffle the order of the tables, so `carry` first measures on its 
 
 What was found then leads to more (`led` in the file): when a person in both versions points to something in the same place, that is the same thing too, however much the update changed it. Such a match is `sure` when it comes from a sure one that always points there, and the thing kept about its size.
 
+A match that is not sure yet becomes so when a sure one always points to it, when its table shares by far the most functions with the new one, or when it is far ahead once those are ruled out that surely belong elsewhere. For a named value, `carry` also looks at its neighbours: if the nearest ones on both sides still do the same and moved as far, it needs no check, even when it looks different in another save.
+
 **Names for an address library.** When you know what a value is, write it down in a file of names. `kind` is the number that `show` gives, and the values are named by the ID that mods will use:
 
 ```json
@@ -184,8 +186,8 @@ The method was made while looking at Cataclysm. The first run on Dungeon Crawl d
 
 | Versions | Could be found | Said | Right | Of the sure ones |
 | --- | --- | --- | --- | --- |
-| 0.47.04 to 0.47.05, a small update | 279 | 243 | 234 | 202 of 202 |
-| 0.44.12 to 0.47.04, about two years | 246 | 160 | 148 | 101 of 104 |
+| 0.47.04 to 0.47.05, a small update | 279 | 243 | 234 | 219 of 219 |
+| 0.44.12 to 0.47.04, about two years | 246 | 160 | 148 | 115 of 118 |
 
 People were found again, as sure, both times.
 
@@ -218,14 +220,14 @@ Most of the changed ones had grown too much for the limits, so `carry` now follo
 
 | Update, both program files | Right | Wrong | Not found | Of the sure ones | Changed classes found |
 | --- | --- | --- | --- | --- | --- |
-| 2.21 to 2.31 | 1,519 of 1,698 (89%) | 6 | 173 | 1,396 of 1,397 | 10 of 24 |
-| 2.21 to 2.51 | 1,420 of 1,685 (84%) | 15 | 250 | 1,204 of 1,204 | 75 of 103, before 53 |
-| 2.31 to 2.51 | 1,418 of 1,656 (86%) | 7 | 231 | 1,199 of 1,199 | 65 of 94 |
-| 2.21 to 2.51, no function matched by text | 1,157 (69%) | 22 | 506 | 829 of 830 | 71 of 103 |
+| 2.21 to 2.31 | 1,519 of 1,698 (89%) | 6 | 173 | 1,432 of 1,433 | 10 of 24 |
+| 2.21 to 2.51 | 1,420 of 1,685 (84%) | 15 | 250 | 1,274 of 1,274 | 75 of 103, before 53 |
+| 2.31 to 2.51 | 1,418 of 1,656 (86%) | 7 | 231 | 1,280 of 1,280 | 65 of 94 |
+| 2.21 to 2.51, no function matched by text | 1,157 (69%) | 22 | 506 | 917 of 918 | 71 of 103 |
 
 A few more sure finds are wrong among classes with fewer than 12 members and among those without a name in both, which the table leaves out.
 
-**Names and IDs.** 621 values of 48 classes in 2.21 got names by a script. All of them got an ID, 209 with signatures, 116 of these with one only. For nearly all others no code was found that surely uses the value, so their IDs have only the offset. 20 of the 209 were named with a larger type than the code uses, which `ids` now tells. `carry` found 591 in 2.51 and marked 131 of them to be checked. Of the 74 that point to a known class, all were followed right, and 9 of those had moved. The signatures alone found only 21 of the 209 in 2.51, and 2 of these led to another value. With both versions merged, FableExt's table had an offset for all 621 in 2.21 and for 458 in 2.51.
+**Names and IDs.** 621 values of 48 classes in 2.21 got names by a script. All of them got an ID, 209 with signatures, 116 of these with one only. For nearly all others no code was found that surely uses the value, so their IDs have only the offset. 20 of the 209 were named with a larger type than the code uses, which `ids` now tells. `carry` found 591 in 2.51 and marked 79 of them to be checked. 64 of these are in the right kind, and 15 are in a wrong one. Of the 74 that point to a known class, all were followed right, and 9 of those had moved. The signatures alone found only 21 of the 209 in 2.51, and 2 of these led to another value. With both versions merged, FableExt's table had an offset for all 621 in 2.21 and for 511 in 2.51.
 
 ## Limits
 
