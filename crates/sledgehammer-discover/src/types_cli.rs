@@ -275,6 +275,8 @@ mod tests {
         .unwrap();
         assert_eq!(request.find, ["health", "ammo"]);
         assert_eq!(request.addresses, [0x1F0]);
+        let request = parse(&args("--process game.exe --data-only --counts")).unwrap();
+        assert!(request.data_only && request.counts);
         for bad in [
             "--json",
             "--find health",
@@ -291,6 +293,11 @@ mod tests {
             "game.exe --counts --json",
             "--counts",
             "--pid 4 --out",
+            "--data-only",
+            "game.exe --data-only",
+            "--pid 4 --data-only --copy pause",
+            "--pid 4 --data-only --address 1F0",
+            "--pid 4 --data-only --counts --json",
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad}");
         }

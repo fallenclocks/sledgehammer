@@ -48,7 +48,7 @@ Lists of types and names in widespread libraries, such as OpenSSL, are not count
 
 Each step says what was found that speaks for it, and gives the command. An anti-cheat in the folder comes before everything else.
 
-When the code is packed or encrypted on disk, the first step says to leave it alone, and no step reads it from the running game. When only a part of it is, the first step says how much, the steps that read files stay, and the same steps in the running game are left out.
+When the code is packed or encrypted on disk, the first step says to leave it alone, and no step reads it from the running game. When only a part of it is, the first step says how much, the steps that read files stay, and the same steps in the running game are left out. In both cases the list of types can still be read [from the game's data alone](GAME-TYPES.md#from-the-games-data-alone).
 
 ## Limits
 

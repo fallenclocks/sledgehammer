@@ -152,6 +152,13 @@ fn text(buffer: &[u16]) -> String {
 /// # Errors
 /// When Windows does not list the processes.
 pub fn find(name: &str) -> Result<Vec<u32>, String> {
+    let all = processes()?.into_iter();
+    let called = all.filter(|(_, of)| of.eq_ignore_ascii_case(name));
+    Ok(called.map(|(pid, _)| pid).collect())
+}
+
+/// Every process with the name of its program file. None of them is opened for it.
+fn processes() -> Result<Vec<(u32, String)>, String> {
     // SAFETY: No pointers; the result is checked and closed by `Owned`.
     let list = owned(
         unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) },
@@ -165,9 +172,7 @@ pub fn find(name: &str) -> Result<Vec<u32>, String> {
     // SAFETY: `entry` is a writable entry whose size is set.
     let mut more = unsafe { Process32FirstW(list.0, &mut entry) };
     while more != 0 {
-        if text(&entry.szExeFile).eq_ignore_ascii_case(name) {
-            found.push(entry.th32ProcessID);
-        }
+        found.push((entry.th32ProcessID, text(&entry.szExeFile)));
         // SAFETY: As above.
         more = unsafe { Process32NextW(list.0, &mut entry) };
     }
@@ -702,6 +707,10 @@ impl GameData {
     /// When the gate refuses, the game is one that is played online, Windows does not let the
     /// memory be read, or too little memory is free.
     pub fn take(pid: u32) -> Result<Self, Refusal> {
+        // Before the game is opened at all.
+        for (_, name) in processes()?.iter().filter(|p| p.0 == pid) {
+            refuse_online_game(Path::new(name))?;
+        }
         // SAFETY: No pointers; the result is checked and closed by `Owned`.
         let game = owned(
             unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) },
@@ -805,7 +814,28 @@ impl Source for FrozenProcess {
 mod tests {
     use std::path::Path;
 
-    use super::{arguments, refuse_online_game};
+    use super::{arguments, refuse_online_game, GameData};
+
+    #[test]
+    fn the_data_of_a_process_is_copied_without_its_code() {
+        static WORDS: [u64; 2] = [0x5EED_0123_4567_89AB, 0x0FED_CBA9_8765_4321];
+        let heap = vec![0x1357_9BDF_0246_8ACEu64; 4096];
+        let data = GameData::take(std::process::id()).unwrap_or_else(|e| panic!("{e}"));
+        let holds = |address: u64, program: bool, word: u64| {
+            data.parts.iter().any(|p| {
+                let at = address.checked_sub(p.start).map(|at| at as usize);
+                let bytes = at.and_then(|at| p.bytes.get(at..at + 8));
+                p.program == program && bytes == Some(&word.to_le_bytes()[..])
+            })
+        };
+        assert!(holds(WORDS.as_ptr() as u64, true, WORDS[0]));
+        assert!(holds(heap.as_ptr() as u64, false, heap[0]));
+        let code = GameData::take as fn(u32) -> _ as usize as u64;
+        let has_code =
+            |p: &super::DataPart| (p.start..p.start + p.bytes.len() as u64).contains(&code);
+        assert!(!data.parts.iter().any(has_code), "code was copied");
+        assert!((data.base..code).contains(&(code - 1)));
+    }
 
     #[test]
     fn games_that_are_played_online_are_never_read() {

@@ -454,7 +454,18 @@ impl<'h, 'b> Finder<'h, 'b> {
             .collect();
         let most = counts.iter().map(|c| c.1).max().unwrap_or(0);
         let good = counts.into_iter().filter(|c| c.1 * 10 >= most * 9);
-        good.min_by_key(|c| c.0.abs()).unwrap_or((0, 0))
+        let Some(near) = good.clone().min_by_key(|c| c.0.abs()) else {
+            return (0, 0);
+        };
+        // A name can stand there twice, as a text and as its hash. Not every hash has a text.
+        let same = |by: i64| {
+            let name = |a: u64, by| self.slots.name(plus(a, by));
+            let both = (at.iter()).filter_map(|&a| Some((name(a, near.0)?, name(a, by)?)));
+            let (all, same) = both.fold((0, 0), |n, (x, y)| (n.0 + 1, n.1 + usize::from(x == y)));
+            all > 0 && same * 100 >= all * 99
+        };
+        let twice = good.filter(|c| c.1 > near.1 && same(c.0));
+        twice.max_by_key(|c| c.1).unwrap_or(near)
     }
 
     /// For the shapes whose owners have no name: who points to an owner and has one. Gives the
@@ -505,6 +516,9 @@ impl<'h, 'b> Finder<'h, 'b> {
             let s = *s as usize;
             if names > 1 && names * 10 >= most[s] * 8 && out[s].len() < 8 {
                 let holders = self.pointed_back(holders, owners[s], by);
+                // Without the others it is clearer where the name stands.
+                let at: Vec<u64> = holders.iter().map(|h| h.0).collect();
+                let (by, names) = self.label(&at);
                 let up = holders.iter().map(|&(at, o)| Owner {
                     at,
                     ..owners[s][o as usize]
@@ -543,7 +557,7 @@ impl<'h, 'b> Finder<'h, 'b> {
                 let back = |h: &(u64, u32)| {
                     self.held().word(plus(owners[h.1 as usize].at, from)) == Some(plus(h.0, to))
                 };
-                named.into_iter().filter(back).collect()
+                holders.iter().copied().filter(back).collect()
             }
             _ => holders.to_vec(),
         }

@@ -301,6 +301,13 @@ fn running(found: &FirstLook, plan: &mut Plan) {
     let closed = closed(found) || partly(found).is_some();
     let listed = found.own().any(|m| m.sure_fields >= REAL_TYPE_LIST);
     // Protected code stays closed, so no step here calls it.
+    if !listed && closed {
+        plan.game(
+            "Read the names of the game's data at the main menu",
+            "many engines list their types in memory at the start, and that needs no code".into(),
+            format!("sledgehammer-discover types --process {process} --data-only --find health"),
+        );
+    }
     if !listed && !closed {
         plan.game(
             "Look for a list of types in memory",

@@ -8,6 +8,8 @@ Windows only, for single-player games. Developer only: nothing here ships to pla
 
 **Without starting the game**, the same command reads the lists that lie in a program file. That is a second way with its own section, [From the program file](#from-the-program-file), and it works on any system.
 
+**When the game's code is scrambled**, use the third way, [From the game's data alone](#from-the-games-data-alone). It looks at no code, and the main menu is enough.
+
 ## Use it
 
 Start the game and load a save, so that the game has objects of its types. Then:
@@ -66,6 +68,67 @@ When a step finds nothing that fits, the command says that the game has no such 
 - **Freed objects** still look like objects and are counted.
 - **`--address`** knows objects, and not the blocks that they point to.
 - **Encrypted or packed code** stays closed.
+
+## From the game's data alone
+
+Some games keep a part of their code scrambled, and the two other ways then find little or refuse. But the list of types is no code. The engine builds it when the game starts, and from then on it lies in memory as plain data: names, places and sizes. This way reads it there.
+
+```powershell
+cargo run --release -p sledgehammer-discover -- types --process Game.exe --data-only `
+  --find health --out .sledgehammer-local\types.json
+```
+
+Start the game, wait for the main menu, and run it. Nobody has to play. The game can be closed as soon as the command says that the data is copied, which takes a second or two.
+
+| Option | Meaning |
+| --- | --- |
+| `--counts` | Print how much was found and no name, for a report that others may see |
+| `--find`, `--out`, `--json` | As above. `--copy` and `--address` do not go with it |
+
+**What it does to the game.** The [safety gate](ARCHITECTURE.md) decides first, as for everything that touches a game. Then the game is opened for reading, its data is copied into the tool's own memory once, and the game is closed again. Memory that can be run is left out. The game is not paused or changed, nothing is loaded into it, and no memory is written to disk. When Windows or the game refuses, the command stops and tries nothing else. The copy needs as much free memory as the game has data, and a third more. **Forza Horizon games are always refused**, because they are played online and a ban would be the price.
+
+### What comes out of the data
+
+The report has the same schema. `copied_by` is `data`, and there are no parents, objects, virtual tables or functions. Every field has a `grade`, as [in a report from a file](#what-comes-out-of-a-file):
+
+- `sure`: the place lies inside the type and no other field has it.
+- `lead`, with the `doubt` that says why: `outside` the type, `shared` with another field, or `unconfirmed` without a size.
+- A field without `offset` is on the list, and its place is not known.
+- `at` is there when the list did not hold the place and a small function in the program file told it.
+- A field without a `name` is one whose hash has no text in the program.
+
+### How the data is read
+
+1. **Names.** Every word in memory that points to a short text, or that is the 64-bit FNV-1a hash of a text in the program.
+2. **Lists.** Names at equal distances, pointers to records with a name at the same place, or pairs of a name and a pointer to a record.
+3. **Places.** The number beside the names that rises from entry to entry by different steps. In a list that is in the order of its names, the numbers have to differ and rise once they are sorted.
+4. **Owners.** Something points to each list and knows where it ends or how long it is. How it does so is learned from the long lists and then finds the short ones.
+5. **Types.** The name and the size stand near the owner, or near a record that leads to it. The size is the number that is never smaller than the last place and stays close to it. When other records lead to the same owner, the right one is the one that it points back to.
+6. **Places in functions.** Some engines ask a small function for a member and leave the place out. When that function only returns a member, and stands in the program file in the open, its one instruction tells the place.
+7. **Refusals.** A way to read the lists is left out when the sizes do not look like sizes, when many members would share a place, or when the same few names stand everywhere.
+
+### Measured on data
+
+| Program | Fields with a place | Right | Wrong | No answer key |
+| --- | ---: | ---: | ---: | ---: |
+| Spring engine 106, main menu | 1,421 | 1,406 | 0 | 15 |
+| ROOT 6.36 | 410 | 405 | 0 | 5 |
+| Made-up Windows program, names as text or only as hashes | 1,868 | 1,868 | 0 | 0 |
+@@GAME@@
+
+The truth comes from the debug information of Spring, from ROOT's own functions, and from the made-up program itself. ROOT lists 755 fields, so 350 were missed.
+
+@@GAMETEXT@@
+
+**Programs without such a list**: OpenTTD, Hedgewars, SuperTuxKart, Warzone 2100, LibreOffice, Chromium and GIMP. The command finds nothing, which is right. The first version did find 58 types in OpenTTD that are none, and a few false ones in ROOT and Spring. The rules against them were made on these three, so they are no test of those rules any more.
+
+### Limits of reading the data
+
+- **No list, no names.** The game may not keep one, or build it only when something needs it.
+- **Other hashes.** Only 64-bit FNV-1a is known, and names are only found when their text stands in the program.
+- **Lists of fewer than four members** are found only when the game has longer ones as well.
+- **A game that is scrambled as a whole** has no open functions in its file, so places that only functions tell stay unknown.
+- **The game goes on** while its data is copied. A list that is being built at that moment can be read half.
 
 ## From the program file
 

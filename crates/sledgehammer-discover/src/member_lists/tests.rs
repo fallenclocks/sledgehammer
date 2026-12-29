@@ -226,7 +226,9 @@ fn hashed(memory: &mut Memory, truth: &[Truth]) {
         let (own, body) = (types[n], bodies + n as u64 * 0x60);
         let name = memory.text(&t.name);
         memory.put(own + 16, name);
-        memory.put(own + 24, fnv(t.name.as_bytes()));
+        // A few hashes are of a text that stands nowhere.
+        let hash = fnv(t.name.as_bytes());
+        memory.put(own + 24, if n % 20 == 1 { !hash } else { hash });
         memory.put(own + 32, body);
         memory.put_half(own + 44, t.size);
         memory.put(body + 8, own);
