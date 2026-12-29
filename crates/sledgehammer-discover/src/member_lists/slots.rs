@@ -221,6 +221,17 @@ impl<'h, 'b> Slots<'h, 'b> {
         self.name(address).filter(|n| is_hash || plain(n))
     }
 
+    /// The same, for an entry of a list. Names such as `x` and `y` are common there, but a
+    /// letter with a zero behind it is nothing to recognise a list by.
+    pub(super) fn listed(&self, address: u64) -> Option<&'b str> {
+        let letter = || {
+            let bytes = self.held.from(self.held.word(address)?)?.get(..2)?;
+            let named = bytes[0].is_ascii_alphabetic() && bytes[1] == 0;
+            named.then(|| std::str::from_utf8(&bytes[..1]).ok())?
+        };
+        self.member(address).or_else(letter)
+    }
+
     /// The name of a type, once it is known that one stands here.
     pub(super) fn of_type(&self, address: u64) -> Option<&'b str> {
         let long = || self.held.long_text(self.held.word(address)?);

@@ -154,7 +154,7 @@ pub(super) const fn is_printed(b: u8) -> bool {
 }
 
 /// Whether `b` can stand in the name of a type or a member.
-const fn in_name(b: u8) -> bool {
+pub(super) const fn in_name(b: u8) -> bool {
     b.is_ascii_alphanumeric()
         || matches!(
             b,

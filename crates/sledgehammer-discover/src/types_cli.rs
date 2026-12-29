@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use sledgehammer_discover::frozen_types::FrozenTypes;
+use sledgehammer_discover::member_lists;
 use sledgehammer_discover::naming::file_sha256;
 use sledgehammer_discover::program_types;
 use sledgehammer_index::type_list;
@@ -31,7 +32,11 @@ its types.
 
 With --data-only it copies the game's data once, looks at none of its code, and finds the
 list as names with places. The main menu is enough. This also works for a game whose code
-is scrambled. Windows only.
+is scrambled. Windows only. With a program file it looks only at the lists that stand
+ready in the file's data, on any system and with no game running.
+
+Some games keep no names, only a hash of each. Then a name is given when a text of the game
+or of --names has that hash, and else as # and the hash, which stays the same after a patch.
 
 No layout is given; every part is found by its structure.
 
@@ -39,6 +44,7 @@ Options:
   --counts              For a program file or --data-only: print only how much was found,
                         without any name
   --data-only           For a running game: read data and no code
+  --names <words.txt>   For --data-only: more texts that a hash can stand for, one a line
   --process <game.exe>  The running game, by the name of its program file
   --pid <N>             The same by process ID
   --copy <how>          auto (default), clone (the game plays on), or pause (the game stands
@@ -57,6 +63,8 @@ struct Request {
     program: Option<PathBuf>,
     counts: bool,
     data_only: bool,
+    /// A file with texts that can be names, one in each line.
+    names: Option<PathBuf>,
     game: Game,
     find: Vec<String>,
     addresses: Vec<u64>,
@@ -103,6 +111,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
                 of_a_copy = Some("--address");
                 request.addresses.push(address(value)?);
             }
+            "--names" => request.names = Some(PathBuf::from(value)),
             "--out" => request.out = Some(PathBuf::from(value)),
             other => return Err(format!("unknown option '{other}'")),
         }
@@ -111,13 +120,16 @@ fn parse(args: &[String]) -> Result<Request, String> {
         return Err("--counts and --json exclude each other".into());
     }
     if request.program.is_some() {
-        if of_a_game || request.data_only {
+        if of_a_game {
             return Err("give a program file or a running game, not both".into());
         }
     } else if request.counts && !request.data_only {
         return Err("--counts needs a program file or --data-only".into());
     } else {
         request.game.check()?;
+    }
+    if request.names.is_some() && !request.data_only {
+        return Err("--names needs --data-only".into());
     }
     if let (true, Some(flag)) = (request.data_only, of_a_copy) {
         return Err(format!("--data-only and {flag} exclude each other"));
@@ -138,6 +150,7 @@ pub(crate) fn run_types(args: &[String]) -> Result<ExitCode, String> {
     }
     parse(args)
         .and_then(|request| match &request.program {
+            Some(program) if request.data_only => read_data_of_file(program, &request),
             Some(program) => read(program, &request),
             None if request.data_only => read_data(&request),
             None => find(&request),
@@ -168,6 +181,39 @@ fn read(program: &Path, request: &Request) -> Result<ExitCode, String> {
     write(&report, request.out.as_deref())
 }
 
+/// Reads the lists that stand in a program file with names or their hashes.
+fn read_data_of_file(program: &Path, request: &Request) -> Result<ExitCode, String> {
+    let start = Instant::now();
+    let tell = |line: String| eprintln!("{:6.1} s  {line}", start.elapsed().as_secs_f32());
+    let file = std::fs::read(program).map_err(|e| format!("{}: {e}", program.display()))?;
+    let image = PeImage::from_file_bytes(&file).map_err(|e| e.to_string())?;
+    let report =
+        member_lists::read_file(&image, Some(&words(request)?), &file_sha256(&file), &tell)
+            .ok_or("no list of types stands ready in this program; look in the running game")?;
+    show_data(&report, request)
+}
+
+/// The texts of `--names`.
+fn words(request: &Request) -> Result<Vec<String>, String> {
+    let Some(path) = &request.names else {
+        return Ok(Vec::new());
+    };
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(text.lines().map(str::to_owned).collect())
+}
+
+fn show_data(report: &FrozenTypes, request: &Request) -> Result<ExitCode, String> {
+    if request.json {
+        super::print(report)?;
+    } else if request.counts {
+        print!("{}", member_lists::counts(report));
+    } else {
+        print!("{}", program_types::summary(report, &request.find));
+    }
+    write(report, request.out.as_deref())
+}
+
 fn write(report: &FrozenTypes, out: Option<&Path>) -> Result<ExitCode, String> {
     if let Some(path) = out {
         let text = serde_json::to_string(report).map_err(|e| e.to_string())?;
@@ -184,7 +230,6 @@ fn read_data(_: &Request) -> Result<ExitCode, String> {
 /// Reads the list from a running game's data.
 #[cfg(windows)]
 fn read_data(request: &Request) -> Result<ExitCode, String> {
-    use sledgehammer_discover::member_lists;
     use sledgehammer_emu::process::GameData;
 
     let start = Instant::now();
@@ -198,16 +243,10 @@ fn read_data(request: &Request) -> Result<ExitCode, String> {
     ));
     let file = std::fs::read(&data.exe).map_err(|e| format!("reading the program file: {e}"))?;
     let image = PeImage::from_file_bytes(&file).map_err(|e| e.to_string())?;
-    let report = member_lists::read(&data, &image, &file_sha256(&file), &tell)
+    let words = words(request)?;
+    let report = member_lists::read(&data, &image, Some(&words), &file_sha256(&file), &tell)
         .ok_or("no list of types found in this game's data")?;
-    if request.json {
-        super::print(&report)?;
-    } else if request.counts {
-        print!("{}", member_lists::counts(&report));
-    } else {
-        print!("{}", program_types::summary(&report, &request.find));
-    }
-    write(&report, request.out.as_deref())
+    show_data(&report, request)
 }
 
 #[cfg(not(windows))]
@@ -249,6 +288,9 @@ mod tests {
         assert_eq!(request.program, Some("game.exe".into()));
         assert_eq!(request.out, Some("list.json".into()));
         assert!(request.counts);
+        let request = parse(&args("game.exe --data-only --names words.txt")).unwrap();
+        assert!(request.data_only);
+        assert_eq!(request.names, Some("words.txt".into()));
     }
 
     #[test]
@@ -278,7 +320,7 @@ mod tests {
             "--counts",
             "--pid 4 --out",
             "--data-only",
-            "game.exe --data-only",
+            "game.exe --names words.txt",
             "--pid 4 --data-only --copy pause",
             "--pid 4 --data-only --address 1F0",
             "--pid 4 --data-only --counts --json",

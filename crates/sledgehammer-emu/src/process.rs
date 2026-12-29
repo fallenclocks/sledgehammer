@@ -45,6 +45,9 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::frozen::{Region, Source};
 
+/// `IMAGE_SCN_MEM_WRITE`.
+const SCN_MEM_WRITE: u32 = 0x8000_0000;
+
 #[link(name = "ntdll")]
 extern "system" {
     fn NtSuspendProcess(process: HANDLE) -> i32;
@@ -723,27 +726,12 @@ impl GameData {
     }
 
     fn take_if(pid: u32, most: fn(u64) -> u64) -> Result<Self, Refusal> {
-        // Before the game is opened at all.
-        for (_, name) in processes()?.iter().filter(|p| p.0 == pid) {
-            refuse_online_game(Path::new(name))?;
-        }
-        // SAFETY: No pointers; the result is checked and closed by `Owned`.
-        let game = owned(
-            unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) },
-            "opening the game",
-        )?;
-        let modules = modules(pid)?;
-        let verdict = gate(&game, &modules)?;
-        if !verdict.is_armed() {
-            return Err(Refusal::Gate(Box::new(verdict)));
-        }
-        refuse_online_game(&modules[0].path)?;
-
+        let (game, modules, regions) = open_for_data(pid)?;
         let in_program = |r: &Region| {
             let of = |m: &Module| (m.base..m.base + m.size).contains(&r.start);
             modules.iter().any(of)
         };
-        let wanted: Vec<(Region, bool)> = regions(&game)
+        let wanted: Vec<(Region, bool)> = regions
             .into_iter()
             .filter(|r| !r.executable)
             .map(|r| (r, in_program(&r)))
@@ -775,6 +763,169 @@ impl GameData {
             base: modules[0].base,
             unread,
         })
+    }
+}
+
+/// Opens a game for reading its data, once the safety gate allows it. Also gives its program and
+/// libraries, and its memory with [what is data](mark_data) told apart from code.
+fn open_for_data(pid: u32) -> Result<(Owned, Vec<Module>, Vec<Region>), Refusal> {
+    // Before the game is opened at all.
+    for (_, name) in processes()?.iter().filter(|p| p.0 == pid) {
+        refuse_online_game(Path::new(name))?;
+    }
+    // SAFETY: No pointers; the result is checked and closed by `Owned`.
+    let game = owned(
+        unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) },
+        "opening the game",
+    )?;
+    let modules = modules(pid)?;
+    let verdict = gate(&game, &modules)?;
+    if !verdict.is_armed() {
+        return Err(Refusal::Gate(Box::new(verdict)));
+    }
+    let exe = &modules[0].path;
+    refuse_online_game(exe)?;
+    let file = std::fs::read(exe).map_err(|e| format!("reading the program file: {e}"))?;
+    let image = PeImage::from_file_bytes(&file).map_err(|e| format!("the program file: {e}"))?;
+    let sections: Vec<Section> = (image.sections().iter())
+        .map(|s| Section {
+            start: modules[0].base + u64::from(s.virtual_address),
+            end: modules[0].base + u64::from(s.virtual_address) + u64::from(s.virtual_size),
+            code: s.is_executable(),
+            writable: s.characteristics & SCN_MEM_WRITE != 0,
+        })
+        .collect();
+    let regions = mark_data(&regions(&game), &sections);
+    Ok((game, modules, regions))
+}
+
+/// A section of the program, as its file describes it.
+struct Section {
+    start: u64,
+    end: u64,
+    code: bool,
+    writable: bool,
+}
+
+/// Some protected games let everything in their program be run once it is loaded, their tables
+/// and texts as well. What the program file calls data is data all the same, and what it calls
+/// code stays closed. Memory outside the program keeps what Windows says about it.
+fn mark_data(regions: &[Region], sections: &[Section]) -> Vec<Region> {
+    const LAST: u64 = crate::frozen::PAGE as u64 - 1;
+    let data: Vec<(u64, u64, bool)> = (sections.iter().filter(|s| !s.code))
+        // Whole pages only, and none that a section with code reaches into.
+        .map(|s| (s.start, (s.end + LAST) & !LAST, s.writable))
+        .filter(|d| {
+            let shares = |s: &Section| s.code && s.start < d.1 && d.0 < s.end;
+            d.0 & LAST == 0 && !sections.iter().any(shares)
+        })
+        .collect();
+    let mut out = Vec::new();
+    for r in regions {
+        let end = r.start + r.len;
+        let mut at = r.start;
+        if r.executable {
+            let mut inside: Vec<_> = (data.iter())
+                .map(|d| (d.0.max(r.start), d.1.min(end), d.2))
+                .filter(|d| d.0 < d.1)
+                .collect();
+            inside.sort_unstable();
+            for (from, to, writable) in inside {
+                if from < at {
+                    continue;
+                }
+                let before = Region {
+                    start: at,
+                    len: from - at,
+                    ..*r
+                };
+                let found = Region {
+                    start: from,
+                    len: to - from,
+                    writable,
+                    executable: false,
+                    private: false,
+                };
+                out.extend([before, found].into_iter().filter(|r| r.len > 0));
+                at = to;
+            }
+        }
+        if at < end {
+            out.push(Region {
+                start: at,
+                len: end - at,
+                ..*r
+            });
+        }
+    }
+    out
+}
+
+/// The data of a game while it runs, for one whose code is scrambled. Where code is, is known;
+/// what it holds is never read. The game is neither paused nor changed.
+pub struct RunningData {
+    game: Owned,
+    regions: Vec<Region>,
+    modules: Vec<u64>,
+    /// The program file.
+    pub exe: PathBuf,
+    /// Where the program and its libraries begin and end, the program first.
+    pub images: Vec<(u64, u64)>,
+}
+
+impl RunningData {
+    /// Checks the game with the safety gate and opens it for reading. A refusal is final.
+    ///
+    /// # Errors
+    /// When the gate refuses, the game is one that is played online, or Windows does not let
+    /// it be opened.
+    pub fn open(pid: u32) -> Result<Self, Refusal> {
+        let (game, modules, regions) = open_for_data(pid)?;
+        Ok(Self {
+            regions,
+            game,
+            modules: modules.iter().map(|m| m.base).collect(),
+            exe: modules[0].path.clone(),
+            images: modules.iter().map(|m| (m.base, m.base + m.size)).collect(),
+        })
+    }
+
+    /// The program as it is in memory, with zeros where its code is. Its header comes from
+    /// `file`, because a protected game can keep even that page where it can be run.
+    #[must_use]
+    pub fn image(&self, file: &[u8]) -> Vec<u8> {
+        let (base, end) = self.images[0];
+        let mut image = vec![0; (end - base) as usize];
+        let header = file.len().min(crate::frozen::PAGE).min(image.len());
+        image[..header].copy_from_slice(&file[..header]);
+        let inside = |r: &&Region| r.start >= base && r.start + r.len <= end;
+        for r in (self.regions.iter()).filter(|r| !r.executable && inside(r)) {
+            let at = (r.start - base) as usize;
+            image[at..at + r.len as usize].copy_from_slice(&copy(&self.game, r).0);
+        }
+        image
+    }
+}
+
+impl Source for RunningData {
+    fn regions(&self) -> &[Region] {
+        &self.regions
+    }
+
+    fn read(&self, address: u64, into: &mut [u8]) -> bool {
+        let end = address.saturating_add(into.len() as u64);
+        let from = self.regions.partition_point(|r| r.start + r.len <= address);
+        let mut touched = self.regions[from..].iter().take_while(|r| r.start < end);
+        !touched.any(|r| r.executable) && read(&self.game, address, into)
+    }
+
+    fn modules(&self) -> &[u64] {
+        &self.modules
+    }
+
+    /// Nothing is run, so no thread is needed.
+    fn thread(&self) -> u64 {
+        0
     }
 }
 
@@ -845,7 +996,73 @@ impl Source for FrozenProcess {
 mod tests {
     use std::path::Path;
 
-    use super::{arguments, refuse_online_game, GameData};
+    use super::{arguments, mark_data, refuse_online_game, GameData, RunningData, Section};
+    use crate::frozen::{Region, Source as _};
+
+    #[test]
+    fn data_of_a_program_that_can_all_be_run_is_told_by_its_file() {
+        let section = |start, end, code, writable| Section {
+            start,
+            end,
+            code,
+            writable,
+        };
+        let sections = [
+            section(0x1000, 0x3800, true, false),
+            section(0x4000, 0x5010, false, false),
+            section(0x6000, 0x7000, false, true),
+            // Shares its last page with code.
+            section(0x7000, 0x8100, false, true),
+            section(0x8200, 0x9000, true, false),
+        ];
+        let region = |start, end, writable, executable, private| Region {
+            start,
+            len: end - start,
+            writable,
+            executable,
+            private,
+        };
+        let program = region(0, 0xA000, true, true, false);
+        let heap = region(0x20_0000, 0x20_1000, true, false, true);
+        let loose = region(0x30_0000, 0x30_1000, true, true, true);
+        let seen = mark_data(&[program, heap, loose], &sections);
+        let expected = [
+            region(0, 0x4000, true, true, false),
+            region(0x4000, 0x6000, false, false, false),
+            region(0x6000, 0x7000, true, false, false),
+            region(0x7000, 0xA000, true, true, false),
+            heap,
+            loose,
+        ];
+        let key = |r: &Region| (r.start, r.len, r.writable, r.executable, r.private);
+        assert_eq!(
+            seen.iter().map(key).collect::<Vec<_>>(),
+            expected.iter().map(key).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_data_of_a_running_game_is_read_and_its_code_is_not() {
+        static WORD: u64 = 0x5EED_4567_0123_89AB;
+        let data = RunningData::open(std::process::id()).unwrap_or_else(|e| panic!("{e}"));
+        let mut into = [0; 8];
+        let at = std::ptr::from_ref(&WORD) as u64;
+        assert!(data.read(at, &mut into));
+        assert_eq!(into, WORD.to_le_bytes());
+        let code = RunningData::open as fn(u32) -> _ as usize as u64;
+        let (base, end) = data.images[0];
+        assert!((base..end).contains(&code));
+        assert!(data
+            .regions()
+            .iter()
+            .any(|r| r.executable && r.start <= code));
+        assert!(!data.read(code, &mut into));
+        let image = data.image(b"MZ");
+        assert_eq!(image[..2], *b"MZ");
+        let word = |at: u64| &image[(at - base) as usize..][..8];
+        assert_eq!(word(at), WORD.to_le_bytes());
+        assert_eq!(word(code), [0; 8]);
+    }
 
     #[test]
     fn the_data_of_a_process_is_copied_without_its_code() {

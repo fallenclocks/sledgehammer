@@ -119,11 +119,16 @@ fn a_running_world_shows_its_families_and_is_left_alone() {
 
     let folder = std::env::temp_dir().join(format!("living-world-{}", game.id()));
     std::fs::create_dir_all(&folder).unwrap();
-    for how in ["clone", "pause", "live"] {
+    for how in ["clone", "pause", "live", "data"] {
         let out = folder.join(format!("{how}.json"));
         let run = Command::new(env!("CARGO_BIN_EXE_sledgehammer-discover"))
             .args(["living-world", "--pid", &game.id().to_string()])
-            .args(["--copies", "2", "--gap", "1", "--copy", how, "--out"])
+            .args(["--copies", "2", "--gap", "1"])
+            .args(match how {
+                "data" => vec!["--data-only"],
+                how => vec!["--copy", how],
+            })
+            .arg("--out")
             .arg(&out)
             .output()
             .unwrap();
