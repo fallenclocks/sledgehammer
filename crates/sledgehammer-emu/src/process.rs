@@ -723,22 +723,7 @@ impl GameData {
     }
 
     fn take_if(pid: u32, most: fn(u64) -> u64) -> Result<Self, Refusal> {
-        // Before the game is opened at all.
-        for (_, name) in processes()?.iter().filter(|p| p.0 == pid) {
-            refuse_online_game(Path::new(name))?;
-        }
-        // SAFETY: No pointers; the result is checked and closed by `Owned`.
-        let game = owned(
-            unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) },
-            "opening the game",
-        )?;
-        let modules = modules(pid)?;
-        let verdict = gate(&game, &modules)?;
-        if !verdict.is_armed() {
-            return Err(Refusal::Gate(Box::new(verdict)));
-        }
-        refuse_online_game(&modules[0].path)?;
-
+        let (game, modules) = open_for_data(pid)?;
         let in_program = |r: &Region| {
             let of = |m: &Module| (m.base..m.base + m.size).contains(&r.start);
             modules.iter().any(of)
@@ -775,6 +760,91 @@ impl GameData {
             base: modules[0].base,
             unread,
         })
+    }
+}
+
+/// Opens a game for reading its data, once the safety gate allows it.
+fn open_for_data(pid: u32) -> Result<(Owned, Vec<Module>), Refusal> {
+    // Before the game is opened at all.
+    for (_, name) in processes()?.iter().filter(|p| p.0 == pid) {
+        refuse_online_game(Path::new(name))?;
+    }
+    // SAFETY: No pointers; the result is checked and closed by `Owned`.
+    let game = owned(
+        unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) },
+        "opening the game",
+    )?;
+    let modules = modules(pid)?;
+    let verdict = gate(&game, &modules)?;
+    if !verdict.is_armed() {
+        return Err(Refusal::Gate(Box::new(verdict)));
+    }
+    refuse_online_game(&modules[0].path)?;
+    Ok((game, modules))
+}
+
+/// The data of a game while it runs, for one whose code is scrambled. Where code is, is known;
+/// what it holds is never read. The game is neither paused nor changed.
+pub struct RunningData {
+    game: Owned,
+    regions: Vec<Region>,
+    modules: Vec<u64>,
+    /// The program file.
+    pub exe: PathBuf,
+    /// Where it was loaded, and how many bytes from there belong to it.
+    pub program: (u64, u64),
+}
+
+impl RunningData {
+    /// Checks the game with the safety gate and opens it for reading. A refusal is final.
+    ///
+    /// # Errors
+    /// When the gate refuses, the game is one that is played online, or Windows does not let
+    /// it be opened.
+    pub fn open(pid: u32) -> Result<Self, Refusal> {
+        let (game, modules) = open_for_data(pid)?;
+        Ok(Self {
+            regions: regions(&game),
+            game,
+            modules: modules.iter().map(|m| m.base).collect(),
+            exe: modules[0].path.clone(),
+            program: (modules[0].base, modules[0].size),
+        })
+    }
+
+    /// The program as it is in memory, with zeros where its code is.
+    #[must_use]
+    pub fn image(&self) -> Vec<u8> {
+        let (base, size) = self.program;
+        let mut image = vec![0; size as usize];
+        let inside = |r: &&Region| r.start >= base && r.start + r.len <= base + size;
+        for r in (self.regions.iter()).filter(|r| !r.executable && inside(r)) {
+            let at = (r.start - base) as usize;
+            image[at..at + r.len as usize].copy_from_slice(&copy(&self.game, r).0);
+        }
+        image
+    }
+}
+
+impl Source for RunningData {
+    fn regions(&self) -> &[Region] {
+        &self.regions
+    }
+
+    fn read(&self, address: u64, into: &mut [u8]) -> bool {
+        let end = address.saturating_add(into.len() as u64);
+        let from = self.regions.partition_point(|r| r.start + r.len <= address);
+        let mut touched = self.regions[from..].iter().take_while(|r| r.start < end);
+        !touched.any(|r| r.executable) && read(&self.game, address, into)
+    }
+
+    fn modules(&self) -> &[u64] {
+        &self.modules
+    }
+
+    /// Nothing is run, so no thread is needed.
+    fn thread(&self) -> u64 {
+        0
     }
 }
 
@@ -845,7 +915,30 @@ impl Source for FrozenProcess {
 mod tests {
     use std::path::Path;
 
-    use super::{arguments, refuse_online_game, GameData};
+    use super::{arguments, refuse_online_game, GameData, RunningData};
+    use crate::frozen::Source as _;
+
+    #[test]
+    fn the_data_of_a_running_game_is_read_and_its_code_is_not() {
+        static WORD: u64 = 0x5EED_4567_0123_89AB;
+        let data = RunningData::open(std::process::id()).unwrap_or_else(|e| panic!("{e}"));
+        let mut into = [0; 8];
+        let at = std::ptr::from_ref(&WORD) as u64;
+        assert!(data.read(at, &mut into));
+        assert_eq!(into, WORD.to_le_bytes());
+        let code = RunningData::open as fn(u32) -> _ as usize as u64;
+        let (base, size) = data.program;
+        assert!((base..base + size).contains(&code));
+        assert!(data
+            .regions()
+            .iter()
+            .any(|r| r.executable && r.start <= code));
+        assert!(!data.read(code, &mut into));
+        let image = data.image();
+        let word = |at: u64| &image[(at - base) as usize..][..8];
+        assert_eq!(word(at), WORD.to_le_bytes());
+        assert_eq!(word(code), [0; 8]);
+    }
 
     #[test]
     fn the_data_of_a_process_is_copied_without_its_code() {
