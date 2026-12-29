@@ -536,6 +536,7 @@ fn people_are_found_again_in_the_next_version() {
             &Pairs {
                 there: tables.iter().copied().collect(),
                 unsure: unsure.iter().copied().collect(),
+                ..Pairs::default()
             },
         );
         let kind = carried.kinds.iter().find(|m| m.from == last.0);

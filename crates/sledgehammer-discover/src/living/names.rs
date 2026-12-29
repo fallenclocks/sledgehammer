@@ -142,7 +142,7 @@ impl Names {
                 };
                 let value = NamedValue {
                     offset: field.to,
-                    check: value.check || !moved.sure || !field.same,
+                    check: value.check || !moved.sure || !moved.kept(field),
                     ..value.clone()
                 };
                 values.insert(id.clone(), value);
