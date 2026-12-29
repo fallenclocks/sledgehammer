@@ -31,6 +31,9 @@ const WAYS: usize = 200;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Traces {
+    /// Always [`Traces::SCHEMA`], so that nobody shares this file by accident.
+    #[serde(default)]
+    pub schema: String,
     /// The process that the addresses belong to.
     pub pid: u32,
     /// Numbers, by the ID that they are shown for.
@@ -179,8 +182,12 @@ impl Trace {
 }
 
 impl Traces {
+    /// What this file is.
+    pub const SCHEMA: &str = "sledgehammer.library-traces/1";
+
     /// Forgets the addresses of another start of the game. Says whether there were any.
     pub fn begin(&mut self, pid: u32) -> bool {
+        self.schema = Self::SCHEMA.into();
         let other = self.pid != pid;
         if other {
             self.numbers.clear();

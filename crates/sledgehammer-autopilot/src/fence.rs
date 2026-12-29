@@ -789,6 +789,7 @@ pub const PER_BUILD_SCHEMAS: [&str; 72] = [
     "library-candidates",
     "library-answers",
     "library-next",
+    "library-traces",
     "rtti-targets",
     "observations",
     "trace",

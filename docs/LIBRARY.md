@@ -20,6 +20,7 @@ Then do what the last lines say, and run it again:
 | Load a save | The same. The list of names is already read at the main menu |
 | Read `candidates.md` | Decide what each thing and value is, and write it into `answers.json` with the reason |
 | Read these numbers from the screen | Pass each with `--shown player.gold=417`, `41.25` or `12:16`. Do it again when the number is another |
+| Let the player walk | Walk straight ahead and pass `--walks player`, stand still and pass `--stands player`, then walk again ([below](#a-player-without-a-name)) |
 | End the game and start it again | A way to the player that only held by chance does not survive this |
 | Everything is in `ids.json` | Read `report.md` and add the IDs to the framework's table |
 
@@ -29,7 +30,8 @@ Then do what the last lines say, and run it again:
 | `--work <folder>` | Where to write. The default is `.sledgehammer-local/library/<program>-<build>`, so another version of the game starts afresh |
 | `--loaded` | The game runs, a save is loaded, and time runs |
 | `--shown <id>=<number>` | What the game's screen shows for this ID right now (repeatable): a number, an amount such as `41.25` or a time such as `12:16` |
-| `--forget <id>` | Drop the numbers that were shown for this ID, when one of them was wrong (repeatable) |
+| `--walks <thing>`, `--stands <thing>` | Somebody lets this thing walk straight ahead, or stand still, right now (only for a thing that is `one`) |
+| `--forget <id>` | Drop the numbers that were shown for this ID, or the walks of this thing, when one of them was wrong (repeatable) |
 | `--exe`, `--pid`, `--pack` | Which program, process and [engine pack](../packs/README.md), when the choice is not clear |
 | `--copy <how>` | How to read the running game, as for [`living-world`](LIVING-WORLD.md#use-it) |
 | `--again <step>` | Do a step again, such as `world` |
@@ -75,7 +77,31 @@ A step that found nothing does not end the work. The command says what it means 
 - **A game can keep copies of a value.** When a few places always agree, the command offers the first.
 - **Some values stand in the program's own data**, often the clock. No thing leads to them, so the answer has a `global` in place of a kind: `"world.time_of_day": { "global": "0x23960", "type": "i32", "why": "..." }`. FableExt can read such a number, but not write it, and an item such as the gold needs a place in an object.
 
-This reads the game while it runs, without a copy of its memory. The first number looks at everything that the player could be, and later ones only at the places that are left.
+- **A number can be where the map does not lead**, such as in the wallet of a player who is one of many people. So the first number is also looked for in all of the game's memory, and each further one where all before it were. When few places are left, the command looks for the [ways to them](#ways-that-hold-by-chance). The answer then has a `global` with `steps`.
+
+This reads the game while it runs, without a copy of its memory. The first number looks at everything, and later ones only at the places that are left.
+
+### A player without a name
+
+In a large game the player is often one of many people, all of the same kind. What tells them apart is that you can move the player.
+
+1. Walk straight ahead over open ground, and run the command with `--loaded --walks player` meanwhile. Do not turn, jump or stop until it is done.
+2. Stand still, and pass `--stands player`.
+3. Walk again, and pass `--walks player`.
+
+The command looks for three numbers in a row that move like somebody who walks, and drops everyone who does not stop and go when you do. More rounds of standing and walking help when many people are near. From what is left it looks for the ways from the program, through at most two objects. Each way is a `global` with `steps`, and goes into the answer in place of a `kind`:
+
+```json
+"things": {
+  "player": { "global": "0x3a040", "steps": [16], "why": "walked and stood when I did, also after a restart" }
+}
+```
+
+### Ways that hold by chance
+
+Memory is full of pointers, and some lead to the right place only because two things happen to lie side by side. **One start of the game cannot tell those from the real ones.** So the command offers no such way until you end the game, start it again, load a save, and let the player walk and stand once more, or pass the number once more. The ways that are wrong then lead somewhere else.
+
+Addresses are kept in `traces.json` while the game runs. They are worth nothing in its next start, and are dropped then.
 
 What the game does not have goes under `none`, with the reason. Never guess to make the list complete.
 
@@ -135,10 +161,13 @@ The rest was measured on small games that were made for this test and run under 
 
 A third one has scrambled code, no names, money in cents and a clock of 12 hours in the program's own data. Two numbers each left one place for health and money and one time was enough for the clock, all three right. With 800 timers of real seconds that look like a time of day beside it, the clock and its decimal copy were left, with the clock first. The same places were right again after a restart. A number took under half a second, and watching the clock 24.
 
+In a version of it where 60 people walk all the time, the first walk left 61 places, standing left one, and the only way to it was the right one, also after a restart. The gold was followed through all memory too. Five ways led to it, and the real one was listed first. A restart took only one of the others away, because this small game asks for its memory in the same order every time. So a way that held is no proof that it always will, and more restarts tell more.
+
 ## Limits
 
 - **Functions are not found by this command.** It lists functions by the names that the game gives them. Without such names, saving and loading have to come from [marked saves](MARKED-SAVES.md), [a frozen copy](FROZEN.md) or [Autopilot goals](AUTOPILOT.md), and go into `answers.json` by hand.
 - **Somebody has to start the game and load a save**, once and then once more after a restart. The command only watches.
 - **The right name does not prove the meaning.** `health` can be the health of the thing that the player last hit. That is why the screen is asked.
-- **Values that the game keeps scrambled in memory** are not found by the screen's number. Nor are those that only a long way leads to, or that stand in a list.
+- **Values that the game keeps scrambled in memory** are not found by the screen's number. Nor are those that only a long way leads to: more than three objects for a number, more than two for the player.
+- **A thing in a list gets no way.** When the program only leads to the player as one entry of a long list, and which entry it is changes, no fixed way holds.
 - **Windows only** for the running game, 64-bit, single player.
