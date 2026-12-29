@@ -765,7 +765,7 @@ fn compare(
     game: &Game,
     image: &PeImage<'_>,
 ) -> Result<(), String> {
-    let mut traces = traces(work, game.pid)?;
+    let mut traces = traces(work, game.start)?;
     let (base, word) = (game.base, |at: u64| game.word(at));
     let moment = Moment::with_images(&*game.data, &game.images);
     for (id, text) in shown {
@@ -938,7 +938,7 @@ fn follow(
     game: &Game,
     sizes: &Sizes,
 ) -> Result<(), String> {
-    let mut traces = traces(work, game.pid)?;
+    let mut traces = traces(work, game.start)?;
     let moment = Moment::with_images(&*game.data, &game.images);
     for (name, does) in moves {
         let thing = (wanted.things.get(name)).ok_or(format!("nobody asked for '{name}'"))?;
@@ -952,7 +952,7 @@ fn follow(
             Does::Walks => "Now let it stand still and pass --stands",
             Does::Stands => "Now let it walk again and pass --walks",
         };
-        match walk.look(&eyes, game.base, game.pid, *does, sizes) {
+        match walk.look(&eyes, game.base, game.start, *does, sizes) {
             Err(why) => println!("{name}: {why}"),
             Ok(Moved::Nothing) => println!(
                 "{name}: nothing did this, so it was not counted. It has to go on for as long as \
@@ -985,13 +985,13 @@ fn follow(
 /// Addresses in the running game. They are worth nothing in its next start.
 const TRACES: &str = "traces.json";
 
-fn traces(work: &Work, pid: u32) -> Result<Traces, String> {
+fn traces(work: &Work, start: u64) -> Result<Traces, String> {
     let file = work.file(TRACES);
     let mut traces: Traces = match file.exists() {
         true => read_json(&file)?,
         false => Traces::default(),
     };
-    traces.begin(pid);
+    traces.begin(start);
     Ok(traces)
 }
 
@@ -1000,7 +1000,8 @@ const CLOCK: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The running game. Only its data is read, and only what is asked for.
 struct Game {
-    pid: u32,
+    /// Tells this start of the game from others.
+    start: u64,
     /// Where the program is.
     base: u64,
     data: Box<dyn Source>,
@@ -1049,7 +1050,7 @@ fn open_game(pid: u32) -> Result<Game, String> {
 
     let game = RunningData::open(pid).map_err(|e| e.to_string())?;
     Ok(Game {
-        pid,
+        start: game.started()?,
         base: *game.modules().first().ok_or("no program")?,
         images: game.images.clone(),
         data: Box::new(game),

@@ -161,7 +161,7 @@ fn look(walk: &mut Walk, start: u32, from: f32, far: f32, does: Does) -> Result<
     let games = looks(start as usize, from, far, does);
     let moments = moments(&games);
     let eyes = Eyes::copies(&moments, &[1.0; 5]);
-    walk.look(&eyes, PROGRAM, start, does, &Sizes::new())
+    walk.look(&eyes, PROGRAM, start.into(), does, &Sizes::new())
 }
 
 fn wanted() -> Wanted {

@@ -39,8 +39,8 @@ pub struct Traces {
     /// Always [`Traces::SCHEMA`], so that nobody shares this file by accident.
     #[serde(default)]
     pub schema: String,
-    /// The process that the addresses belong to.
-    pub pid: u32,
+    /// The start of the game that the addresses belong to, by its time.
+    pub start: u64,
     /// Numbers, by the ID that they are shown for.
     #[serde(default)]
     pub numbers: BTreeMap<String, Trace>,
@@ -197,14 +197,14 @@ impl Traces {
     pub const SCHEMA: &str = "sledgehammer.library-traces/1";
 
     /// Forgets the addresses of another start of the game. Says whether there were any.
-    pub fn begin(&mut self, pid: u32) -> bool {
+    pub fn begin(&mut self, start: u64) -> bool {
         self.schema = Self::SCHEMA.into();
-        let other = self.pid != pid;
+        let other = self.start != start;
         if other {
             self.numbers.clear();
             self.walkers.clear();
         }
-        std::mem::replace(&mut self.pid, pid) != 0 && other
+        std::mem::replace(&mut self.start, start) != 0 && other
     }
 }
 
@@ -239,8 +239,8 @@ impl WayTo {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Walk {
-    /// The process that the addresses belong to.
-    pub pid: u32,
+    /// The start of the game that the addresses belong to, by its time.
+    pub start: u64,
     /// What it did in this start of the game.
     pub did: Vec<Does>,
     /// Places that did the same. They are kept in [`Traces`], as they are many.
@@ -276,12 +276,12 @@ impl Walk {
         &mut self,
         eyes: &Eyes<'_, '_>,
         base: u64,
-        pid: u32,
+        start: u64,
         does: Does,
         sizes: &Sizes,
     ) -> Result<Moved, String> {
-        if self.pid != pid {
-            self.pid = pid;
+        if self.start != start {
+            self.start = start;
             self.did.clear();
             self.places.clear();
             self.restarted = false;

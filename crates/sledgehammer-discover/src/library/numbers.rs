@@ -320,7 +320,8 @@ impl Numbers {
     pub fn best(&self) -> Option<&Spot> {
         let enough = match self.ran {
             true => self.minutes_apart() >= APART,
-            false => self.shown.len() >= 3,
+            // Another start of the game tells as much as another number.
+            false => self.shown.len() + usize::from(self.restarted) >= 3,
         };
         let copies = enough && self.places.len() <= COPIES && self.places.iter().all(|p| p.moved);
         self.sure()
