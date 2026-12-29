@@ -35,6 +35,7 @@ cargo run --release -p sledgehammer-discover -- living-world carry world.json wo
 | `--copies <N>` | How many times to look, 1 to 5 (default 3). With one look, nothing is known about change. |
 | `--gap <seconds>` | Time between two looks (default 5) |
 | `--copy auto\|clone\|live\|pause` | `clone` and `pause` as for [`frozen`](FROZEN.md); `pause` holds every copy in memory, so it needs that much free memory for each. `live` makes no copy, see below. `auto` (default) is `clone`, and `live` where Windows makes no copy. |
+| `--data-only` | For a game whose [code is scrambled](#when-the-code-is-scrambled). Goes without `--copy` and `--code` |
 | `--no-names` | Leave out class names and texts |
 | `--counts` | Print counts only, safe to share |
 | `--code <code.json>` | Also find [the functions behind the values](#the-functions-behind-it) and write them (`sledgehammer.living-world-code/1`) |
@@ -43,6 +44,16 @@ cargo run --release -p sledgehammer-discover -- living-world carry world.json wo
 | `--out <file.json>` | Write the map (`sledgehammer.living-world/1`) or the match (`sledgehammer.living-world-carry/1`) |
 
 **Without a copy.** Windows does not copy the memory of every large game. `live` reads the game while it runs: it looks for the kinds once, then reads up to 1,500 members of each kind again at every look, and keeps only what changed. The game has to run until the tool is done. What is read at the start and at the end is a minute or two apart, so a few things will have moved in between.
+
+### When the code is scrambled
+
+Some games keep all or a part of their code scrambled in the program file. Without `--data-only`, this command refuses a program that is scrambled as a whole and leaves it closed. But what a world is made of is data, and no code is needed to see it:
+
+```powershell
+cargo run --release -p sledgehammer-discover -- living-world --process Game.exe --data-only --out world.json
+```
+
+It reads the running game as `live` does. Memory that can be run is never read: the command only knows where it is, which is enough to recognise a table of functions. The safety gate decides first, and Forza Horizon games are always refused, because they are played online. The map has the same form, with `data` for `copied_by`. Sizes of classes come from the program file as far as it is open, and from what stands in memory for the rest, so expect a few more wrong sizes. For the names of the fields, see [`types --data-only`](GAME-TYPES.md#from-the-games-data-alone).
 
 A map holds places of one build and texts from the game's memory. Keep it private, like every other report. No memory of the game is written to disk.
 
@@ -113,7 +124,7 @@ Calls need a copy. When Windows makes none, only the file is read; `--copy pause
 
 ## How it works
 
-1. The [safety gate](ARCHITECTURE.md) decides first, as for everything that touches a game. Anti-cheat, online launches and program files that are packed or encrypted are refused.
+1. The [safety gate](ARCHITECTURE.md) decides first, as for everything that touches a game. Anti-cheat and online launches are refused, and so are program files that are packed or encrypted, unless `--data-only` leaves their code alone.
 2. Things of a class are found by the class's table of functions in the program. The others are found from long lists of pointers, and then by following every pointer and list from one kind to the next.
 3. The size of an object comes from the program file, where that tells it: [`classes`](CLASSES.md) can for many programs built with Microsoft's compiler. For everything else it comes from what stands behind the thing. No memory manager's own data is read. An engine with scripts can have one class in its program for many of the game. When every object leads to a record of its type at one place, objects of one class are told apart by it.
 4. Each value is judged over up to 1,500 members and all looks. For a game with very many kinds, `live` sees change in fewer of them, 100 or more.
