@@ -20,7 +20,7 @@
 
 use std::collections::BTreeSet;
 
-use iced_x86::{Code, Instruction};
+use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use sledgehammer_scan::pe::PeImage;
 use sledgehammer_scan::rva::Rva;
 
@@ -147,6 +147,52 @@ pub fn around(image: &PeImage<'_>, rva: u32) -> Option<LeafFunction> {
         .flat_map(|b| &b.instructions)
         .any(|i| i.ip() == u64::from(rva))
         .then_some(LeafFunction { start, end })
+}
+
+/// What a function that only hands out a member says about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Getter {
+    /// Which argument the object is, 0 for the first.
+    pub argument: u8,
+    /// Where the member stands in it.
+    pub place: u32,
+}
+
+/// Reads the function at `rva`, when it does nothing but return a member of one of its first
+/// two arguments, or the address of one.
+#[must_use]
+pub fn getter(image: &PeImage<'_>, rva: u32) -> Option<Getter> {
+    /// One instruction of up to nine bytes, and `ret`.
+    const LONGEST: usize = 12;
+    if !image.is_code(u64::from(rva)) {
+        return None;
+    }
+    let bytes = (2..=LONGEST).rev().find_map(|n| image.read(Rva(rva), n))?;
+    let mut decoder = Decoder::with_ip(64, bytes, u64::from(rva), DecoderOptions::NONE);
+    let (load, ret) = (decoder.decode(), decoder.decode());
+    let result = load.op0_register().full_register();
+    let hands_out = match load.mnemonic() {
+        Mnemonic::Lea => load.op0_register() == Register::RAX,
+        Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd => {
+            result == Register::RAX
+        }
+        Mnemonic::Movss | Mnemonic::Movsd => result == Register::ZMM0,
+        _ => false,
+    };
+    let plain = load.op_count() == 2
+        && load.op1_kind() == OpKind::Memory
+        && load.memory_index() == Register::None
+        && load.segment_prefix() == Register::None;
+    let argument = match load.memory_base() {
+        Register::RCX => 0,
+        Register::RDX => 1,
+        _ => return None,
+    };
+    (hands_out && plain && ret.mnemonic() == Mnemonic::Ret && ret.op_count() == 0).then_some(())?;
+    Some(Getter {
+        argument,
+        place: u32::try_from(load.memory_displacement64()).ok()?,
+    })
 }
 
 /// The stretch of code without unwind data around `rva`: the end of the function with unwind

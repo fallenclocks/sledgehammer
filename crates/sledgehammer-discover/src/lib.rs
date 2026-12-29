@@ -129,6 +129,7 @@ pub mod goals_trace;
 pub mod lifecycle;
 pub mod living;
 pub mod marks;
+pub mod member_lists;
 pub mod narration_report;
 pub mod narration_trials;
 pub mod next_session;

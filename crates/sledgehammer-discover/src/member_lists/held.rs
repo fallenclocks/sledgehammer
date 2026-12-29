@@ -1,0 +1,191 @@
+//! Memory of a program that is held in full, so that any address in it can be looked up.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const PAGE: u64 = 4096;
+/// Addresses of a 64-bit program end here.
+const USER_END: u64 = 1 << 47;
+const PAGES_PER_LEAF: usize = 1 << 20;
+/// Words that one thread goes over at a time.
+const CHUNK: usize = 1 << 19;
+/// Longest name that is read.
+const LONGEST_NAME: usize = 79;
+/// Longest text that a name can turn out to be.
+pub(super) const LONGEST_TEXT: usize = 255;
+
+/// One stretch of memory.
+#[derive(Debug, Clone, Copy)]
+pub struct Part<'b> {
+    /// Its address.
+    pub start: u64,
+    /// What it holds.
+    pub bytes: &'b [u8],
+    /// It belongs to the program file or a library, and not to memory asked for later.
+    pub program: bool,
+}
+
+/// Data of a program at one moment. Nothing in it is code.
+pub struct Held<'b> {
+    parts: Vec<Part<'b>>,
+    /// For each 4 GB of address space, one more than its place in `leaves`.
+    tops: Vec<u32>,
+    /// For each page, one more than its place in `parts`.
+    leaves: Vec<Vec<u32>>,
+}
+
+impl<'b> Held<'b> {
+    /// Takes the parts, which may come in any order. Every part starts at a page.
+    #[must_use]
+    pub fn new(mut parts: Vec<Part<'b>>) -> Self {
+        parts.retain(|p| p.start + (p.bytes.len() as u64) < USER_END);
+        parts.sort_unstable_by_key(|p| p.start);
+        let mut held = Self {
+            parts,
+            tops: vec![0; (USER_END >> 32) as usize],
+            leaves: Vec::new(),
+        };
+        for (i, part) in held.parts.iter().enumerate() {
+            let end = part.start + part.bytes.len() as u64;
+            for page in part.start / PAGE..end.div_ceil(PAGE) {
+                let (top, at) = split(page);
+                if held.tops[top] == 0 {
+                    held.leaves.push(vec![0; PAGES_PER_LEAF]);
+                    held.tops[top] = held.leaves.len() as u32;
+                }
+                held.leaves[held.tops[top] as usize - 1][at] = i as u32 + 1;
+            }
+        }
+        held
+    }
+
+    /// The parts, by address.
+    #[must_use]
+    pub fn parts(&self) -> &[Part<'b>] {
+        &self.parts
+    }
+
+    /// The part that holds `address`, and how far into it that is.
+    #[must_use]
+    pub fn find(&self, address: u64) -> Option<(usize, usize)> {
+        if !(PAGE..USER_END).contains(&address) {
+            return None;
+        }
+        let (top, at) = split(address / PAGE);
+        let leaf = self.tops[top].checked_sub(1)?;
+        let part = self.leaves[leaf as usize][at].checked_sub(1)? as usize;
+        let into = address.checked_sub(self.parts[part].start)? as usize;
+        (into < self.parts[part].bytes.len()).then_some((part, into))
+    }
+
+    /// Everything from `address` to the end of its part.
+    #[must_use]
+    pub fn from(&self, address: u64) -> Option<&'b [u8]> {
+        let (part, into) = self.find(address)?;
+        Some(&self.parts[part].bytes[into..])
+    }
+
+    /// The word at `address`.
+    #[must_use]
+    pub fn word(&self, address: u64) -> Option<u64> {
+        let (word, _) = self.from(address)?.split_first_chunk()?;
+        Some(u64::from_le_bytes(*word))
+    }
+
+    /// The 32-bit number at `address`.
+    #[must_use]
+    pub fn half(&self, address: u64) -> Option<u32> {
+        let (half, _) = self.from(address)?.split_first_chunk()?;
+        Some(u32::from_le_bytes(*half))
+    }
+
+    /// The name at `address`: a short text that ends there with a zero.
+    #[must_use]
+    pub fn text(&self, address: u64) -> Option<&'b str> {
+        let bytes = self.from(address)?;
+        let starts = bytes[0].is_ascii_alphabetic() || bytes[0] == b'_';
+        starts.then(|| ended(bytes, LONGEST_NAME, in_name))?
+    }
+
+    /// Any text at `address` that ends there with a zero.
+    #[must_use]
+    pub(super) fn long_text(&self, address: u64) -> Option<&'b str> {
+        ended(self.from(address)?, LONGEST_TEXT, is_printed)
+    }
+
+    /// Runs `job` for every stretch of words, on all cores. It gets the number of the part,
+    /// and the first and the last word but one of the stretch.
+    pub fn scan<T: Send>(&self, job: impl Fn(usize, std::ops::Range<usize>) -> T + Sync) -> Vec<T> {
+        let pieces: Vec<(usize, std::ops::Range<usize>)> = (self.parts.iter().enumerate())
+            .flat_map(|(i, p)| {
+                let words = p.bytes.len() / 8;
+                (0..words.div_ceil(CHUNK))
+                    .map(move |c| (i, c * CHUNK..((c + 1) * CHUNK).min(words)))
+            })
+            .collect();
+        in_parallel(pieces.len(), |i| job(pieces[i].0, pieces[i].1.clone()))
+    }
+}
+
+impl Part<'_> {
+    /// Word `i` of the part.
+    #[must_use]
+    pub fn at(&self, i: usize) -> u64 {
+        let bytes = &self.bytes[i * 8..i * 8 + 8];
+        u64::from_le_bytes(bytes.try_into().expect("eight bytes"))
+    }
+}
+
+const fn split(page: u64) -> (usize, usize) {
+    (
+        page as usize / PAGES_PER_LEAF,
+        page as usize % PAGES_PER_LEAF,
+    )
+}
+
+/// The text at the start of `bytes`, when it is made of what `fits` and ends with a zero.
+fn ended(bytes: &[u8], longest: usize, fits: impl Fn(u8) -> bool) -> Option<&str> {
+    let bytes = &bytes[..bytes.len().min(longest + 1)];
+    let len = bytes.iter().position(|&b| !fits(b))?;
+    (len >= 2 && bytes[len] == 0).then(|| std::str::from_utf8(&bytes[..len]).ok())?
+}
+
+pub(super) const fn is_printed(b: u8) -> bool {
+    matches!(b, b' '..=b'~')
+}
+
+/// Whether `b` can stand in the name of a type or a member.
+const fn in_name(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'_' | b':' | b'<' | b'>' | b',' | b' ' | b'.' | b'*' | b'~' | b'-'
+        )
+}
+
+/// Runs `job` for `0..count` on every core and returns the results in order.
+pub(super) fn in_parallel<T: Send>(count: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let next = AtomicUsize::new(0);
+    let mut parts: Vec<(usize, T)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers.min(count))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= count {
+                            return done;
+                        }
+                        done.push((i, job(i)));
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+    parts.sort_unstable_by_key(|p| p.0);
+    parts.into_iter().map(|p| p.1).collect()
+}

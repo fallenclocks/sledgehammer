@@ -1,0 +1,757 @@
+//! Finds the lists: what an entry looks like, who owns a list, and what the owner is called.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use super::getters;
+use super::held::{in_parallel, Held};
+use super::slots::{Sieve, Slots};
+use super::{Found, Layout, Member, Program, Type};
+
+/// Longest list of members.
+const LONGEST: usize = 4000;
+/// Layouts that are looked at closely.
+const CANDIDATES: usize = 60;
+/// Largest place that a layout is recognised by.
+const FAR: u32 = 1 << 20;
+/// Largest place or size at all.
+const TOO_FAR: u32 = 1 << 24;
+/// Bytes on each side of a pointer that are searched for a name and a size.
+const NEAR: i64 = 160;
+/// Bytes of an owner that can stand before its list.
+const BODY: u64 = 512;
+/// Fewest types that a layout has to give.
+const FEWEST: usize = 5;
+
+/// How a list holds its entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) enum Form {
+    /// The entries stand in the list, one every `step` bytes.
+    Rows { step: u64 },
+    /// The list holds pointers to records, which have their name at `name`.
+    Pointers { name: u64 },
+    /// The entries hold a name and a pointer to a record, that many bytes from the name.
+    Pairs { step: u64, record: i64 },
+}
+
+impl Form {
+    const fn step(self) -> u64 {
+        match self {
+            Self::Rows { step } | Self::Pairs { step, .. } => step,
+            Self::Pointers { .. } => 8,
+        }
+    }
+}
+
+const fn plus(address: u64, by: i64) -> u64 {
+    address.wrapping_add_signed(by)
+}
+
+/// The start of a list that has `names` in every entry.
+#[derive(Debug, Clone, Copy)]
+struct List {
+    /// Address of the first name, or of the first pointer.
+    at: u64,
+    len: usize,
+    /// It is in the order of its names, so its places can come in any order.
+    by_name: bool,
+}
+
+/// What an entry looks like: the form, and where the place stands from the name of a row or
+/// the start of a record.
+type Shape = (Form, i64);
+
+/// How the owner tells the length of a list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Length {
+    /// The next word points behind the last entry.
+    End,
+    /// A number, that many words from the pointer, in its lower or upper half.
+    Count { word: i32, upper: bool },
+}
+
+const LENGTHS: [Length; 15] = {
+    let mut all = [Length::End; 15];
+    let mut i = 0;
+    while i < 14 {
+        let word = [1, -1, 2, -2, 3, -3, 4][i / 2];
+        all[i + 1] = Length::Count {
+            word,
+            upper: i % 2 == 1,
+        };
+        i += 1;
+    }
+    all
+};
+
+/// A pointer to a list together with its length.
+#[derive(Debug, Clone, Copy)]
+struct Owner {
+    at: u64,
+    /// The start of the list.
+    list: u64,
+    len: usize,
+}
+
+pub(super) struct Finder<'h, 'b> {
+    slots: Slots<'h, 'b>,
+    program: Option<Program<'h>>,
+}
+
+/// Whether the numbers can be the places of members: they rise, by steps of different length,
+/// and most are aligned.
+fn are_places(values: &[u32]) -> bool {
+    let (Some(first), Some(last)) = (values.first(), values.last()) else {
+        return false;
+    };
+    let rise = values.windows(2).all(|w| w[0] < w[1]);
+    let steps: BTreeSet<u32> = values.windows(2).map(|w| w[1].wrapping_sub(w[0])).collect();
+    let aligned = values[1..].iter().filter(|v| v.is_multiple_of(4)).count();
+    rise && *first < 1 << 16 && *last < FAR && steps.len() >= 2 && aligned * 2 >= values.len() - 1
+}
+
+impl<'h, 'b> Finder<'h, 'b> {
+    pub(super) const fn new(slots: Slots<'h, 'b>, program: Option<Program<'h>>) -> Self {
+        Self { slots, program }
+    }
+
+    const fn held(&self) -> &'h Held<'b> {
+        self.slots.held
+    }
+
+    /// Where the name of entry `i` stands, and the record that its place is counted from.
+    fn entry(&self, form: Form, first: u64, i: usize) -> Option<(u64, u64)> {
+        let at = first + i as u64 * form.step();
+        match form {
+            Form::Rows { .. } => Some((at, at)),
+            Form::Pointers { name } => {
+                let record = self.held().word(at)?;
+                Some((record.wrapping_add(name), record))
+            }
+            Form::Pairs { record, .. } => Some((at, self.held().word(plus(at, record))?)),
+        }
+    }
+
+    fn numbers(&self, (form, place): Shape, list: &List) -> Option<Vec<u32>> {
+        (0..list.len)
+            .map(|i| {
+                let (_, record) = self.entry(form, list.at, i)?;
+                self.held().half(plus(record, place))
+            })
+            .collect()
+    }
+
+    /// Whether what stands at `place` looks like the places of the members of `list`.
+    fn fits(&self, shape: Shape, list: &List) -> bool {
+        let Some(mut numbers) = self.numbers(shape, list) else {
+            return false;
+        };
+        if list.by_name {
+            numbers.sort_unstable();
+            // Some members have no place, which leaves nothing or a mark there.
+            let all = numbers.len();
+            numbers.retain(|&n| n < FAR);
+            if numbers.windows(2).any(|w| w[0] == w[1] && w[0] != 0) {
+                return false;
+            }
+            numbers.dedup();
+            if numbers.len() < 4 || numbers.len() * 2 < all {
+                return false;
+            }
+        }
+        are_places(&numbers)
+    }
+
+    /// Whether the names of a list are in order: as texts, or by their hashes.
+    fn by_name(&self, names: &[u64]) -> bool {
+        let words = || names.iter().filter_map(|&n| self.held().word(n));
+        if words().all(|w| w >> 47 != 0) {
+            return words().is_sorted();
+        }
+        names.iter().filter_map(|&n| self.slots.name(n)).is_sorted()
+    }
+
+    /// Lists whose names stand at the same distance from each other.
+    fn rows(&self) -> Vec<(u64, List)> {
+        let all = self.slots.all();
+        let steps: Vec<u64> = (2..=32).map(|i| i * 8).collect();
+        in_parallel(steps.len(), |s| {
+            let step = steps[s];
+            let mut out = Vec::new();
+            for &at in &all {
+                if self.slots.is_name(at.wrapping_sub(step)) {
+                    continue;
+                }
+                let is_name = |i: usize| self.slots.is_name(at + i as u64 * step);
+                let len = (1..LONGEST).find(|&i| !is_name(i)).unwrap_or(LONGEST);
+                if len < 4 {
+                    continue;
+                }
+                let names: Vec<u64> = (0..len as u64).map(|i| at + i * step).collect();
+                let words: HashSet<_> = names.iter().map(|&n| self.held().word(n)).collect();
+                if words.len() < len || names.iter().any(|&n| self.slots.member(n).is_none()) {
+                    continue;
+                }
+                let by_name = self.by_name(&names);
+                out.push((step, List { at, len, by_name }));
+            }
+            out
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// Lists of pointers to records that have their name at the same place.
+    fn pointers(&self) -> Vec<(u64, List)> {
+        let runs = self.slots.pointer_runs();
+        in_parallel(runs.len(), |r| {
+            let (start, len) = runs[r];
+            let len = len.min(LONGEST);
+            let records: Vec<u64> = (0..len as u64)
+                .filter_map(|i| self.held().word(start + i * 8))
+                .collect();
+            let mut out = Vec::new();
+            for name in (0..=120).step_by(8) {
+                let mut from = 0;
+                while from < records.len() {
+                    let mut seen = HashSet::new();
+                    let entries = records[from..].iter();
+                    let len = entries
+                        .take_while(|&&r| self.slots.member(r + name).is_some_and(|n| seen.insert(n)))
+                        .count();
+                    if len >= 4 {
+                        let names: Vec<u64> =
+                            records[from..from + len].iter().map(|r| r + name).collect();
+                        let at = start + from as u64 * 8;
+                        let by_name = self.by_name(&names);
+                        out.push((name, List { at, len, by_name }));
+                    }
+                    from += len.max(1);
+                }
+            }
+            out
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// Every way to read these lists that gives places, with how much speaks for it.
+    fn shapes(&self, of: Form, lists: &[&List]) -> Vec<(Shape, f64, usize)> {
+        let votes = in_parallel(lists.len(), |l| {
+            let list = lists[l];
+            let mut out: Vec<Shape> = Vec::new();
+            match of {
+                Form::Rows { step } => {
+                    let step = step as i64;
+                    // Behind the name itself, which can be a hash.
+                    let places = (8 - step..=step - 4).step_by(4).filter(|p| ![0, 4].contains(p));
+                    out.extend(places.map(|p| (of, p)));
+                    for record in (8 - step..step).step_by(8).filter(|&r| r != 0) {
+                        let form = Form::Pairs {
+                            step: step as u64,
+                            record,
+                        };
+                        let records: Option<HashSet<u64>> = (0..list.len)
+                            .map(|i| self.entry(form, list.at, i).map(|e| e.1))
+                            .collect();
+                        let is_record =
+                            |&r: &u64| r.is_multiple_of(8) && self.held().find(r).is_some();
+                        if records.is_some_and(|r| r.len() == list.len && r.iter().all(is_record)) {
+                            out.extend((0..=252).step_by(4).map(|p| (form, p)));
+                        }
+                    }
+                }
+                Form::Pointers { name } => {
+                    let name = name as i64;
+                    let places = (0..=252).step_by(4).filter(|p| ![name, name + 4].contains(p));
+                    out.extend(places.map(|p| (of, p)));
+                }
+                Form::Pairs { .. } => {}
+            }
+            out.retain(|&shape| self.fits(shape, list));
+            out.into_iter().map(|s| (s, list.len.min(20) as f64)).collect::<Vec<_>>()
+        });
+        let mut sums: BTreeMap<Shape, (f64, usize)> = BTreeMap::new();
+        for (shape, weight) in votes.into_iter().flatten() {
+            let sum = sums.entry(shape).or_default();
+            sum.0 += weight;
+            sum.1 += 1;
+        }
+        sums.into_iter().map(|(s, (w, n))| (s, w, n)).collect()
+    }
+
+    /// How a list that starts at `start` with `len` entries is told by the words around the
+    /// pointer to it, word `i` of its part.
+    fn length(part: &super::held::Part<'_>, i: usize, how: Length, start: u64, step: u64) -> usize {
+        let word = |by: i32| {
+            let at = i.checked_add_signed(by as isize)?;
+            (at < part.bytes.len() / 8).then(|| part.at(at))
+        };
+        let len = match how {
+            Length::End => word(1)
+                .and_then(|end| end.checked_sub(start))
+                .filter(|bytes| bytes.is_multiple_of(step))
+                .map(|bytes| bytes / step),
+            Length::Count { word: by, upper } => {
+                word(by).map(|w| if upper { w >> 32 } else { w & 0xFFFF_FFFF })
+            }
+        };
+        len.filter(|&len| (1..=LONGEST as u64).contains(&len))
+            .unwrap_or(0) as usize
+    }
+
+    /// For each shape: where the name stands in a row, and how the length is told, from the
+    /// lists that are known to fit.
+    fn ways(&self, shapes: &[Shape], lists: &[Vec<&List>]) -> Vec<Option<(u64, Length)>> {
+        let mut starts: HashMap<u64, Vec<(u32, u32, u64)>> = HashMap::new();
+        for (s, &(form, _)) in shapes.iter().enumerate() {
+            for list in &lists[s] {
+                let names = match form {
+                    Form::Pointers { .. } => 0..1,
+                    _ => 0..form.step() / 8,
+                };
+                for name in names.map(|n| n * 8) {
+                    let at = list.at - name;
+                    let to = (s as u32, list.len as u32, name);
+                    starts.entry(at).or_default().push(to);
+                }
+            }
+        }
+        let sieve = Sieve::new(starts.keys().copied());
+        let found = self.held().scan(|p, words| {
+            let part = &self.held().parts()[p];
+            let mut seen: HashMap<(u32, u64, Length), usize> = HashMap::new();
+            for i in words {
+                let start = part.at(i);
+                if start == 0 || !sieve.may_hold(start) {
+                    continue;
+                }
+                for &(s, len, name) in starts.get(&start).into_iter().flatten() {
+                    let step = shapes[s as usize].0.step();
+                    let how = LENGTHS
+                        .into_iter()
+                        .find(|&how| Self::length(part, i, how, start, step) == len as usize);
+                    if let Some(how) = how {
+                        *seen.entry((s, name, how)).or_default() += 1;
+                    }
+                }
+            }
+            seen
+        });
+        let mut sums: BTreeMap<(u32, u64, Length), usize> = BTreeMap::new();
+        for (key, n) in found.into_iter().flatten() {
+            *sums.entry(key).or_default() += n;
+        }
+        let mut best = vec![None; shapes.len()];
+        let mut most = vec![0; shapes.len()];
+        for ((s, name, how), n) in sums {
+            if n > most[s as usize] {
+                most[s as usize] = n;
+                best[s as usize] = Some((name, how));
+            }
+        }
+        best
+    }
+
+    /// Whether `len` entries from `first` all have a name, and most a place.
+    fn is_list(&self, (form, place): Shape, first: u64, len: usize) -> bool {
+        let mut names = HashSet::new();
+        let (mut unknown, mut placed, mut up, mut last) = (0, 0, 0, None);
+        for i in 0..len {
+            let Some((name, record)) = self.entry(form, first, i) else {
+                return false;
+            };
+            let Some(word) = self.held().word(name) else {
+                return false;
+            };
+            match self.slots.member(name) {
+                Some(text) if names.insert(text) => {}
+                Some(_) => return false,
+                // The hash of a name that stands nowhere.
+                None if word >> 47 != 0 => unknown += 1,
+                None => return false,
+            }
+            if unknown * 10 > len {
+                return false;
+            }
+            let Some(number) = self.held().half(plus(record, place)) else {
+                return false;
+            };
+            placed += usize::from(number < TOO_FAR);
+            up += usize::from(last.is_some_and(|l| number >= l));
+            last = Some(number);
+        }
+        let by_hash = || {
+            let word = |i| self.held().word(first + i as u64 * form.step());
+            len > 1 && (0..len).all(|i| word(i).is_some_and(|w| w >> 47 != 0))
+                && (0..len).map(word).is_sorted()
+        };
+        if matches!(form, Form::Pairs { .. }) || by_hash() {
+            return placed * 2 >= len;
+        }
+        placed == len && up * 10 >= (len - 1) * 8
+    }
+
+    /// Every pointer to a list, by shape.
+    fn owners(&self, shapes: &[Shape], ways: &[Option<(u64, Length)>]) -> Vec<Vec<Owner>> {
+        let found = self.held().scan(|p, words| {
+            let part = &self.held().parts()[p];
+            let mut out = Vec::new();
+            for i in words {
+                let list = part.at(i);
+                if !list.is_multiple_of(8) || self.held().find(list).is_none() {
+                    continue;
+                }
+                for (s, way) in ways.iter().enumerate() {
+                    let Some((name, how)) = *way else { continue };
+                    let len = Self::length(part, i, how, list, shapes[s].0.step());
+                    if len > 0 && self.is_list(shapes[s], list + name, len) {
+                        let at = part.start + i as u64 * 8;
+                        out.push((s, Owner { at, list, len }));
+                    }
+                }
+            }
+            out
+        });
+        let mut owners = vec![Vec::new(); shapes.len()];
+        for (s, owner) in found.into_iter().flatten() {
+            owners[s].push(owner);
+        }
+        owners
+    }
+
+    /// The place near each of `at` that has the most different names, and how many.
+    fn label(&self, at: &[u64]) -> (i64, usize) {
+        let mut best = (0, 0);
+        for by in (-NEAR..=NEAR).step_by(8) {
+            let names: HashSet<&str> = at
+                .iter()
+                .filter_map(|&a| self.slots.name(plus(a, by)))
+                .collect();
+            if names.len() > best.1 {
+                best = (by, names.len());
+            }
+        }
+        best
+    }
+
+    /// For the shapes whose owners have no name: who points to an owner and has one. Gives the
+    /// owners as seen from there, with the distance of the name. Owners that lie side by side
+    /// can lead to the names of their neighbours, so there can be more than one answer.
+    fn one_up(&self, owners: &[&[Owner]]) -> Vec<Vec<(i64, usize, Vec<Owner>)>> {
+        let mut starts: HashMap<u64, Vec<(u32, u32, u64)>> = HashMap::new();
+        for (s, owners) in owners.iter().enumerate() {
+            for (o, owner) in owners.iter().enumerate() {
+                for by in (0..=BODY).step_by(8) {
+                    let to = (s as u32, o as u32, by);
+                    starts.entry(owner.at.wrapping_sub(by)).or_default().push(to);
+                }
+            }
+        }
+        let sieve = Sieve::new(starts.keys().copied());
+        let found = self.held().scan(|p, words| {
+            let part = &self.held().parts()[p];
+            let mut out = Vec::new();
+            for i in words {
+                let to = part.at(i);
+                if to != 0 && sieve.may_hold(to) {
+                    let at = part.start + i as u64 * 8;
+                    let known = starts.get(&to).into_iter().flatten();
+                    out.extend(known.map(|&(s, o, by)| ((s, by), (at, o))));
+                }
+            }
+            out
+        });
+        let mut groups: BTreeMap<(u32, u64), Vec<(u64, u32)>> = BTreeMap::new();
+        for (key, holder) in found.into_iter().flatten() {
+            groups.entry(key).or_default().push(holder);
+        }
+        let groups: Vec<_> = groups.into_iter().filter(|g| g.1.len() < 200_000).collect();
+        let labels = in_parallel(groups.len(), |g| {
+            let at: Vec<u64> = groups[g].1.iter().map(|h| h.0).collect();
+            self.label(&at)
+        });
+        let mut most = vec![0; owners.len()];
+        for (((s, _), _), (_, names)) in groups.iter().zip(&labels) {
+            most[*s as usize] = most[*s as usize].max(*names);
+        }
+        let mut out = vec![Vec::new(); owners.len()];
+        for (((s, _), holders), (by, names)) in groups.iter().zip(labels) {
+            let s = *s as usize;
+            if names > 1 && names * 10 >= most[s] * 8 && out[s].len() < 8 {
+                let up = holders.iter().map(|&(at, o)| Owner {
+                    at,
+                    ..owners[s][o as usize]
+                });
+                out[s].push((by, names, up.collect()));
+            }
+        }
+        out
+    }
+
+    /// The largest place in the list of `owner`.
+    fn last(&self, shape: Shape, name: u64, owner: &Owner) -> Option<u32> {
+        (0..owner.len)
+            .filter_map(|i| {
+                let (_, record) = self.entry(shape.0, owner.list + name, i)?;
+                self.held().half(plus(record, shape.1)).filter(|&n| n < FAR)
+            })
+            .max()
+    }
+
+    /// Where the size stands: never below the last place, and close to it. Also how many times
+    /// larger than the last place it is, in the middle.
+    fn size(&self, owners: &[(Owner, Option<u32>)]) -> Option<(i64, f64)> {
+        let mut best: Option<(i64, f64)> = None;
+        for by in (-NEAR..=NEAR).step_by(4) {
+            let mut sizes = BTreeSet::new();
+            let mut ratios = Vec::new();
+            let mut all = 0;
+            for (owner, last) in owners.iter().filter(|o| o.0.len > 1) {
+                let (Some(last), Some(size)) = (last, self.held().half(plus(owner.at, by))) else {
+                    continue;
+                };
+                all += 1;
+                if size > *last && size < TOO_FAR {
+                    ratios.push((f64::from(size) + 16.0) / (f64::from(*last) + 16.0));
+                    sizes.insert(size);
+                }
+            }
+            if all <= 5 || ratios.len() * 100 < all * 85 || sizes.len() <= 5 {
+                continue;
+            }
+            ratios.sort_unstable_by(f64::total_cmp);
+            let middle = ratios[ratios.len() / 2];
+            if best.is_none_or(|b| middle < b.1) {
+                best = Some((by, middle));
+            }
+        }
+        best
+    }
+
+    /// Where a record says what kind of value it has: a pointer to another record, and the
+    /// distance of the name there.
+    fn kind(&self, records: &[u64], types: &HashSet<&str>) -> Option<(i64, i64)> {
+        let sample: Vec<u64> = (records.iter().copied())
+            .step_by(records.len().div_ceil(2000).max(1))
+            .collect();
+        let mut best = (0, None);
+        for at in (0..=120).step_by(8) {
+            for name in (0..=64).step_by(8) {
+                let names: Vec<&str> = sample
+                    .iter()
+                    .filter_map(|&r| self.held().word(plus(r, at)))
+                    .filter(|&p| p >> 47 == 0 && self.held().find(p).is_some())
+                    .filter_map(|p| self.slots.name(plus(p, name)))
+                    .collect();
+                let different: HashSet<&str> = names.iter().copied().collect();
+                let known = different.iter().filter(|n| types.contains(*n)).count();
+                // A kind is shared by many members, and some kinds are types of the list.
+                let fits = names.len() * 10 > sample.len()
+                    && different.len() >= 3
+                    && different.len() * 2 < names.len()
+                    && known >= 3;
+                if fits && names.len() > best.0 {
+                    best = (names.len(), Some((at, name)));
+                }
+            }
+        }
+        best.1
+    }
+
+    /// Reads the types of one shape, or says why it is none.
+    fn read(
+        &self,
+        shape: Shape,
+        (name, how): (u64, Length),
+        by_name: i64,
+        owners: &[Owner],
+    ) -> Result<Found, String> {
+        let owners: Vec<(Owner, Option<u32>)> = owners
+            .iter()
+            .filter(|o| self.slots.of_type(plus(o.at, by_name)).is_some())
+            .map(|o| (*o, self.last(shape, name, o)))
+            .collect();
+        let long = owners.iter().filter(|o| o.0.len >= 3).count();
+        if long * 3 < owners.len() {
+            return Err(format!("only {long} of {} lists are long", owners.len()));
+        }
+        let (by_size, middle) = self.size(&owners).ok_or("no size fits the lists")?;
+        if middle > 3.0 {
+            return Err("the size does not belong to the lists".into());
+        }
+        let mut same = 0;
+        let mut entries = Vec::new();
+        let mut types: BTreeMap<(&str, u32), BTreeMap<u64, Member>> = BTreeMap::new();
+        for (owner, _) in &owners {
+            let Some(text) = self.slots.of_type(plus(owner.at, by_name)) else {
+                continue;
+            };
+            let size = self.held().half(plus(owner.at, by_size)).unwrap_or(0);
+            let size = if size < TOO_FAR { size } else { 0 };
+            same += usize::from(size as usize == text.len());
+            let members = types.entry((text, size)).or_default();
+            for i in 0..owner.len {
+                let Some((at, record)) = self.entry(shape.0, owner.list + name, i) else {
+                    continue;
+                };
+                let place = self.held().half(plus(record, shape.1));
+                let row = owner.list + i as u64 * shape.0.step();
+                entries.push(if at == record { row } else { record });
+                members.entry(record).or_insert_with(|| Member {
+                    name: self.slots.member(at).unwrap_or_default().into(),
+                    place: place.filter(|&p| p < FAR),
+                    getter: None,
+                    kind: None,
+                    kind_size: 0,
+                });
+            }
+        }
+        if same * 3 > owners.len() {
+            return Err("the size is the length of the name".into());
+        }
+        let sizes: BTreeSet<u32> = types.keys().map(|t| t.1).collect();
+        let good = types
+            .iter()
+            .filter(|((_, size), members)| {
+                members.len() > 1 && members.values().filter_map(|m| m.place).max() < Some(*size)
+            })
+            .count();
+        if good < FEWEST || sizes.len() < 12.min(good / 5) {
+            return Err(format!("{} sizes for {good} types", sizes.len()));
+        }
+
+        if let Some(program) = self.program {
+            let mut missing: Vec<getters::Missing<'_>> = types
+                .iter_mut()
+                .flat_map(|(&(_, size), m)| m.iter_mut().map(move |(&record, m)| (record, size, m)))
+                .filter(|(_, _, m)| m.place.is_none())
+                .collect();
+            getters::fill(self.held(), program, &mut missing);
+        }
+
+        let records: Vec<u64> = types.values().flat_map(|m| m.keys().copied()).collect();
+        let names: HashSet<&str> = types.keys().map(|t| t.0).collect();
+        let kind = self.kind(&records, &names);
+        if let Some((at, to_name)) = kind {
+            let to_size = to_name + by_size - by_name;
+            for (record, member) in types.values_mut().flatten() {
+                let Some(kind) = self.held().word(plus(*record, at)) else {
+                    continue;
+                };
+                member.kind = self.slots.of_type(plus(kind, to_name)).map(Into::into);
+                if member.kind.is_some() {
+                    let size = self.held().half(plus(kind, to_size));
+                    member.kind_size = size.filter(|&s| s < TOO_FAR).unwrap_or(0);
+                }
+            }
+        }
+        let layout = Layout {
+            form: format!("{:?}", shape.0),
+            name,
+            place: shape.1,
+            length: format!("{how:?}"),
+            type_name: by_name,
+            type_size: by_size,
+            kind,
+        };
+        Ok(Found {
+            types: types
+                .into_iter()
+                .map(|((name, size), members)| Type {
+                    name: name.into(),
+                    size,
+                    members: members.into_values().collect(),
+                })
+                .collect(),
+            good,
+            layout,
+            entries,
+        })
+    }
+
+    /// Finds every kind of list, the one with the most types first.
+    pub(super) fn find(&self, tell: &dyn Fn(String)) -> Vec<Found> {
+        let mut by_form: BTreeMap<Form, Vec<List>> = BTreeMap::new();
+        for (step, list) in self.rows() {
+            by_form.entry(Form::Rows { step }).or_default().push(list);
+        }
+        for (name, list) in self.pointers() {
+            by_form.entry(Form::Pointers { name }).or_default().push(list);
+        }
+        let lists: usize = by_form.values().map(Vec::len).sum();
+        tell(format!("{lists} lists of names"));
+
+        let mut shapes: Vec<(Shape, f64, usize)> = Vec::new();
+        for (&form, lists) in &by_form {
+            shapes.extend(self.shapes(form, &lists.iter().collect::<Vec<_>>()));
+        }
+        shapes.retain(|s| s.2 >= 3);
+        shapes.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        shapes.truncate(CANDIDATES);
+        let shapes: Vec<Shape> = shapes.into_iter().map(|s| s.0).collect();
+        let fitting: Vec<Vec<&List>> = in_parallel(shapes.len(), |s| {
+            let of = match shapes[s].0 {
+                Form::Pairs { step, .. } => Form::Rows { step },
+                form => form,
+            };
+            let all = by_form[&of].iter();
+            all.filter(|l| self.fits(shapes[s], l)).collect()
+        });
+        tell(format!("{} ways to read them", shapes.len()));
+
+        let ways = self.ways(&shapes, &fitting);
+        let owners = self.owners(&shapes, &ways);
+        tell("owners of the lists found".into());
+        let labels = in_parallel(shapes.len(), |s| {
+            let long = owners[s].iter().filter(|o| o.len > 1);
+            let at: Vec<u64> = long.map(|o| o.at).collect();
+            let (by, names) = self.label(&at);
+            (by, names, at.len())
+        });
+        let empty: &[Owner] = &[];
+        let nameless: Vec<&[Owner]> = (labels.iter().zip(&owners))
+            .map(|(&(_, names, all), owners)| if names * 2 < all { owners } else { empty })
+            .collect();
+        let up = self.one_up(&nameless);
+        tell("names of the owners found".into());
+
+        let mut found: Vec<Found> = in_parallel(shapes.len(), |s| {
+            let (by, names, _) = labels[s];
+            let read = |by, owners: &[Owner]| {
+                self.read(shapes[s], ways[s].ok_or("nobody owns the lists")?, by, owners)
+            };
+            let mut result = read(by, &owners[s]);
+            for (by, more, owners) in &up[s] {
+                let other = if *more > names { read(*by, owners) } else { continue };
+                let good = |r: &Result<Found, String>| r.as_ref().map_or(0, |f| f.good);
+                if result.is_err() || good(&other) > good(&result) {
+                    result = other;
+                }
+            }
+            (shapes[s], result)
+        })
+        .into_iter()
+        .filter_map(|(shape, result)| match result {
+            Ok(found) => Some(found),
+            Err(why) => {
+                tell(format!("{shape:?} left out: {why}"));
+                None
+            }
+        })
+        .collect();
+        found.sort_by_key(|f| std::cmp::Reverse(f.good));
+        // The same lists can be read in more than one way, such as every second row.
+        let mut read = HashSet::new();
+        found.retain(|f| {
+            let known = f.entries.iter().filter(|e| read.contains(*e)).count();
+            let new = known * 10 <= f.entries.len();
+            if new {
+                read.extend(f.entries.iter().copied());
+            }
+            new
+        });
+        found
+    }
+}
