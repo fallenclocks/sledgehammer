@@ -125,8 +125,8 @@ fn a_running_world_shows_its_families_and_is_left_alone() {
             .args(["living-world", "--pid", &game.id().to_string()])
             .args(["--copies", "2", "--gap", "1"])
             .args(match how {
-                "data" => &["--data-only"][..],
-                how => &["--copy", how],
+                "data" => vec!["--data-only"],
+                how => vec!["--copy", how],
             })
             .arg("--out")
             .arg(&out)
