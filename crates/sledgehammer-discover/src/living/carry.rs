@@ -889,3 +889,40 @@ impl Carried {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_find_is_sure_when_its_rivals_belong_elsewhere() {
+        // 1 looks like 11 and nearly as much like 12, which surely is 2.
+        let scores = HashMap::from([
+            (1, vec![(1.0, 11), (0.85, 12)]),
+            (2, vec![(1.5, 12), (0.9, 11)]),
+        ]);
+        let found = HashMap::from([(1, 11), (2, 12)]);
+        let ask = |lead: f64, sure: &[usize], same: bool| {
+            let mut sure: HashSet<usize> = sure.iter().copied().collect();
+            let leads = HashMap::from([(1, lead)]);
+            left_over(&scores, &found, &leads, &|_, _| same, &mut sure);
+            sure.contains(&1)
+        };
+        assert!(ask(0.1, &[2], true));
+        assert!(!ask(0.1, &[], true));
+        assert!(!ask(0.05, &[2], true));
+        assert!(!ask(0.1, &[2], false));
+    }
+
+    #[test]
+    fn what_sure_finds_lead_to_is_sure() {
+        let agreed = Agreed {
+            found: (1..=5).map(|k| (k, k)).collect(),
+            leads: vec![(1, vec![2]), (2, vec![3]), (4, vec![5])],
+            by_table: Vec::new(),
+        };
+        let mut sure = HashSet::from([1]);
+        agreed.confirm(&mut sure);
+        assert_eq!(sure, [1, 2, 3].into());
+    }
+}
