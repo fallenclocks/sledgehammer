@@ -225,7 +225,7 @@ Most of the changed ones had grown too much for the limits, so `carry` now follo
 
 A few more sure finds are wrong among classes with fewer than 12 members and among those without a name in both, which the table leaves out.
 
-**Names and IDs.** 621 values of 48 classes in 2.21 got names by a script. 201 of them could become IDs, 108 with one signature only. For nearly all others no code was found that surely uses the value. `carry` found 591 in 2.51 and marked 131 of them to be checked. Of the 74 that point to a known class, all were followed right, and 9 of those had moved. The signatures alone found only 21 of the 201 in 2.51, and 2 of these led to another value.
+**Names and IDs.** 621 values of 48 classes in 2.21 got names by a script. All of them got an ID, 209 with signatures, 116 of these with one only. For nearly all others no code was found that surely uses the value, so their IDs have only the offset. 20 of the 209 were named with a larger type than the code uses, which `ids` now tells. `carry` found 591 in 2.51 and marked 131 of them to be checked. Of the 74 that point to a known class, all were followed right, and 9 of those had moved. The signatures alone found only 21 of the 209 in 2.51, and 2 of these led to another value. With both versions merged, FableExt's table had an offset for all 621 in 2.21 and for 458 in 2.51.
 
 ## Limits
 

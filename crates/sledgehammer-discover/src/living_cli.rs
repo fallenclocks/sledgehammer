@@ -341,6 +341,12 @@ fn run(request: &Request) -> Result<ExitCode, String> {
             for id in &table.single {
                 println!("  {id}: one signature, so nothing checks it after an update");
             }
+            for (id, width) in &table.too_wide {
+                println!(
+                    "  {id}: the code uses {width} byte(s) there, fewer than its type has. \
+                     Look at it before a mod writes it"
+                );
+            }
             for (id, why) in &table.this_version {
                 println!("  {id} is for this version of the game only: {why}");
             }

@@ -128,6 +128,8 @@ pub struct MemberSite {
     /// The function has the class because of a fact. For a member that surely exists, that is
     /// enough. The grade also asks whether objects of the class reach that far.
     pub certain: bool,
+    /// Bytes that it reads or writes.
+    pub width: u8,
 }
 
 /// What speaks for a function that may use the same member.
@@ -216,6 +218,7 @@ impl Classes {
                     at: access.at,
                     grade: self.user_grade(n as usize, access.value, place),
                     certain: self.anchored(self.kin.id(n as usize, access.value), place.0),
+                    width: access.width,
                 })
             })
             .collect();
