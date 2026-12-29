@@ -165,7 +165,7 @@ Your answers go into a file, and `carry` and `review` take it with `--decided de
 }
 ```
 
-`kinds` has the numbers from the page. A kind with `to` is sure, with all its named values. One with `not` is looked for again among the others. `values` tells where a single value is now, in bytes from the start of the object, when the kind is right and the value is not. The answers count as facts, so `carry` can also find what is near them. They take nothing away from what was sure without them, unless they speak of it. Answers for other kinds on the page, such as a rival, are welcome too. They fit these two versions only. The page and the answers come from the game's memory: keep both private. When the page does not tell two kinds apart, leave the kind out: its values stay marked to be checked.
+`kinds` has the numbers from the page. A kind with `to` is sure, with all its named values. One with `not` is looked for again among the others. `values` tells where a single value is now, in bytes from the start of the object, when the kind is right and the value is not. The answers count as facts, so `carry` can also find what is near them. They take nothing away from what was sure without them, unless they speak of it. Answers for other kinds on the page, such as a rival, are welcome too. They fit these two versions only. The page and the answers come from the game's memory: keep both private. When the page does not tell two kinds apart, leave the kind out: its values stay marked to be checked. "Leftover" is a value without any pattern, often old memory that nothing uses, and `-` means that nothing was seen there: a value that is zero in every object is not in a map.
 
 `living-world ids map.json names.json game.exe --out ids.json` finds the functions that surely use each value and makes IDs with up to three signatures, each in another function. A value without such code gets an ID too, with its offset and no signature. FableExt then knows it in the listed versions of the game only, and says on others that it is missing, so no mod uses an old offset there. FableExt takes the IDs with `fablex addrlib merge`. After an update, `carry` with `--names names.json --names-out names-new.json` moves the names. What was not found surely gets `"check": true` and no ID until you have looked at it and taken that out.
 
@@ -239,14 +239,16 @@ Most of the changed ones had grown too much for the limits, so `carry` now follo
 
 | Update, both program files | Right | Wrong | Not found | Of the sure ones | Changed classes found |
 | --- | --- | --- | --- | --- | --- |
-| 2.21 to 2.31 | 1,519 of 1,698 (89%) | 6 | 173 | 1,432 of 1,433 | 10 of 24 |
-| 2.21 to 2.51 | 1,420 of 1,685 (84%) | 15 | 250 | 1,274 of 1,274 | 75 of 103, before 53 |
-| 2.31 to 2.51 | 1,418 of 1,656 (86%) | 7 | 231 | 1,280 of 1,280 | 65 of 94 |
-| 2.21 to 2.51, no function matched by text | 1,157 (69%) | 22 | 506 | 917 of 918 | 71 of 103 |
+| 2.21 to 2.31 | 1,519 of 1,698 (89%) | 6 | 173 | 1,453 of 1,454 | 10 of 24 |
+| 2.21 to 2.51 | 1,420 of 1,685 (84%) | 16 | 249 | 1,321 of 1,321 | 75 of 103, before 53 |
+| 2.31 to 2.51 | 1,418 of 1,656 (86%) | 7 | 231 | 1,319 of 1,319 | 65 of 94 |
+| 2.21 to 2.51, no function matched by text | 1,157 (69%) | 22 | 506 | 1,030 of 1,031 | 71 of 103 |
 
 A few more sure finds are wrong among classes with fewer than 12 members and among those without a name in both, which the table leaves out.
 
-**Names and IDs.** 621 values of 48 classes in 2.21 got names by a script. All of them got an ID, 209 with signatures, 116 of these with one only. For nearly all others no code was found that surely uses the value, so their IDs have only the offset. 20 of the 209 were named with a larger type than the code uses, which `ids` now tells. `carry` found 591 in 2.51 and marked 79 of them to be checked. 64 of these are in the right kind, and 15 are in a wrong one. Of the 74 that point to a known class, all were followed right, and 9 of those had moved. The signatures alone found only 21 of the 209 in 2.51, and 2 of these led to another value. With both versions merged, FableExt's table had an offset for all 621 in 2.21 and for 511 in 2.51.
+**Names and IDs.** 621 values of 48 classes in 2.21 got names by a script. All of them got an ID, 209 with signatures, 116 of these with one only. For nearly all others no code was found that surely uses the value, so their IDs have only the offset. 20 of the 209 were named with a larger type than the code uses, which `ids` now tells. `carry` found 593 in 2.51 and marked 32 of them to be checked. `review` made that three questions: two about kinds, both answered right without the class names at hand, and one about two values that nothing could prove. With these answers 607 were found, three single values were left for a second round, and 14 stayed lost. FableExt's table then had an offset for all 621 in 2.21 and for 605 in 2.51; two were refused because a signature led elsewhere. All 605 are in the right kind. The game's own list of types could check 177 of the values, and all were right. The signatures alone found only 21 of the 209 in 2.51, and 2 of these led to another value.
+
+**Values inside of a kind.** Of the values that can be checked in kinds of unchanged size, 14,747 in the three updates were right without a check and none wrong. In kinds that changed their size, 1,054 were right and 6 wrong. Answers can also mislead: with them, sure finds rose from 4,799 to 4,981, and two more of these were wrong.
 
 ## Limits
 
