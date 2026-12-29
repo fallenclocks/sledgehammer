@@ -833,8 +833,13 @@ impl<'h, 'b> Finder<'h, 'b> {
             let mut places = members.values().filter_map(|m| m.place).filter(|&p| p > 0);
             places.all(|p| seen.insert(p))
         });
-        if bare && apart.count() * 10 < many().count() * 9 {
-            return Err("too many types have two members at one place".into());
+        let least = if by_size.is_some() { 8 } else { 9 };
+        let (apart, many) = (apart.count(), many().count());
+        if bare && apart * 10 < many * least {
+            return Err(format!(
+                "members share a place in {} of {many} types",
+                many - apart
+            ));
         }
         // Every second name of an enumeration, say, comes with 0, 2 and 4.
         let steps = types.values().filter(|m| m.len() >= CLEAR).map(|members| {
@@ -844,7 +849,7 @@ impl<'h, 'b> Finder<'h, 'b> {
             steps.len() < 2
         });
         let steps: Vec<bool> = steps.collect();
-        if bare && steps.iter().filter(|&&even| even).count() * 2 > steps.len() {
+        if by_size.is_none() && steps.iter().filter(|&&even| even).count() * 2 > steps.len() {
             return Err("the numbers only count the names".into());
         }
         let names = || types.values().flat_map(|m| m.values().map(|m| &m.name));
@@ -994,7 +999,7 @@ impl<'h, 'b> Finder<'h, 'b> {
                     continue;
                 };
                 let good = |r: &Result<Found, String>| r.as_ref().map_or(0, |f| f.good);
-                if result.is_err() || good(&other) > good(&result) {
+                if good(&other) > good(&result) {
                     result = other;
                 }
             }
