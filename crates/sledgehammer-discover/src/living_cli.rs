@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use sledgehammer_diff::match_builds::match_builds;
-use sledgehammer_discover::living::carry::carry_with;
+use sledgehammer_discover::living::carry::carry_told;
 use sledgehammer_discover::living::code::{chosen, code, Code, FromFile};
 use sledgehammer_discover::living::map::{Map, LIVING_WORLD_SCHEMA};
 use sledgehammer_discover::living::names::Names;
+use sledgehammer_discover::living::review::{review, Decisions};
 use sledgehammer_discover::living::tables::{add_seen, pair, Pairs};
 use sledgehammer_discover::naming::file_sha256;
 use sledgehammer_emu::frozen::effects::Effects;
@@ -24,6 +25,10 @@ Usage: sledgehammer-discover living-world (--process <game.exe> | --pid N) [opti
        sledgehammer-discover living-world carry <old.json> <new.json> [--out <carry.json>]
                    [--old-exe <game.exe> --new-exe <game.exe>]
                    [--names <names.json> --names-out <names-new.json>]
+                   [--decided <decisions.json>]
+       sledgehammer-discover living-world review <old.json> <new.json> [--names <names.json>]
+                   [--old-exe <game.exe> --new-exe <game.exe>] [--decided <decisions.json>]
+                   [--out <page.txt>]
        sledgehammer-discover living-world ids <map.json> <names.json> <game.exe>
                    [--game <name>] [--out <ids.json>]
 
@@ -37,7 +42,8 @@ every function on the things of the map, in the copy, and reads the program file
 
 `show` prints a map, or one kind of it, and with --code the functions behind it. `code` finds
 functions for a map that is already there, from the program file alone. `carry` finds the kinds
-of an old map again in the map of another version of the game. `ids` makes IDs for an address
+of an old map again in the map of another version of the game. `review` shows
+what `carry` is not sure about, old and new side by side with what else it could be. `ids` makes IDs for an address
 library out of values that you gave names to. These read files only.
 
 Options:
@@ -59,10 +65,14 @@ Options:
   --about <text>        Look for the functions of classes with this in their name first
                         (repeatable)
   --minutes <N>         Stop calling functions after about this long (default 30)
-  --old-exe <game.exe>  With --new-exe, for `carry`: the two program files, unpacked. Kinds with a
+  --old-exe <game.exe>  With --new-exe, for `carry` and `review`: the two program files, unpacked. Kinds with a
                         table are then found by the functions in it, which takes minutes
   --names <names.json>  With --names-out, for `carry`: also move the names of values
-                        (sledgehammer.living-world-names/1) to the new version
+                        (sledgehammer.living-world-names/1) to the new version. For `review`:
+                        only show kinds with a named value
+  --decided <decisions.json>
+                        For `carry` and `review`: your answers about kinds and values
+                        (sledgehammer.living-world-decisions/1). They count as facts
   --game <name>         For `ids`: the game in the table (default fable)
   --out <file.json>     Write the map (sledgehammer.living-world/1) or what was carried
                         (sledgehammer.living-world-carry/1); keep both private";
@@ -98,6 +108,15 @@ enum Request {
         new: PathBuf,
         exes: Option<(PathBuf, PathBuf)>,
         names: Option<(PathBuf, PathBuf)>,
+        decided: Option<PathBuf>,
+        out: Option<PathBuf>,
+    },
+    Review {
+        old: PathBuf,
+        new: PathBuf,
+        exes: Option<(PathBuf, PathBuf)>,
+        names: Option<PathBuf>,
+        decided: Option<PathBuf>,
         out: Option<PathBuf>,
     },
     Ids {
@@ -111,7 +130,7 @@ enum Request {
 
 fn parse(args: &[String]) -> Result<Request, String> {
     let (command, rest) = match args.first().map(String::as_str) {
-        Some(command @ ("show" | "carry" | "code" | "ids")) => (command, &args[1..]),
+        Some(command @ ("show" | "carry" | "review" | "code" | "ids")) => (command, &args[1..]),
         _ => ("", args),
     };
     let mut game = Game::default();
@@ -120,7 +139,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
     let (mut copies, mut gap, mut kind) = (3, 5, None);
     let (mut names, mut counts, mut out) = (true, false, None);
     let mut label = Vec::new();
-    let (mut old_exe, mut new_exe) = (None, None);
+    let (mut old_exe, mut new_exe, mut decided) = (None, None, None);
     let (mut names_in, mut names_out, mut title) = (None, None, "fable".to_owned());
     let (mut code, mut minutes, mut about) = (None, 30, Vec::new());
     let mut rest = rest.iter();
@@ -153,9 +172,10 @@ fn parse(args: &[String]) -> Result<Request, String> {
                 label = (value.split(',').map(step).collect::<Result<_, _>>())
                     .map_err(|_| "--label needs hex numbers with commas between them")?;
             }
-            ("carry", "--old-exe") => old_exe = Some(PathBuf::from(value)),
-            ("carry", "--new-exe") => new_exe = Some(PathBuf::from(value)),
-            ("carry", "--names") => names_in = Some(PathBuf::from(value)),
+            ("carry" | "review", "--old-exe") => old_exe = Some(PathBuf::from(value)),
+            ("carry" | "review", "--new-exe") => new_exe = Some(PathBuf::from(value)),
+            ("carry" | "review", "--decided") => decided = Some(PathBuf::from(value)),
+            ("carry" | "review", "--names") => names_in = Some(PathBuf::from(value)),
             ("carry", "--names-out") => names_out = Some(PathBuf::from(value)),
             ("ids", "--game") => title.clone_from(value),
             ("show", "--kind") => {
@@ -164,7 +184,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
             ("" | "show", "--code") => code = Some(PathBuf::from(value)),
             ("" | "code", "--about") if !value.is_empty() => about.push(value.clone()),
             ("", "--minutes") => minutes = within(flag, value, 600)?,
-            ("" | "carry" | "code" | "ids", "--out") => out = Some(PathBuf::from(value)),
+            ("" | "carry" | "review" | "code" | "ids", "--out") => out = Some(PathBuf::from(value)),
             _ => return Err(format!("unknown option '{flag}'")),
         }
     }
@@ -184,16 +204,17 @@ fn parse(args: &[String]) -> Result<Request, String> {
         "carry" => Request::Carry {
             old: files.next().ok_or("pass the old map and the new one")?,
             new: files.next().ok_or("pass the new map as well")?,
-            exes: match (old_exe, new_exe) {
-                (None, None) => None,
-                (Some(old), Some(new)) => Some((old, new)),
-                _ => return Err("--old-exe and --new-exe go together".into()),
-            },
-            names: match (names_in, names_out) {
-                (None, None) => None,
-                (Some(from), Some(to)) => Some((from, to)),
-                _ => return Err("--names and --names-out go together".into()),
-            },
+            exes: both(old_exe, new_exe, "--old-exe and --new-exe go together")?,
+            names: both(names_in, names_out, "--names and --names-out go together")?,
+            decided,
+            out,
+        },
+        "review" => Request::Review {
+            old: files.next().ok_or("pass the old map and the new one")?,
+            new: files.next().ok_or("pass the new map as well")?,
+            exes: both(old_exe, new_exe, "--old-exe and --new-exe go together")?,
+            names: names_in,
+            decided,
             out,
         },
         "ids" => Request::Ids {
@@ -226,6 +247,14 @@ fn parse(args: &[String]) -> Result<Request, String> {
     match files.next() {
         Some(more) => Err(format!("unexpected '{}'", more.display())),
         None => Ok(request),
+    }
+}
+
+fn both<T>(one: Option<T>, other: Option<T>, else_say: &str) -> Result<Option<(T, T)>, String> {
+    match (one, other) {
+        (None, None) => Ok(None),
+        (Some(one), Some(other)) => Ok(Some((one, other))),
+        _ => Err(else_say.into()),
     }
 }
 
@@ -290,24 +319,26 @@ fn run(request: &Request) -> Result<ExitCode, String> {
             new,
             exes,
             names,
+            decided,
             out,
         } => {
             let (old, new) = (read(old)?, read(new)?);
+            let answers = read_answers(decided.as_deref(), &old, &new)?;
             let named = match names {
                 Some((from, to)) => Some((read_names(from, &old)?, to)),
                 None => None,
             };
-            let tables = match exes {
-                Some((one, other)) => same_tables((&old, one), (&new, other))?,
-                None => Pairs::default(),
-            };
-            let carried = carry_with(&old, &new, &tables);
+            if let Some((names, _)) = &named {
+                known(&answers, names)?;
+            }
+            let tables = tables(&old, &new, exes.as_ref())?;
+            let carried = carry_told(&old, &new, &tables, &answers);
             print!("{}", carried.summary(&old, &new));
             if let Some(path) = out {
                 write(path, &carried)?;
             }
             if let Some((names, path)) = named {
-                let names = names.carry(&carried, &new);
+                let names = names.carry(&carried, &new, &answers);
                 let values = || names.kinds.values().flat_map(|k| k.values.values());
                 println!(
                     "{} named values found again, {} of them to be checked, and {} lost",
@@ -316,6 +347,30 @@ fn run(request: &Request) -> Result<ExitCode, String> {
                     names.lost.len()
                 );
                 write_text(path, &names)?;
+            }
+        }
+        Request::Review {
+            old,
+            new,
+            exes,
+            names,
+            decided,
+            out,
+        } => {
+            let (old, new) = (read(old)?, read(new)?);
+            let answers = read_answers(decided.as_deref(), &old, &new)?;
+            let names = match names {
+                Some(path) => Some(read_names(path, &old)?),
+                None => None,
+            };
+            if let Some(names) = &names {
+                known(&answers, names)?;
+            }
+            let tables = tables(&old, &new, exes.as_ref())?;
+            let page = review(&old, &new, &tables, &answers, names.as_ref());
+            print!("{page}");
+            if let Some(path) = out {
+                std::fs::write(path, page).map_err(|e| format!("{}: {e}", path.display()))?;
             }
         }
         Request::Ids {
@@ -419,6 +474,36 @@ fn read(path: &Path) -> Result<Map, String> {
     map.check().map_err(bad)?;
     map.bring_up_to_date();
     Ok(map)
+}
+
+/// The answers in a file, or none.
+fn read_answers(path: Option<&Path>, old: &Map, new: &Map) -> Result<Decisions, String> {
+    let Some(path) = path else {
+        return Ok(Decisions::default());
+    };
+    let bad = |e: String| format!("{}: {e}", path.display());
+    let bytes = std::fs::read(path).map_err(|e| bad(e.to_string()))?;
+    let answers: Decisions = serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))?;
+    answers.check(old, new).map_err(bad)?;
+    Ok(answers)
+}
+
+/// Refuses an answer about a value without a name, which would be a typing mistake.
+fn known(answers: &Decisions, names: &Names) -> Result<(), String> {
+    let mut ids = answers.values.keys();
+    let has = |id: &&String| names.kinds.values().any(|k| k.values.contains_key(*id));
+    match ids.find(|id| !has(id)) {
+        Some(id) => Err(format!("an answer speaks of '{id}', which has no name")),
+        None => Ok(()),
+    }
+}
+
+/// The tables of two maps that the program files tell to be the same.
+fn tables(old: &Map, new: &Map, exes: Option<&(PathBuf, PathBuf)>) -> Result<Pairs, String> {
+    match exes {
+        Some((one, other)) => same_tables((old, one), (new, other)),
+        None => Ok(Pairs::default()),
+    }
 }
 
 fn read_names(path: &Path, map: &Map) -> Result<Names, String> {
@@ -673,10 +758,22 @@ mod tests {
             parse(&args("carry old.json new.json --out carry.json")),
             Ok(Request::Carry { out: Some(_), .. })
         ));
+        assert!(matches!(
+            parse(&args(
+                "review old.json new.json --names n.json --decided d.json"
+            )),
+            Ok(Request::Review {
+                names: Some(_),
+                decided: Some(_),
+                ..
+            })
+        ));
         for bad in [
             "show",
             "carry old.json",
             "carry old.json new.json --old-exe a.exe",
+            "review old.json new.json --names-out n.json --names",
+            "ids a.json b.json game.exe --decided d.json",
             "show a.json b.json",
             "show a.json --pid 4",
             "code map.json",
