@@ -331,14 +331,18 @@ fn run(request: &Request) -> Result<ExitCode, String> {
             let image = PeImage::from_file_bytes(&bytes).map_err(|e| e.to_string())?;
             let table = names.table(&map, &image, &Classes::find(&image)?, game);
             println!(
-                "{} IDs, {} of them with one signature only",
+                "{} IDs, {} of them with one signature only and {} with none",
                 table.json["ids"]
                     .as_object()
                     .map_or(0, serde_json::Map::len),
-                table.single.len()
+                table.single.len(),
+                table.this_version.len()
             );
             for id in &table.single {
                 println!("  {id}: one signature, so nothing checks it after an update");
+            }
+            for (id, why) in &table.this_version {
+                println!("  {id} is for this version of the game only: {why}");
             }
             for (id, why) in &table.left_out {
                 println!("  {id} is left out: {why}");

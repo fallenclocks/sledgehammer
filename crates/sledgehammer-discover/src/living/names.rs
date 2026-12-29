@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use sledgehammer_index::classes::{Classes, Grade};
+use sledgehammer_index::classes::Classes;
 use sledgehammer_index::discover::{decorate_type_name, propose_field_signature};
 use sledgehammer_scan::{PeImage, Rva, Signature};
 
@@ -158,15 +158,12 @@ impl Names {
                 }
                 let class = kind.table.and_then(|t| u32::try_from(t).ok());
                 let found = class
-                    .ok_or("its kind has no class in the program".to_owned())
+                    .ok_or("its kind has no class in the program")
                     .and_then(|class| signatures(image, classes, class, value.offset));
-                let signatures = match found {
-                    Ok(signatures) => signatures,
-                    Err(why) => {
-                        table.left_out.insert(id.clone(), why);
-                        continue;
-                    }
-                };
+                let signatures = found.unwrap_or_else(|why| {
+                    table.this_version.insert(id.clone(), why.into());
+                    Vec::new()
+                });
                 if signatures.len() == 1 {
                     table.single.insert(id.clone());
                 }
@@ -201,6 +198,9 @@ pub struct Table {
     pub json: serde_json::Value,
     /// IDs with one signature only. Nothing tells when an update leads it astray.
     pub single: BTreeSet<String>,
+    /// IDs without a signature, with the reason. The offset is right for this version of the
+    /// game. Only [`Names::carry`] can find it in another one.
+    pub this_version: BTreeMap<String, String>,
     /// IDs that are not in it, with the reason.
     pub left_out: BTreeMap<String, String>,
 }
@@ -227,11 +227,16 @@ fn signatures(
     classes: &Classes,
     class: u32,
     offset: u32,
-) -> Result<Vec<Signature>, String> {
+) -> Result<Vec<Signature>, &'static str> {
     let sites = classes.member_sites(class, offset.into());
-    let sure: Vec<_> = sites.iter().filter(|s| s.grade == Grade::Sure).collect();
+    // The map shows that the class has this member, so the grade is not needed for that.
+    let sure: Vec<_> = sites.iter().filter(|s| s.certain).collect();
     if sure.is_empty() {
-        return Err("no code was found that surely uses it".into());
+        return Err(if sites.is_empty() {
+            "no code was found that uses it"
+        } else {
+            "code that may use it was found, but not surely"
+        });
     }
     let (mut found, mut functions) = (Vec::new(), BTreeSet::new());
     for site in sure.into_iter().take(TRIED) {
@@ -251,7 +256,7 @@ fn signatures(
         }
     }
     if found.is_empty() {
-        return Err("no instruction that uses it can be told from others for sure".into());
+        return Err("no instruction that uses it can be told from others for sure");
     }
     Ok(found)
 }
