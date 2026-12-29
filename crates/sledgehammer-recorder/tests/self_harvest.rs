@@ -170,6 +170,68 @@ fn single_boot_harvest_can_emit_build_bound_live_registries() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+const MADE: usize = 60;
+
+/// Where the members of made-up type `t` stand, and its size at the end.
+fn places(t: usize) -> Vec<u32> {
+    let step = |m: usize| [4, 8, 12, 36, 120][(t * 7 + m * m * 3 + m) % 5];
+    let place = |at: &mut u32, m| {
+        *at += step(m);
+        Some(*at)
+    };
+    (0..4 + t % 6).scan(4, place).collect()
+}
+
+/// A list of types as an engine builds it at start: rows with a name and a place, and an owner
+/// with the type's name, its rows, their count and its size.
+fn list_of_types() -> Vec<Box<[u64]>> {
+    let mut kept: Vec<Box<[u64]>> = Vec::new();
+    let mut keep = |words: Vec<u64>| {
+        kept.push(words.into_boxed_slice());
+        kept[kept.len() - 1].as_ptr() as u64
+    };
+    let words = |text: String| {
+        let mut bytes = text.into_bytes();
+        bytes.resize((bytes.len() + 1).next_multiple_of(8), 0);
+        let word = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
+        bytes.chunks(8).map(word).collect::<Vec<u64>>()
+    };
+    for t in 0..MADE {
+        let mut rows = Vec::new();
+        let places = places(t);
+        for (m, &place) in places.iter().enumerate() {
+            rows.extend([keep(words(format!("m_value{m}Of{t}"))), u64::from(place), 0]);
+        }
+        let size = u64::from(places[places.len() - 1] + 8);
+        let (name, rows) = (keep(words(format!("Made{t}Component"))), keep(rows));
+        keep(vec![name, rows, places.len() as u64, size, 0]);
+    }
+    kept
+}
+
+/// The list lies in memory that the program asked for, so only its data shows it.
+#[test]
+fn a_list_of_types_is_found_in_the_programs_own_data() {
+    let list = list_of_types();
+    let (look, names) = sledgehammer_recorder::read_own_data("build");
+    drop(list);
+    let types = names.unwrap_or_else(|| panic!("{look:?}")).types;
+    assert!(look.sure_fields >= MADE * 4, "{look:?}");
+    for t in 0..MADE {
+        let name = format!("Made{t}Component");
+        let found = types.iter().find(|x| x.name == name);
+        let fields = &found
+            .unwrap_or_else(|| panic!("no {name}: {look:?}"))
+            .fields;
+        for (m, place) in places(t).into_iter().enumerate() {
+            let name = format!("m_value{m}Of{t}");
+            let field = fields.iter().find(|f| f.name == name).unwrap();
+            assert_eq!(field.offset, Some(place));
+            assert_eq!(field.grade.as_deref(), Some("sure"));
+        }
+    }
+}
+
 /// The tools for program files read the running copy like the file it came from.
 #[test]
 fn a_snapshot_reads_the_running_program_like_its_file() {
@@ -211,6 +273,7 @@ fn a_snapshot_reads_the_running_program_like_its_file() {
     assert_eq!(first.look.found.self_names, on_disk.found.self_names);
     assert_eq!((second.newly_read, second.lost, second.changed), (0, 0, 0));
     assert!(dir.join("x.snapshot.found.json").exists());
+    assert!(second.data.is_some());
     let _ = std::fs::remove_dir_all(dir);
 }
 

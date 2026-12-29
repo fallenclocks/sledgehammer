@@ -80,21 +80,48 @@ pub struct Found {
     entries: Vec<u64>,
 }
 
-/// The program file, as it is on disk, and where it was loaded.
+/// The program, and where it was loaded.
 #[derive(Clone, Copy)]
 pub struct Program<'b> {
     /// Address of its first byte in memory.
     pub base: u64,
-    /// The file.
+    /// The file as it is on disk, or a copy of it as the running game sees it.
     pub image: &'b PeImage<'b>,
 }
 
-/// Finds the lists in `held`. With the program file, places that only a small function tells
-/// are read from there, as far as the file holds it in the open. `tell` gets a line for every
+/// Finds the lists in `held`. With the program, places that only a small function tells
+/// are read from there, as far as it holds the function in the open. `tell` gets a line for every
 /// step, with counts and no names.
 #[must_use]
 pub fn find(held: &Held<'_>, program: Option<Program<'_>>, tell: &dyn Fn(String)) -> Vec<Found> {
     let slots = slots::Slots::new(held);
     tell("names and pointers marked".into());
     find::Finder::new(slots, program).find(tell)
+}
+
+/// Finds the lists in the copied `data` of a game. `image` is the program, on disk or as the
+/// running game sees it, and `build` the SHA-256 of its file. Gives nothing when there is no list.
+#[cfg(windows)]
+#[must_use]
+pub fn read(
+    data: &sledgehammer_emu::process::GameData,
+    image: &PeImage<'_>,
+    build: &str,
+    tell: &dyn Fn(String),
+) -> Option<crate::frozen_types::FrozenTypes> {
+    let parts = data.parts.iter().map(|p| Part {
+        start: p.start,
+        bytes: &p.bytes,
+        program: p.program,
+    });
+    let held = Held::new(parts.collect());
+    let program = Program {
+        base: data.base,
+        image,
+    };
+    let found = find(&held, Some(program), tell);
+    for f in &found {
+        tell(format!("{} types, {:?}", f.types.len(), f.layout));
+    }
+    (!found.is_empty()).then(|| report(build, found))
 }

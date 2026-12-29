@@ -185,7 +185,8 @@ pub struct Plan {
     pub record_live_registries: bool,
     /// Record scenario: also run the tools for program files on the copy of each harvest
     /// pass (`<nonce>.snapshot.json`, counts without names, and
-    /// `<nonce>.snapshot.found.json`, names and addresses without code).
+    /// `<nonce>.snapshot.found.json`, names and addresses without code). The list of types in
+    /// the game's data goes to `<nonce>.snapshot.data.json`.
     #[serde(default)]
     pub record_snapshot: bool,
     /// Record scenario: stop harvesting after this many passes. With `harvest_only`, the

@@ -85,7 +85,7 @@ pub mod watch_promote;
 mod wgc;
 #[cfg(windows)]
 pub use harvest::{
-    copy_main_module, copy_main_module_with_holes, AddressDbSummary, HarvestOptions,
+    copy_main_module, copy_main_module_with_holes, read_own_data, AddressDbSummary, HarvestOptions,
     HarvestSummary, Harvester, LiveRegistriesSummary,
 };
 #[cfg(windows)]

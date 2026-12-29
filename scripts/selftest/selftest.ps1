@@ -123,7 +123,8 @@
   Record scenario: also run the tools for program files (types, self-names, classes,
   pieces) on the copy of each in-process harvest pass, and count which functions each pass
   could read (<nonce>.snapshot.json, counts without names, and
-  <nonce>.snapshot.found.json, names and addresses without code).
+  <nonce>.snapshot.found.json, names and addresses without code). The list of types in the
+  game's data goes to <nonce>.snapshot.data.json.
 
 .PARAMETER HarvestPasses
   Record scenario: stop harvesting after this many passes. More than one needs

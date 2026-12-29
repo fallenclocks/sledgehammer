@@ -18,12 +18,15 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use sledgehammer_discover::address_db::AddressDb;
+use sledgehammer_discover::frozen_types::FrozenTypes;
 use sledgehammer_discover::live::{
     harvest_image, harvest_structure_with_catalog, Harvest, MergeCounts,
 };
 use sledgehammer_discover::live_registry::ModuleMap;
+use sledgehammer_discover::member_lists;
 use sledgehammer_discover::memory_db::{harvest_memory_db, merge_passes, PlaintextCounts};
-use sledgehammer_discover::snapshot::{Pass, Snapshots};
+use sledgehammer_discover::snapshot::{DataLook, Pass, Snapshots};
+use sledgehammer_emu::process::GameData;
 use sledgehammer_scan::PeImage;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
@@ -105,7 +108,8 @@ pub struct HarvestOptions {
     pub live_registries_out: Option<PathBuf>,
     /// What the tools for program files find in the copy, in counts and without names
     /// (`sledgehammer.snapshot/1`), pass by pass. What they found in the last pass goes next
-    /// to it as `<stem>.found.json`: names and addresses, no code.
+    /// to it as `<stem>.found.json`: names and addresses, no code. The list of types in the
+    /// game's data goes to `<stem>.data.json`.
     pub snapshot_out: Option<PathBuf>,
     /// Stop after this many passes (0: go on until cancelled).
     pub max_passes: u32,
@@ -357,6 +361,12 @@ fn run(
         write_json_atomic(path, s.report())?;
         write_json_atomic(&path.with_extension("found.json"), &found)?;
         drop(found);
+        let (look, list) = read_own_data(sha);
+        s.add_data(look);
+        write_json_atomic(path, s.report())?;
+        if let Some(list) = list {
+            write_json_atomic(&path.with_extension("data.json"), &list)?;
+        }
         if let Some(exe) = file {
             let file = std::fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
             s.read_file(&file);
@@ -438,6 +448,27 @@ fn run(
             .as_ref()
             .and_then(|s| s.report().passes.last().cloned()),
     })
+}
+
+/// Looks for the list of types in this process's data. The module is copied after the data, so
+/// that its copy is no part of that. It shows functions that the file keeps scrambled and the
+/// game has restored, and some places stand only there. Both copies are dropped here.
+#[must_use]
+pub fn read_own_data(sha: &str) -> (DataLook, Option<FrozenTypes>) {
+    let started = Instant::now();
+    let mut megabytes = 0;
+    let list = GameData::take_own()
+        .map_err(|why| why.to_string())
+        .and_then(|data| {
+            megabytes = data.parts.iter().map(|p| p.bytes.len() as u64).sum::<u64>() >> 20;
+            let (base, copy, _) = copy_main_module_with_holes()?;
+            let image = PeImage::from_mapped(&copy, base).map_err(|e| e.to_string())?;
+            let list = member_lists::read(&data, &image, sha, &|_| {});
+            list.ok_or_else(|| "no list of types found in the game's data".to_owned())
+        });
+    let millis = started.elapsed().as_millis() as u64;
+    let look = DataLook::new(megabytes, millis, list.as_ref().map_err(Clone::clone));
+    (look, list.ok())
 }
 
 /// Copies this process's main module into a new buffer laid out as mapped. Returns the

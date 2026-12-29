@@ -6,6 +6,9 @@
 //! functions could be read. So it answers two questions: how much do these tools find once
 //! the game runs, and is one copy enough.
 //!
+//! Many engines build the list of their types in memory of its own, outside the module. A pass
+//! can also take the game's data ([`Snapshots::add_data`]) and look for the list there.
+//!
 //! The copy is only read, and only what the game has made readable is in it. The report
 //! holds counts and no names. [`Found`] holds names and addresses of one build: keep it
 //! private. Neither holds code.
@@ -22,7 +25,7 @@ use sledgehammer_scan::{PeImage, Rva};
 
 use crate::callgraph::CallGraph;
 use crate::catalog::Catalog;
-use crate::frozen_types::FrozenTypes;
+use crate::frozen_types::{FieldSeen, FrozenTypes};
 use crate::memory_db::{classify, Plaintext, PlaintextCounts};
 use crate::pieces::{self, Pieces, Trust};
 use crate::program_types;
@@ -60,6 +63,59 @@ pub struct Pass {
     pub lost: usize,
     /// Functions with other bytes than when they were last read.
     pub changed: usize,
+    /// The list of types in the game's data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<DataLook>,
+}
+
+/// What the list of types in a game's data holds, in counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataLook {
+    /// Megabytes that were copied.
+    pub megabytes: u64,
+    /// Types.
+    pub types: usize,
+    /// Fields.
+    pub fields: usize,
+    /// Fields with a name and a sure place.
+    pub sure_fields: usize,
+    /// Fields whose place a small function told.
+    pub from_functions: usize,
+    /// Milliseconds that the copy and the search took.
+    pub millis: u64,
+    /// Why there is no answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+impl DataLook {
+    /// Counts what `found` holds.
+    #[must_use]
+    pub fn new(megabytes: u64, millis: u64, found: Result<&FrozenTypes, String>) -> Self {
+        let look = Self {
+            megabytes,
+            millis,
+            ..Self::default()
+        };
+        let list = match found {
+            Ok(list) => list,
+            Err(why) => {
+                return Self {
+                    refused: Some(why),
+                    ..look
+                }
+            }
+        };
+        let fields = || list.types.iter().flat_map(|t| &t.fields);
+        let sure = |f: &&FieldSeen| !f.name.is_empty() && f.grade.as_deref() == Some("sure");
+        Self {
+            types: list.types.len(),
+            fields: fields().count(),
+            sure_fields: fields().filter(sure).count(),
+            from_functions: fields().filter(|f| f.at.is_some()).count(),
+            ..look
+        }
+    }
 }
 
 /// What can be read of a program, and what the tools find in it.
@@ -283,8 +339,16 @@ impl Snapshots {
             newly_read: self.read.len() - before,
             lost,
             changed,
+            data: None,
         });
         found
+    }
+
+    /// Adds what the game's data holds to the last copy.
+    pub fn add_data(&mut self, look: DataLook) {
+        if let Some(pass) = self.report.passes.last_mut() {
+            pass.data = Some(look);
+        }
     }
 
     /// The counts so far.
@@ -320,7 +384,21 @@ impl std::fmt::Display for Pass {
             found.named_functions + found.self_names,
             found.pieces,
             self.look.millis / 1000
-        )
+        )?;
+        match &self.data {
+            Some(DataLook {
+                refused: Some(why), ..
+            }) => write!(f, "; no names from the data: {why}"),
+            Some(d) => write!(
+                f,
+                "; {} types and {} sure fields in {} MB of data in {} s",
+                d.types,
+                d.sure_fields,
+                d.megabytes,
+                d.millis / 1000
+            ),
+            None => Ok(()),
+        }
     }
 }
 
@@ -329,6 +407,7 @@ mod tests {
     use sledgehammer_scan::testing::{load, source_files_game, SourceFiles};
 
     use super::*;
+    use crate::frozen_types::TypeSeen;
 
     const BASE: u64 = 0x7FF6_1234_0000;
 
@@ -382,5 +461,42 @@ mod tests {
         );
         assert_eq!(second.look.functions.unreadable, 1);
         assert_eq!(snapshots.report().read_in_any, functions.len());
+    }
+
+    #[test]
+    fn a_pass_tells_what_the_games_data_held() {
+        let field = |name: &str, grade: &str, at| FieldSeen {
+            name: name.into(),
+            grade: Some(grade.into()),
+            at,
+            ..FieldSeen::default()
+        };
+        let list = FrozenTypes {
+            types: vec![TypeSeen {
+                fields: vec![
+                    field("m_health", "sure", None),
+                    field("m_gold", "sure", Some(0x1000)),
+                    field("m_other", "lead", None),
+                    field("", "sure", None),
+                ],
+                ..TypeSeen::default()
+            }],
+            ..crate::member_lists::report("build", Vec::new())
+        };
+        let look = DataLook::new(700, 2000, Ok(&list));
+        assert_eq!((look.types, look.fields), (1, 4));
+        assert_eq!((look.sure_fields, look.from_functions), (2, 1));
+
+        let mut snapshots = Snapshots::new("build");
+        snapshots.add_data(look.clone()); // no pass yet
+        assert!(snapshots.report().passes.is_empty());
+        let memory = load(&source_files_game(SourceFiles::default()).file, BASE);
+        add(&mut snapshots, &memory, &[]);
+        let last = |s: &Snapshots| s.report().passes.last().unwrap().to_string();
+        assert!(last(&snapshots).ends_with(" s"));
+        snapshots.add_data(look);
+        assert!(last(&snapshots).ends_with("; 1 types and 2 sure fields in 700 MB of data in 2 s"));
+        snapshots.add_data(DataLook::new(0, 5, Err("too little memory".into())));
+        assert!(last(&snapshots).ends_with("; no names from the data: too little memory"));
     }
 }

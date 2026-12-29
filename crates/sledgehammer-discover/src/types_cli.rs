@@ -184,7 +184,7 @@ fn read_data(_: &Request) -> Result<ExitCode, String> {
 /// Reads the list from a running game's data.
 #[cfg(windows)]
 fn read_data(request: &Request) -> Result<ExitCode, String> {
-    use sledgehammer_discover::member_lists::{self, Held, Part, Program};
+    use sledgehammer_discover::member_lists;
     use sledgehammer_emu::process::GameData;
 
     let start = Instant::now();
@@ -198,24 +198,8 @@ fn read_data(request: &Request) -> Result<ExitCode, String> {
     ));
     let file = std::fs::read(&data.exe).map_err(|e| format!("reading the program file: {e}"))?;
     let image = PeImage::from_file_bytes(&file).map_err(|e| e.to_string())?;
-    let parts = data.parts.iter().map(|p| Part {
-        start: p.start,
-        bytes: &p.bytes,
-        program: p.program,
-    });
-    let held = Held::new(parts.collect());
-    let program = Program {
-        base: data.base,
-        image: &image,
-    };
-    let found = member_lists::find(&held, Some(program), &tell);
-    if found.is_empty() {
-        return Err("no list of types found in this game's data".into());
-    }
-    for f in &found {
-        tell(format!("{} types, {:?}", f.types.len(), f.layout));
-    }
-    let report = member_lists::report(&file_sha256(&file), found);
+    let report = member_lists::read(&data, &image, &file_sha256(&file), &tell)
+        .ok_or("no list of types found in this game's data")?;
     if request.json {
         super::print(&report)?;
     } else if request.counts {
