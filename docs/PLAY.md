@@ -103,6 +103,8 @@ All of this ran under Wine, on games whose source is known, so that every answer
 | Reputation goes up | 4 times | The right member came first of all |
 | A villager gets angry, another one each time | 5 times | The villagers' opinion of the player came first of all |
 
+**An hour of the same town**, with an event about every 25 seconds, ran without a break. Gold after 52 readings, reputation after 33 times and the villagers' opinion after 28 came first again. The changes took 5 MB. This ran with the first version, which missed the health (see below).
+
 **Cost.** The recorder spreads its reading over the time between two looks:
 
 | | Town, 34 MB | Town with 3 GB more |
