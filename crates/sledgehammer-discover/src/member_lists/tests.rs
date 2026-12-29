@@ -4,10 +4,10 @@
 use std::collections::BTreeMap;
 
 use sledgehammer_scan::pe::PeImage;
-use sledgehammer_scan::testing::{section_rva, Blob, PeBuilder, SCN_CODE};
+use sledgehammer_scan::testing::{section_rva, Blob, PeBuilder, SCN_CODE, SCN_DATA, SCN_RDATA};
 
 use super::slots::fnv;
-use super::{counts, find, report, Found, Held, Member, Part, Program};
+use super::{counts, find, read_file, report, Found, Held, Member, Part, Program};
 use crate::frozen_types::FieldSeen;
 
 const TEXTS: u64 = 0x7FF6_0000_0000;
@@ -513,4 +513,26 @@ fn enumerations_are_no_types() {
         memory.put(owner + 32, rows);
     }
     assert_eq!(memory.find(None).len(), 0);
+}
+
+#[test]
+fn lists_that_stand_ready_in_the_program_file_need_no_game() {
+    let mut m = Memory::new();
+    let truth = plain_truth(&mut m);
+    only_hashes(&mut m, &truth[..60], false);
+    let file = PeBuilder::new()
+        .image_base(HEAP - u64::from(section_rva(0)))
+        .section(".data", SCN_DATA, m.heap)
+        .section(".rdata", SCN_RDATA, m.texts)
+        .build_file();
+    let image = PeImage::from_file_bytes(&file).unwrap();
+    let words = [truth[1].name.clone()];
+    let report = read_file(&image, Some(&words), "abc", &|_| {}).expect("found");
+    assert_eq!(report.types.len(), 60);
+    let known = |n: usize| report.types.iter().any(|t| t.name == truth[n].name);
+    assert_eq!([known(0), known(1), known(2)], [true, true, false]);
+    let fields: usize = report.types.iter().map(|t| t.fields.len()).sum();
+    let wanted: usize = truth[..60].iter().map(|t| t.members.len()).sum();
+    assert_eq!(fields, wanted);
+    assert!(read_file(&image, None, "abc", &|_| {}).is_none());
 }

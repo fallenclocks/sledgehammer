@@ -288,6 +288,9 @@ mod tests {
         assert_eq!(request.program, Some("game.exe".into()));
         assert_eq!(request.out, Some("list.json".into()));
         assert!(request.counts);
+        let request = parse(&args("game.exe --data-only --names words.txt")).unwrap();
+        assert!(request.data_only);
+        assert_eq!(request.names, Some("words.txt".into()));
     }
 
     #[test]
@@ -317,7 +320,7 @@ mod tests {
             "--counts",
             "--pid 4 --out",
             "--data-only",
-            "game.exe --data-only",
+            "game.exe --names words.txt",
             "--pid 4 --data-only --copy pause",
             "--pid 4 --data-only --address 1F0",
             "--pid 4 --data-only --counts --json",
