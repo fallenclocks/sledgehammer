@@ -10,7 +10,7 @@ use sledgehammer_scan::PeImage;
 use super::ids::{make, Sources, Trust};
 use super::join::Known;
 use super::numbers::{Found, Numbers, Shown, Where};
-use super::traces::{join, Moved, Trace, Walk};
+use super::traces::{join, Moved, Sizes, Trace, Walk};
 use super::{Answers, Wanted};
 use crate::living::trace::{Does, Eyes};
 use crate::living::Moment;
@@ -161,7 +161,7 @@ fn look(walk: &mut Walk, start: u32, from: f32, far: f32, does: Does) -> Result<
     let games = looks(start as usize, from, far, does);
     let moments = moments(&games);
     let eyes = Eyes::copies(&moments, &[1.0; 5]);
-    walk.look(&eyes, PROGRAM, start, does)
+    walk.look(&eyes, PROGRAM, start, does, &Sizes::new())
 }
 
 fn wanted() -> Wanted {
@@ -246,7 +246,7 @@ fn an_amount_is_followed_through_all_memory_and_its_way_through_a_restart() {
         let games = [game(1, n as f32, 0.0, cents)];
         let moment = &moments(&games)[0];
         assert_eq!(trace.look(moment, text), Ok(Found::Left(1)));
-        let ways = join(&mut numbers, &trace, moment, PROGRAM);
+        let ways = join(&mut numbers, &trace, moment, PROGRAM, &Sizes::new());
         assert_eq!(ways > 0, n == 1, "it has to change first");
     }
     assert!(numbers.best().is_none(), "a way can hold by chance");

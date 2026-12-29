@@ -970,3 +970,59 @@ fn the_functions_behind_a_value_come_from_calls_and_from_the_file() {
     };
     assert!(found.check(&other).is_err(), "it belongs to one build");
 }
+
+#[test]
+fn a_crowd_of_small_numbers_is_not_the_one_who_walks() {
+    use super::trace::{spots, Walker};
+    let mut all: Vec<Walker> = (0..600u32)
+        .map(|i| {
+            // Small numbers that all change some way, each on a page of its own.
+            let turn = i as f32 * 2.4;
+            let by = [turn.cos(), turn.sin(), 0.1].map(|x| x * 1.4);
+            Walker {
+                address: 0x10_0000 + u64::from(i) * 0x1000,
+                at: [1.6 + turn.sin(), turn.cos(), 0.5],
+                speed: 1.4,
+                by,
+            }
+        })
+        .collect();
+    let by = [1.0, 0.9, 0.0];
+    let speed = 1.3454;
+    let player = |i: u64| Walker {
+        address: 0x90_0000 + i * 0x1000,
+        at: [-300.0, 800.0, 45.0 + (i % 3) as f32 * 0.3],
+        speed,
+        by,
+    };
+    all.extend((0..80).map(player));
+    // Many places in one row of numbers are one.
+    all.extend((0..500).map(|i| Walker {
+        address: 0x200_0000 + i * 16,
+        at: [50.0, 50.0, 50.0],
+        speed,
+        by,
+    }));
+    let found = spots(&all, 3);
+    assert_eq!(found.len(), 3);
+    assert!(found[0].iter().all(|w| w.at[0] < -200.0) && found[0].len() == 80);
+}
+
+#[test]
+fn a_way_over_the_end_of_an_object_is_noticed() {
+    use super::trace::Path;
+    let word = |at: u64| match at {
+        0x1010 => Some(0x5000),
+        0x5000 => Some(0x1100),
+        0x5140 | 0x5040 => Some(0x6000),
+        _ => Some(0),
+    };
+    let sizes = [(0x100, 0x140)].into();
+    let path = |step| Path {
+        global: 0x10,
+        steps: vec![step],
+        offset: 8,
+    };
+    assert!(path(0x140).leaves(0x1000, &word, &sizes));
+    assert!(!path(0x40).leaves(0x1000, &word, &sizes));
+}

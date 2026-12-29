@@ -171,6 +171,16 @@ fn grade(field: &FieldSeen) -> u8 {
 }
 
 impl Known {
+    /// How large the objects with a table are.
+    #[must_use]
+    pub fn sizes(&self) -> HashMap<u64, u32> {
+        let kinds = self.map.iter().flat_map(|m| &m.kinds);
+        kinds
+            .filter_map(|k| Some((k.table?, u32::try_from(k.size).ok()?)))
+            .filter(|s| s.1 > 0)
+            .collect()
+    }
+
     /// Puts reports of one build together. Where two tell of the same type, the one that knows
     /// more places for sure wins, then the one with more leads, then the earlier one.
     #[must_use]
@@ -851,14 +861,27 @@ impl Candidates {
                             false => ". Some only by chance: try them after a restart of the game",
                         }
                     );
-                    for way in walk.ways.iter().take(TOLD) {
+                    let mut told: BTreeMap<usize, usize> = BTreeMap::new();
+                    for way in &walk.ways {
+                        let of_spot = told.entry(way.spot).or_default();
+                        *of_spot += 1;
+                        if *of_spot > TOLD {
+                            continue;
+                        }
                         let copies = match way.copies {
                             1 => String::new(),
                             n => format!(" and {} more times", n - 1),
                         };
                         let at = way.path.offset;
                         let answer = way.answer();
-                        let _ = writeln!(out, "       {answer} (its position at +{at:#x}{copies})");
+                        let spot = match way.spot {
+                            0 => "",
+                            _ => ", at another spot",
+                        };
+                        let _ = writeln!(
+                            out,
+                            "       {answer} (its position at +{at:#x}{copies}{spot})"
+                        );
                     }
                 }
                 for (id, found) in numbers {

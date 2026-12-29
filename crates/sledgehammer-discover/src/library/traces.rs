@@ -6,7 +6,7 @@
 //! searched as well. That leaves addresses, which are of no use in the next start, and the ways
 //! from the program to them, which are.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +14,7 @@ use super::ids::number;
 use super::numbers::{Found, Numbers, Shown, Spot};
 use crate::living::memory::Moment;
 use crate::living::names::ValueType;
-use crate::living::trace::{paths, places, together, Does, Eyes, Path, Walker};
+use crate::living::trace::{paths, places, spots, Does, Eyes, Path, Walker};
 
 /// Places that a first number may leave.
 const MOST: usize = 2_000_000;
@@ -24,8 +24,13 @@ const FEW: usize = 40;
 const SPOT: usize = 1000;
 /// Pointers besides the global on the way to a number, and to a thing.
 const DEEP: [usize; 2] = [3, 2];
-/// Ways to a thing that are kept.
-const WAYS: usize = 200;
+/// Spots that ways are looked for, as more than the thing can move when it does.
+const SPOTS: usize = 3;
+/// Ways to each spot that are kept.
+const WAYS: usize = 60;
+
+/// Bytes of an object, by its table from the start of the program.
+pub type Sizes = HashMap<u64, u32>;
 
 /// What is followed in one start of the game.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -142,9 +147,9 @@ impl Trace {
         self.places.len() <= FEW && self.places.iter().any(|p| p.moved)
     }
 
-    /// The ways to the places that are left.
+    /// The ways to the places that are left. Those that leave an object on the way come last.
     #[must_use]
-    pub fn spots(&self, moment: &Moment<'_>, base: u64) -> Vec<Spot> {
+    pub fn spots(&self, moment: &Moment<'_>, base: u64, sizes: &Sizes) -> Vec<Spot> {
         let left: Vec<&Here> = self.places.iter().filter(|p| p.moved).collect();
         let spot = |here: &Here, global: u64| Spot {
             kind: None,
@@ -163,20 +168,26 @@ impl Trace {
             .collect();
         let far: Vec<&Here> = left.into_iter().filter(|h| own(h).is_none()).collect();
         let at: Vec<u64> = far.iter().map(|h| h.at).collect();
-        let mut led: Vec<Spot> = (far.iter().zip(paths(moment, base, &at, DEEP[0])))
+        let word = |at: u64| Some(moment.words_at(&[at])[0]);
+        let mut led: Vec<(bool, Spot)> = (far.iter().zip(paths(moment, base, &at, DEEP[0])))
             .flat_map(|(h, paths)| {
-                paths.into_iter().map(move |p| Spot {
-                    steps: Some(p.steps),
-                    offset: p.offset,
-                    ..spot(h, p.global)
+                paths.into_iter().map(move |p| {
+                    let leaves = p.leaves(base, &word, sizes);
+                    let spot = Spot {
+                        offset: p.offset,
+                        ..spot(h, p.global)
+                    };
+                    let steps = Some(p.steps);
+                    (leaves, Spot { steps, ..spot })
                 })
             })
             .collect();
-        led.sort_by_key(|s| {
+        led.sort_by_key(|(leaves, s)| {
             let steps = s.steps.as_deref().unwrap_or_default();
-            (steps.len(), steps.iter().sum::<u32>() + s.offset, s.global)
+            let far = steps.iter().sum::<u32>() + s.offset;
+            (*leaves, steps.len(), far, s.global)
         });
-        out.extend(led);
+        out.extend(led.into_iter().map(|l| l.1));
         out
     }
 }
@@ -203,6 +214,9 @@ impl Traces {
 pub struct WayTo {
     /// The way. Its offset is where the position stands in the thing.
     pub path: Path,
+    /// Which of the spots it leads to. The first is where most of what moved is.
+    #[serde(default)]
+    pub spot: usize,
     /// Copies of the position that the same object has.
     pub copies: usize,
     /// Its table of virtual functions, from the start of the program.
@@ -264,6 +278,7 @@ impl Walk {
         base: u64,
         pid: u32,
         does: Does,
+        sizes: &Sizes,
     ) -> Result<Moved, String> {
         if self.pid != pid {
             self.pid = pid;
@@ -285,6 +300,7 @@ impl Walk {
                     address,
                     at: [0.0; 3],
                     speed: 0.0,
+                    by: [0.0; 3],
                 })
                 .collect();
             let good = eyes.watch(Some(&all), does);
@@ -316,12 +332,15 @@ impl Walk {
         self.ways.clear();
         self.places = left;
         self.did.push(does);
-        let spot = together(&self.places);
-        let count = Moved::Places(self.places.len(), spot.len());
+        let spots = spots(&self.places, SPOTS);
+        let count = Moved::Places(self.places.len(), spots.first().map_or(0, Vec::len));
         if !self.did.contains(&Does::Stands) || self.did.len() < 3 {
             return Ok(count);
         }
-        self.ways = ways_to(eyes.now(), base, &spot);
+        for (n, spot) in spots.iter().enumerate() {
+            let ways = ways_to(eyes.now(), base, spot, sizes).into_iter();
+            self.ways.extend(ways.map(|w| WayTo { spot: n, ..w }));
+        }
         Ok(match self.ways.len() {
             0 => count,
             n => Moved::Ways(n),
@@ -336,8 +355,9 @@ impl Walk {
 }
 
 /// The ways to the object that has a position, the short ones first. Of those, the ones to an
-/// object with a table and with more copies of the position are better.
-fn ways_to(moment: &Moment<'_>, base: u64, spot: &[Walker]) -> Vec<WayTo> {
+/// object with a table and with more copies of the position are better. Those that leave an object
+/// on the way come last.
+fn ways_to(moment: &Moment<'_>, base: u64, spot: &[Walker], sizes: &Sizes) -> Vec<WayTo> {
     let goals: Vec<u64> = spot.iter().take(SPOT).map(|w| w.address).collect();
     let mut objects: BTreeMap<(u64, Vec<u32>), Vec<u32>> = BTreeMap::new();
     for path in paths(moment, base, &goals, DEEP[1]).into_iter().flatten() {
@@ -345,7 +365,7 @@ fn ways_to(moment: &Moment<'_>, base: u64, spot: &[Walker]) -> Vec<WayTo> {
         offsets.push(path.offset);
     }
     let word = |at: u64| Some(moment.words_at(&[at])[0]);
-    let mut out: Vec<WayTo> = (objects.into_iter())
+    let mut out: Vec<(bool, WayTo)> = (objects.into_iter())
         .map(|((global, steps), mut offsets)| {
             offsets.sort_unstable();
             offsets.dedup();
@@ -355,17 +375,20 @@ fn ways_to(moment: &Moment<'_>, base: u64, spot: &[Walker]) -> Vec<WayTo> {
                 offset: offsets[0],
             };
             let table = path.object(base, &word).and_then(word);
-            WayTo {
+            let way = WayTo {
+                spot: 0,
                 table: table.filter(|&t| moment.is_in(base, t)).map(|t| t - base),
                 copies: offsets.len(),
                 path,
-            }
+            };
+            (way.path.leaves(base, &word, sizes), way)
         })
         .collect();
-    out.sort_by_key(|w| {
+    out.sort_by_key(|(leaves, w)| {
         let steps = w.path.steps.len();
         let copies = std::cmp::Reverse(w.copies);
         (
+            *leaves,
             w.table.is_none(),
             steps,
             copies,
@@ -374,15 +397,21 @@ fn ways_to(moment: &Moment<'_>, base: u64, spot: &[Walker]) -> Vec<WayTo> {
         )
     });
     out.truncate(WAYS);
-    out
+    out.into_iter().map(|w| w.1).collect()
 }
 
 /// Joins what the search of all memory found with what the map led to.
-pub fn join(numbers: &mut Numbers, trace: &Trace, moment: &Moment<'_>, base: u64) -> usize {
+pub fn join(
+    numbers: &mut Numbers,
+    trace: &Trace,
+    moment: &Moment<'_>,
+    base: u64,
+    sizes: &Sizes,
+) -> usize {
     if !trace.is_ready() || numbers.places.iter().any(|p| p.steps.is_some()) {
         return 0;
     }
-    let spots = trace.spots(moment, base);
+    let spots = trace.spots(moment, base, sizes);
     let count = spots.len();
     if count > 0 {
         numbers.take_in(&trace.shown, spots);

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::memory::{Moment, Place};
+use super::memory::{in_parallel, Moment, Place};
 
 /// Bytes in front of a place in which the start of its object is looked for.
 const LARGEST: u64 = 0x2000;
@@ -54,6 +54,32 @@ impl Path {
     #[must_use]
     pub fn place(&self, base: u64, word: &dyn Fn(u64) -> Option<u64>) -> Option<u64> {
         self.object(base, word)?.checked_add(self.offset.into())
+    }
+
+    /// Whether it leaves an object on its way over the end, which only leads there by chance.
+    /// `sizes` has the bytes of an object by its table, from the start of the program.
+    #[must_use]
+    pub fn leaves(
+        &self,
+        base: u64,
+        word: &dyn Fn(u64) -> Option<u64>,
+        sizes: &HashMap<u64, u32>,
+    ) -> bool {
+        let mut at = base.checked_add(self.global).and_then(word);
+        for &step in self.steps.iter().chain([&self.offset]) {
+            let Some(object) = at.filter(|&at| at != 0) else {
+                return false;
+            };
+            let table = word(object).and_then(|table| table.checked_sub(base));
+            if table
+                .and_then(|t| sizes.get(&t))
+                .is_some_and(|&size| step >= size)
+            {
+                return true;
+            }
+            at = object.checked_add(step.into()).and_then(word);
+        }
+        false
     }
 }
 
@@ -213,9 +239,12 @@ fn pointing(moment: &Moment<'_>, wanted: &[Wanted]) -> Vec<Vec<(u64, u64)>> {
     out
 }
 
+/// Ways to walk that are looked at in each part of the world.
+const WAYS_EACH: usize = 40;
+
 /// Three decimals beside each other that moved like something that walks.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "Flat", into = "Flat")]
 pub struct Walker {
     /// Address of the first.
     pub address: u64,
@@ -223,6 +252,28 @@ pub struct Walker {
     pub at: [f32; 3],
     /// How far it goes in a second. 0 when that is not known yet.
     pub speed: f32,
+    /// How far, and which way. Zeros when that is not known yet.
+    pub by: [f32; 3],
+}
+
+/// There can be a million of them in a file, so it goes without names.
+type Flat = (u64, [f32; 3], f32, [f32; 3]);
+
+impl From<Flat> for Walker {
+    fn from((address, at, speed, by): Flat) -> Self {
+        Self {
+            address,
+            at,
+            speed,
+            by,
+        }
+    }
+}
+
+impl From<Walker> for Flat {
+    fn from(w: Walker) -> Self {
+        (w.address, w.at, w.speed, w.by)
+    }
 }
 
 /// What somebody lets a thing do while it is looked at.
@@ -244,7 +295,10 @@ const RESTS: f32 = 0.05;
 /// Time between two looks.
 const GAP: Duration = Duration::from_millis(500);
 /// Looks at what walks or stands.
-const LOOKS: usize = 4;
+const LOOKS: usize = 6;
+/// How much the ways of two things may differ, as a part of how far they go, when they are at
+/// one spot.
+const ALIKE: f32 = 0.25;
 
 /// Looks at the game one after the other: at the running game, or at copies of it.
 pub struct Eyes<'a, 's> {
@@ -309,6 +363,10 @@ impl<'a, 's> Eyes<'a, 's> {
             Some(all) => again(self.now(), all),
             None => again(self.now(), &self.walkers()),
         };
+        // It may walk another way than the last time, but not turn while it is looked at.
+        if all.is_some() && does == Does::Walks {
+            left.iter_mut().for_each(|w| w.by = [0.0; 3]);
+        }
         self.last.set(Instant::now());
         for _ in 0..LOOKS {
             let Some(seconds) = self.next() else { break };
@@ -335,7 +393,7 @@ fn length(a: [f32; 3]) -> f32 {
 /// How fast three decimals went from `a` to `b`, if they did as something that walks does. The
 /// first of them has to move and another one too: a world has two directions to walk in, and one
 /// up.
-fn walked(a: [f32; 3], b: [f32; 3], seconds: f32) -> Option<f32> {
+fn walked(a: [f32; 3], b: [f32; 3], seconds: f32) -> Option<[f32; 3]> {
     let good = |x: &f32| x.is_finite() && x.abs() < FAR && (*x == 0.0 || x.abs() > 1e-6);
     if !a.iter().chain(&b).all(good) {
         return None;
@@ -345,9 +403,9 @@ fn walked(a: [f32; 3], b: [f32; 3], seconds: f32) -> Option<f32> {
     // Directions and parts of a turn stay within one.
     let world = b.iter().any(|x| x.abs() > 1.5);
     let moved = |x: f32| x.abs() > step * 0.01;
-    let speed = step / seconds.max(0.001);
-    (SPEEDS.contains(&speed) && world && moved(by[0]) && (moved(by[1]) || moved(by[2])))
-        .then_some(speed)
+    let seconds = seconds.max(0.001);
+    (SPEEDS.contains(&(step / seconds)) && world && moved(by[0]) && (moved(by[1]) || moved(by[2])))
+        .then(|| by.map(|x| x / seconds))
 }
 
 /// Every place that walks right now. `later` is the same game after so many `seconds`. Without
@@ -374,11 +432,12 @@ pub fn walkers(moment: &Moment<'_>, later: &Moment<'_>, seconds: Option<f32>) ->
                 );
                 // The second and third of a place that was just found are no other place.
                 let part = out.last().is_some_and(|w| address - w.address < 12);
-                if let Some(speed) = walked(a, b, seconds).filter(|_| !part) {
+                if let Some(by) = walked(a, b, seconds).filter(|_| !part) {
                     out.push(Walker {
                         address,
                         at: b,
-                        speed,
+                        speed: length(by),
+                        by,
                     });
                 }
             }
@@ -404,7 +463,7 @@ pub fn again(moment: &Moment<'_>, all: &[Walker]) -> Vec<Walker> {
 }
 
 /// Reads them again after so many `seconds`, and keeps those that did what the thing does. A
-/// walk goes on about as fast as before.
+/// walk goes on about as fast as before, and straight ahead.
 #[must_use]
 pub fn keep(moment: &Moment<'_>, all: &[Walker], does: Does, seconds: f32) -> Vec<Walker> {
     let now: HashMap<u64, Walker> = (again(moment, all).into_iter())
@@ -415,56 +474,94 @@ pub fn keep(moment: &Moment<'_>, all: &[Walker], does: Does, seconds: f32) -> Ve
         let Some(new) = now.get(&w.address) else {
             continue;
         };
-        let speed = match does {
+        let done = match does {
             Does::Stands => {
                 let rests =
                     length(apart(w.at, new.at)) <= w.speed.max(SPEEDS.start) * seconds * RESTS;
-                rests.then_some(w.speed)
+                rests.then_some((w.speed, w.by))
             }
             Does::Walks => walked(w.at, new.at, seconds)
-                .filter(|s| w.speed == 0.0 || (*s > w.speed * 0.4 && *s < w.speed * 2.5)),
+                .map(|by| (length(by), by))
+                .filter(|(s, _)| w.speed == 0.0 || (*s > w.speed * 0.4 && *s < w.speed * 2.5))
+                .filter(|(s, by)| {
+                    let turn: f32 = by.iter().zip(w.by).map(|(a, b)| a * b).sum();
+                    w.by == [0.0; 3] || turn > 0.8 * s * length(w.by)
+                }),
         };
-        if let Some(speed) = speed {
-            out.push(Walker { speed, ..*new });
+        if let Some((speed, by)) = done {
+            out.push(Walker { speed, by, ..*new });
         }
     }
     out
 }
 
-/// The places that are at one spot, for the spot with the most of them: the thing itself, what
-/// it wears, and every copy of where it is. The world has many things, and only the one that
-/// somebody moves does so on demand.
+/// The places that are at one spot and go the same way, for each of the `most` spots that take up
+/// the most memory: the thing itself, what it wears, and every copy of where it is. The world has
+/// many things, and only the one that somebody moves does so on demand.
 #[must_use]
-pub fn together(all: &[Walker]) -> Vec<Walker> {
-    // As far as it goes in two seconds.
-    let mut speeds: Vec<f32> = all.iter().map(|w| w.speed).collect();
-    speeds.sort_by(f32::total_cmp);
-    let Some(&speed) = speeds.get(speeds.len() / 2) else {
-        return Vec::new();
-    };
-    let near = speed * 2.0;
-    let cell = |at: [f32; 3]| at.map(|x| (x / near).floor() as i64);
-    let mut cells: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+pub fn spots(all: &[Walker], most: usize) -> Vec<Vec<Walker>> {
+    // Things at one spot go equally fast, so each is only compared with those about as fast.
+    // That also tells what is near: as far as it goes in two seconds.
+    let pace = |w: &Walker| w.speed.max(SPEEDS.start).log2().floor() as i32;
+    let near = |pace: i32| 2f32.powi(pace) * 2.0;
+    let cell = |at: [f32; 3], pace: i32| at.map(|x| (x / near(pace)).floor() as i64);
+    let mut cells: HashMap<(i32, [i64; 3]), Vec<usize>> = HashMap::new();
     for (i, w) in all.iter().enumerate() {
-        cells.entry(cell(w.at)).or_default().push(i);
+        cells
+            .entry((pace(w), cell(w.at, pace(w))))
+            .or_default()
+            .push(i);
     }
-    let around = |at: [f32; 3]| -> Vec<usize> {
-        let [x, y, z] = cell(at);
+    let around = |w: &Walker| -> Vec<usize> {
         let mut out = Vec::new();
-        for (a, b, c) in (0..27).map(|n| (n / 9 - 1, n / 3 % 3 - 1, n % 3 - 1)) {
-            let there = cells.get(&[x + a, y + b, z + c]).into_iter().flatten();
-            out.extend(there.filter(|&&i| length(apart(all[i].at, at)) <= near));
+        for pace in pace(w) - 1..=pace(w) + 1 {
+            let [x, y, z] = cell(w.at, pace);
+            for (a, b, c) in (0..27).map(|n| (n / 9 - 1, n / 3 % 3 - 1, n % 3 - 1)) {
+                let there = cells.get(&(pace, [x + a, y + b, z + c]));
+                out.extend(there.into_iter().flatten().filter(|&&i| {
+                    let one = &all[i];
+                    length(apart(one.at, w.at)) <= w.speed * 2.0
+                        && length(apart(one.by, w.by)) <= w.speed * ALIKE
+                }));
+            }
         }
         out
     };
-    // One of each cell stands for it, or a crowd would be compared with itself.
-    let mut firsts: Vec<usize> = cells.values().map(|c| c[c.len() / 2]).collect();
-    firsts.sort_unstable();
-    let best = firsts
-        .into_iter()
-        .map(|i| around(all[i].at))
-        .max_by_key(Vec::len);
-    let mut best = best.unwrap_or_default();
-    best.sort_unstable();
-    best.into_iter().map(|i| all[i]).collect()
+    // One thing has its place in many objects. A row of numbers that change is in few.
+    let pages = |spot: &[usize]| {
+        let pages: HashSet<u64> = spot.iter().map(|&i| all[i].address >> 12).collect();
+        pages.len()
+    };
+    // One of each way in each cell stands for the others, or a crowd would be compared with
+    // itself.
+    let mut firsts: Vec<usize> = Vec::new();
+    for cell in cells.values() {
+        let mut ways: Vec<usize> = Vec::new();
+        for &i in cell {
+            let is_new =
+                |&f: &usize| length(apart(all[f].by, all[i].by)) > all[i].speed * ALIKE / 2.0;
+            if ways.len() < WAYS_EACH && ways.iter().all(is_new) {
+                ways.push(i);
+            }
+        }
+        firsts.extend(ways);
+    }
+    let sizes = in_parallel(firsts.len(), |n| pages(&around(&all[firsts[n]])));
+    let mut order: Vec<(usize, usize)> = sizes.into_iter().zip(firsts).collect();
+    order.sort_unstable_by_key(|&(size, i)| (std::cmp::Reverse(size), i));
+    let mut taken: HashSet<usize> = HashSet::new();
+    let mut out = Vec::new();
+    for (_, first) in order {
+        if out.len() == most {
+            break;
+        }
+        if taken.contains(&first) {
+            continue;
+        }
+        let mut spot = around(&all[first]);
+        spot.retain(|i| taken.insert(*i));
+        spot.sort_unstable();
+        out.push(spot.into_iter().map(|i| all[i]).collect());
+    }
+    out
 }

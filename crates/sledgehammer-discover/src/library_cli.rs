@@ -14,7 +14,7 @@ use sledgehammer_discover::library::state::{
     report, Do, Now, Outcome, State, NAMES_IN_DATA, NAMES_IN_PROGRAM, STATE_SCHEMA,
     TYPES_IN_MEMORY, WORLD, WORLD_AGAIN,
 };
-use sledgehammer_discover::library::traces::{self, Moved, Traces};
+use sledgehammer_discover::library::traces::{self, Moved, Sizes, Traces};
 use sledgehammer_discover::library::{Answers, Wanted};
 use sledgehammer_discover::living::map::{Map, LIVING_WORLD_SCHEMA};
 use sledgehammer_discover::living::trace::{Does, Eyes};
@@ -270,7 +270,8 @@ fn run(request: Request) -> Result<ExitCode, String> {
     if !request.moves.is_empty() {
         // First of all: somebody lets it walk right now.
         let game = open_game(pid.ok_or("--walks and --stands need the running game")?)?;
-        follow(&mut work, &wanted, &request.moves, &game)?;
+        let sizes = known(&work)?.sizes();
+        follow(&mut work, &wanted, &request.moves, &game, &sizes)?;
         println!();
     }
     let mut made;
@@ -821,7 +822,7 @@ fn compare(
                     Err(why) => println!("{id}: {why}"),
                     Ok(left) => println!("{id}: in all of the game's memory, {}", says(*left)),
                 }
-                if left.is_ok() && traces::join(numbers, trace, &moment, base) > 0 {
+                if left.is_ok() && traces::join(numbers, trace, &moment, base, &known.sizes()) > 0 {
                     found = Ok(Found::Left(numbers.places.len()));
                 }
             }
@@ -935,6 +936,7 @@ fn follow(
     wanted: &Wanted,
     moves: &[(String, Does)],
     game: &Game,
+    sizes: &Sizes,
 ) -> Result<(), String> {
     let mut traces = traces(work, game.pid)?;
     let moment = Moment::with_images(&*game.data, &game.images);
@@ -950,7 +952,7 @@ fn follow(
             Does::Walks => "Now let it stand still and pass --stands",
             Does::Stands => "Now let it walk again and pass --walks",
         };
-        match walk.look(&eyes, game.base, game.pid, *does) {
+        match walk.look(&eyes, game.base, game.pid, *does, sizes) {
             Err(why) => println!("{name}: {why}"),
             Ok(Moved::Nothing) => println!(
                 "{name}: nothing did this, so it was not counted. It has to go on for as long as \
