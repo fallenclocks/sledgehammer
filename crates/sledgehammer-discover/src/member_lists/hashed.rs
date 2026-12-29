@@ -475,6 +475,11 @@ impl<'h, 'b> Hashed<'h, 'b> {
         if different.len() * 100 > halves.len() * 98 {
             return Err("no name comes back in another type".into());
         }
+        let places = || (owners.iter()).flat_map(|o| (0..o.len).map(|i| self.place(shape, o, i)));
+        let odd = places().filter(|p| p.is_some_and(|p| p % 2 != 0)).count();
+        if odd * 5 > places().count() {
+            return Err("too many odd numbers for places".into());
+        }
         // Members stand close together, however large the type before them is.
         let long = || owners.iter().filter(|o| o.len >= 4);
         let wide = long().filter(|o| {

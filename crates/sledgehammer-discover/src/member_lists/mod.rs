@@ -175,5 +175,8 @@ fn told(
     for f in &found {
         tell(format!("{} types, {:?}", f.types.len(), f.layout));
     }
+    if !found.is_empty() && found.iter().all(|f| f.types.iter().all(|t| t.size == 0)) {
+        tell("no size confirms these places, so take each one as a lead".into());
+    }
     (!found.is_empty()).then(|| report(build, found))
 }

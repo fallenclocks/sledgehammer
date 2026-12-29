@@ -539,11 +539,15 @@ fn lists_that_stand_ready_in_the_program_file_need_no_game() {
 
 #[test]
 fn hashes_with_other_numbers_beside_them_are_no_types() {
-    let mut m = Memory::new();
-    let mut truth = plain_truth(&mut m);
-    for member in truth.iter_mut().flat_map(|t| &mut t.members) {
-        member.1 *= 64;
+    let far_apart: fn(u32) -> u32 = |place| place * 64;
+    let often_odd: fn(u32) -> u32 = |place| place + place / 4 % 2;
+    for change in [far_apart, often_odd] {
+        let mut m = Memory::new();
+        let mut truth = plain_truth(&mut m);
+        for member in truth.iter_mut().flat_map(|t| &mut t.members) {
+            member.1 = change(member.1);
+        }
+        only_hashes(&mut m, &truth, false);
+        assert_eq!(m.find(None).len(), 0);
     }
-    only_hashes(&mut m, &truth, false);
-    assert_eq!(m.find(None).len(), 0);
 }
