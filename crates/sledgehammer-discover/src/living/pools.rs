@@ -114,7 +114,7 @@ fn told(moment: &Moment<'_>, at: u64, first: u64, behind: &[u64]) -> Vec<Told> {
             continue;
         }
         for n in 0..behind.len() * 2 - 1 {
-            if n / 2 == f || (n + 1) / 2 == f {
+            if n / 2 == f || n.div_ceil(2) == f {
                 continue;
             }
             for (count, step, count_at) in [(n, n + 1, n), (n + 1, n, n + 1)] {

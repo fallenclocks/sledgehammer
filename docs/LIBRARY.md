@@ -97,6 +97,8 @@ The command looks for three numbers in a row that move like somebody who walks, 
 }
 ```
 
+**The walk also tells who the people are.** A large game keeps them in a pool: one block of memory with room for a fixed number, and a row of bytes that says which places are free. When the player is in one, the kind of thing in that pool goes to the top of the candidates for whatever `moves` and is many. The table then has a list with `flags` and `free`, which FableExt reads.
+
 ### Ways that hold by chance
 
 Memory is full of pointers, and some lead to the right place only because two things happen to lie side by side. **One start of the game cannot tell those from the real ones.** So the command offers no such way until you end the game, start it again, load a save, and let the player walk and stand once more, or pass the number once more. The ways that are wrong then lead somewhere else.
@@ -169,6 +171,8 @@ The rest was measured on small games that were made for this test and run under 
 A third one has scrambled code, no names, money in cents and a clock of 12 hours in the program's own data. Two numbers each left one place for health and money and one time was enough for the clock, all three right. With 800 timers of real seconds that look like a time of day beside it, the clock and its decimal copy were left, with the clock first. The same places were right again after a restart. A number took under half a second, and watching the clock 24.
 
 In a version of it where 60 people walk all the time, the first walk left 61 places, standing left one, and the only way to it was the right one, also after a restart. The gold was followed through all memory too. Five ways led to it, and the real one was listed first. A restart took only one of the others away, because this small game asks for its memory in the same order every time. So a way that held is no proof that it always will, and more restarts tell more.
+
+In another version the people are in a pool with 700 places, and the player is one of 641 there. Both ways to the player were right, and the people were the first suggestion, with the way to their pool.
 
 ## Limits
 

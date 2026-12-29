@@ -552,6 +552,10 @@ impl Known {
                     (false, true) => "against it: none of them moved".into(),
                 });
             }
+            if thing.moves == Some(false) && is_walker {
+                score -= 25;
+                why.push("against it: one of them walked when somebody moved it".into());
+            }
             let holds = |w: &&Way| match &self.again {
                 Some(again) => again.iter().any(|a| w.is_same(a)),
                 None => true,
