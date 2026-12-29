@@ -30,6 +30,10 @@ const PAIRS: usize = 20;
 const ROUNDS: usize = 8;
 /// Least likeness of a find.
 const LIKE: f64 = 0.6;
+/// Likeness that a find needs when only its rivals are gone.
+const WELL: f64 = 0.8;
+/// Lead that it needs before they are.
+const CLOSE: f64 = 0.1;
 /// Lead from which a find is sure.
 pub const SURE: f64 = 0.3;
 
@@ -196,7 +200,23 @@ pub fn carry_with(old: &Map, new: &Map, tables: &Pairs) -> Carried {
     let led = follow(old, new, &mut found, &mut sure, &known);
     let rest = the_rest(old, new, &found);
     found.extend(rest.iter().copied());
-    confirm(old, new, &found, &mut sure, tables);
+    let scores: HashMap<usize, Vec<Candidate>> = (looked_for.iter().zip(&candidates))
+        .map(|(&k, all)| {
+            let all = all.iter();
+            let score = |&(s, j): &Candidate| (s + one.around(&other, &found, &order, k, j), j);
+            (k, all.map(score).collect())
+        })
+        .collect();
+    let same_size = |k: usize, j: usize| old.kinds[k].size == new.kinds[j].size;
+    let agreed = Agreed::new(old, new, &found, tables);
+    loop {
+        let before = sure.len();
+        agreed.confirm(&mut sure);
+        left_over(&scores, &found, &leads, &same_size, &mut sure);
+        if sure.len() == before {
+            break;
+        }
+    }
     let mut pairs: Vec<(usize, usize)> = found.iter().map(|(&k, &j)| (k, j)).collect();
     pairs.sort_unstable();
     let kinds = in_parallel(pairs.len(), |i| {
@@ -314,12 +334,7 @@ fn follow(
     for _ in 0..ROUNDS {
         let told = in_parallel(ask.len(), |i| {
             let (one, other) = (&old.kinds[ask[i].0], &new.kinds[ask[i].1]);
-            let to = |kind: &KindSeen| -> HashMap<u32, (usize, bool)> {
-                let most = kind.fields.iter().filter(|f| f.share >= 0.5);
-                most.filter_map(|f| Some((f.offset, (f.to?, f.share >= 1.0))))
-                    .collect()
-            };
-            let (here, there) = (to(one), to(other));
+            let (here, there) = (leads_to(one), leads_to(other));
             if here.is_empty() || there.is_empty() {
                 return Vec::new();
             }
@@ -368,73 +383,120 @@ fn follow(
 /// What else makes a find sure: that all sure ones agree on it which lead to it, or that its
 /// table shares more functions with this one than with any other. Neither had a say in finding
 /// it by its looks.
-fn confirm(
-    old: &Map,
-    new: &Map,
-    found: &HashMap<usize, usize>,
-    sure: &mut HashSet<usize>,
-    tables: &Pairs,
-) {
-    let all: Vec<(usize, usize)> = found.iter().map(|(&k, &j)| (k, j)).collect();
-    // For each find what it leads to, here and there, and whether every member does.
-    let leads: Vec<Vec<(usize, usize, bool)>> = in_parallel(all.len(), |i| {
-        let (one, other) = (&old.kinds[all[i].0], &new.kinds[all[i].1]);
-        let to = |kind: &KindSeen| -> HashMap<u32, (usize, bool)> {
-            let most = kind.fields.iter().filter(|f| f.share >= 0.5);
-            most.filter_map(|f| Some((f.offset, (f.to?, f.share >= 1.0))))
+struct Agreed {
+    found: HashMap<usize, usize>,
+    /// For each find those that every member of it leads to, in both maps.
+    leads: Vec<(usize, Vec<usize>)>,
+    by_table: Vec<usize>,
+}
+
+impl Agreed {
+    fn new(old: &Map, new: &Map, found: &HashMap<usize, usize>, tables: &Pairs) -> Self {
+        let all: Vec<(usize, usize)> = found.iter().map(|(&k, &j)| (k, j)).collect();
+        let leads: Vec<Vec<(usize, usize, bool)>> = in_parallel(all.len(), |i| {
+            let (one, other) = (&old.kinds[all[i].0], &new.kinds[all[i].1]);
+            let (here, there) = (leads_to(one), leads_to(other));
+            if here.is_empty() || there.is_empty() {
+                return Vec::new();
+            }
+            // Without what was found: a pair of values must not rest on what it is to prove.
+            let fields = align(&one.fields, &other.fields, &|_, _| 0.0).1;
+            if !starts(one, &fields) {
+                return Vec::new();
+            }
+            (fields.iter())
+                .filter_map(|f| {
+                    let (k, j) = (here.get(&f.from)?, there.get(&f.to)?);
+                    Some((k.0, j.0, k.1 && j.1))
+                })
                 .collect()
+        });
+        let back: HashMap<usize, usize> = all.iter().map(|&(k, j)| (j, k)).collect();
+        let mut against: HashSet<usize> = HashSet::new();
+        for (k, j, _) in leads.iter().flatten() {
+            if found.get(k).is_some_and(|to| to != j) {
+                against.insert(*k);
+            }
+            against.extend(back.get(j).filter(|from| *from != k));
+        }
+        let fits = |k: usize, j: usize| {
+            let (a, b) = (old.kinds[k].size, new.kinds[j].size);
+            found.get(&k) == Some(&j) && !against.contains(&k) && 3 * a.abs_diff(b) < a.max(b)
         };
-        let (here, there) = (to(one), to(other));
-        if here.is_empty() || there.is_empty() {
-            return Vec::new();
-        }
-        // Without what was found: a pair of values must not rest on what it is to prove.
-        let fields = align(&one.fields, &other.fields, &|_, _| 0.0).1;
-        if !starts(one, &fields) {
-            return Vec::new();
-        }
-        (fields.iter())
-            .filter_map(|f| {
-                let (k, j) = (here.get(&f.from)?, there.get(&f.to)?);
-                Some((k.0, j.0, k.1 && j.1))
-            })
-            .collect()
-    });
-    let mut against: HashSet<usize> = HashSet::new();
-    let back: HashMap<usize, usize> = all.iter().map(|&(k, j)| (j, k)).collect();
-    for &(k, j, _) in leads.iter().flatten() {
-        if found.get(&k).is_some_and(|&to| to != j) {
-            against.insert(k);
-        }
-        if let Some(&from) = back.get(&j).filter(|&&from| from != k) {
-            against.insert(from);
+        let by_table = |&&(k, j): &&(usize, usize)| {
+            let table = old.kinds[k].table.and_then(|t| tables.likely.get(&t));
+            table.is_some() && table.copied() == new.kinds[j].table && fits(k, j)
+        };
+        Self {
+            by_table: all.iter().filter(by_table).map(|p| p.0).collect(),
+            leads: (all.iter().zip(&leads))
+                .map(|(p, to)| {
+                    let to = to.iter().filter(|l| l.2 && fits(l.0, l.1));
+                    (p.0, to.map(|l| l.0).collect())
+                })
+                .collect(),
+            found: found.clone(),
         }
     }
-    let fits = |k: usize, j: usize| {
-        let (a, b) = (old.kinds[k].size, new.kinds[j].size);
-        !against.contains(&k) && 3 * a.abs_diff(b) < a.max(b)
-    };
-    sure.extend(
-        all.iter()
-            .filter(|&&(k, j)| {
-                let table = old.kinds[k].table.and_then(|t| tables.likely.get(&t));
-                table.is_some() && table.copied() == new.kinds[j].table && fits(k, j)
-            })
-            .map(|p| p.0),
-    );
-    loop {
-        let before = sure.len();
-        for ((k, _), leads) in all.iter().zip(&leads) {
-            if sure.contains(k) {
-                let told = leads.iter().filter(|l| l.2 && fits(l.0, l.1));
-                let told = told.filter(|l| found.get(&l.0) == Some(&l.1));
-                sure.extend(told.map(|l| l.0));
+
+    /// Adds the finds that this makes sure.
+    fn confirm(&self, sure: &mut HashSet<usize>) {
+        debug_assert!(sure.iter().all(|k| self.found.contains_key(k)));
+        sure.extend(&self.by_table);
+        loop {
+            let before = sure.len();
+            for (k, to) in &self.leads {
+                if sure.contains(k) {
+                    sure.extend(to);
+                }
+            }
+            if sure.len() == before {
+                break;
             }
         }
-        if sure.len() == before {
-            break;
+    }
+}
+
+/// Adds the finds that are far enough ahead once the ones are gone that surely belong elsewhere.
+fn left_over(
+    scores: &HashMap<usize, Vec<Candidate>>,
+    found: &HashMap<usize, usize>,
+    leads: &HashMap<usize, f64>,
+    same_size: &dyn Fn(usize, usize) -> bool,
+    sure: &mut HashSet<usize>,
+) {
+    let gone: HashSet<usize> = sure.iter().map(|k| found[k]).collect();
+    let mut wanted: HashMap<usize, Vec<Candidate>> = HashMap::new();
+    for (&k, all) in scores.iter().filter(|s| !sure.contains(s.0)) {
+        for &(score, j) in all {
+            wanted.entry(j).or_default().push((score, k));
         }
     }
+    let ahead: Vec<usize> = (leads.iter())
+        .filter(|&(k, &lead)| !sure.contains(k) && lead >= CLOSE && same_size(*k, found[k]))
+        .map(|l| *l.0)
+        .filter(|&k| {
+            let j = found[&k];
+            let of = |all: &[Candidate], me: usize| all.iter().find(|c| c.1 == me).map(|c| c.0);
+            let Some(score) = of(&scores[&k], j) else {
+                return false;
+            };
+            let here = scores[&k]
+                .iter()
+                .filter(|c| c.1 != j && !gone.contains(&c.1));
+            let there = wanted[&j].iter().filter(|c| c.1 != k);
+            let next = here.chain(there).map(|c| c.0).fold(0.0, f64::max);
+            score >= WELL && score - next >= SURE
+        })
+        .collect();
+    sure.extend(ahead);
+}
+
+/// What most members of a kind lead to, by the place in them, and whether all do.
+fn leads_to(kind: &KindSeen) -> HashMap<u32, (usize, bool)> {
+    let most = kind.fields.iter().filter(|f| f.share >= 0.5);
+    most.filter_map(|f| Some((f.offset, (f.to?, f.share >= 1.0))))
+        .collect()
 }
 
 /// Kinds that are the only one left on both sides of those with the same table, when another
