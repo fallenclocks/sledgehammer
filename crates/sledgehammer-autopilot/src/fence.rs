@@ -761,7 +761,7 @@ pub const MAX_WALKED_FILES: usize = 100_000;
 
 /// Per-build JSON schema kinds (`sledgehammer.<kind>/`): the script's list plus the
 /// Autopilot files that describe one executable.
-pub const PER_BUILD_SCHEMAS: [&str; 73] = [
+pub const PER_BUILD_SCHEMAS: [&str; 75] = [
     "address-db",
     "address-package",
     "package-impact",
@@ -790,6 +790,8 @@ pub const PER_BUILD_SCHEMAS: [&str; 73] = [
     "library-answers",
     "library-next",
     "library-traces",
+    "play",
+    "learned",
     "rtti-targets",
     "observations",
     "trace",
