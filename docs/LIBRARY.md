@@ -152,7 +152,7 @@ A framework keeps this file. It holds no addresses and nothing from a game, so i
 **A second try, with somebody playing in a town, found the clock.** Two times from the screen were enough for the command to offer the right place, and it was the same place after a restart. The money it missed, and it could not tell the player from 134 others. That is why it now [follows numbers through all memory](#when-a-step-finds-nothing) and [asks for a walk](#a-player-without-a-name). On a copy of that game's memory, with the player's true place known from work by hand:
 
 - **Money:** one amount left 445 places in 6 seconds, all 8 true ones among them. From those 8, the right way came first of 22.
-- **The player:** the copy has only one second-long look at a walk, where a running game gives seven. 739,083 places seemed to move. The player's spot came first by a small lead, and the third of the 60 ways to it leads to an object of the player and held in every look. The walk took 11 seconds and 1.3 GB. **Two of the rules for this were made on this copy.**
+- **The player:** the copy has only one stretch of walking, eight seconds long, where a running game gives seven short ones. 739,083 places seemed to move. The player's spot came first by a small lead, and the third of the 60 ways to it leads to an object of the player and held in every look. The walk took 11 seconds and 1.3 GB. **Two of the rules for this were made on this copy.**
 
 **Neither was tried in the running game yet, nor after a restart of it.**
 
