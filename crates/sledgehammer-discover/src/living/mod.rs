@@ -25,6 +25,7 @@ pub mod map;
 pub mod memory;
 pub mod names;
 pub mod parts;
+pub mod review;
 pub mod tables;
 #[cfg(test)]
 mod tests;

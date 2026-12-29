@@ -1,6 +1,6 @@
 //! A made-up world with families, homes and moods, in two versions of its program.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sledgehammer_emu::frozen::effects::{Does, Effect, Effects};
@@ -10,10 +10,11 @@ use sledgehammer_index::classes::{
     ArgumentReport, ClassReport, ClassesReport, Grade, MemberReport, MemberUser,
 };
 
-use super::carry::{carry, carry_with, By, Carried, KindMoved};
+use super::carry::{by_numbers, carry, carry_told, carry_with, By, Carried, KindMoved};
 use super::code::{chosen, classes, code, groups, Code, FromFile, Trust};
 use super::map::{map, map_with_members, About, KindSeen, Map};
 use super::names::{NamedKind, NamedValue, Names, ValueType, NAMES_SCHEMA};
+use super::review::{review, Decision, Decisions, DECISIONS_SCHEMA};
 use super::tables::Pairs;
 use super::ties::Sort;
 use super::values::Role;
@@ -576,7 +577,7 @@ fn names_move_to_the_next_version() {
     assert!(names.check(&new).is_err());
 
     let mut carried = carry(&old, &new);
-    let moved = names.carry(&carried, &new);
+    let moved = names.carry(&carried, &new, &Decisions::default());
     moved.check(&new).unwrap();
     assert_eq!(moved.lost, ["person.nothing".to_owned()].into());
     let person = &moved.kinds["Person"];
@@ -592,7 +593,8 @@ fn names_move_to_the_next_version() {
     let place = kind.fields.iter().position(|f| f.from == 0x28).unwrap();
     kind.fields[place].same = false;
     let check = |carried: &Carried| {
-        names.carry(carried, &new).kinds["Person"].values["person.feeling"].check
+        names.carry(carried, &new, &Decisions::default()).kinds["Person"].values["person.feeling"]
+            .check
     };
     assert!(!check(&carried));
     let kind = carried.kinds.iter_mut().find(|k| at(k)).unwrap();
@@ -601,8 +603,118 @@ fn names_move_to_the_next_version() {
 
     // What is not sure has to be looked at.
     carried.kinds.iter_mut().for_each(|k| k.sure = false);
-    let moved = names.carry(&carried, &new);
+    let moved = names.carry(&carried, &new, &Decisions::default());
     assert!(moved.kinds["Person"].values["person.feeling"].check);
+}
+
+#[test]
+fn an_answer_settles_a_kind_and_its_values() {
+    let (old, mut new) = (look(false), look(true));
+    new.build = "1".repeat(64);
+    let carried = carry(&old, &new);
+    let person = old.societies[0];
+    let there = new.societies[0];
+    let answers = |to: Option<usize>, not: &[usize]| Decisions {
+        schema: DECISIONS_SCHEMA.into(),
+        from: old.build.clone(),
+        to: new.build.clone(),
+        kinds: vec![Decision {
+            from: person,
+            to,
+            not: not.to_vec(),
+            why: "seen side by side".into(),
+        }],
+        values: [("person.feeling".to_owned(), 0x44)].into(),
+    };
+    let find = |answers: &Decisions| {
+        answers.check(&old, &new).unwrap();
+        let carried = carry_told(&old, &new, &Pairs::default(), answers);
+        let kind = carried.kinds.iter().find(|m| m.from == person);
+        kind.map(|m| (m.to, m.by, m.sure))
+    };
+    let told = answers(Some(there), &[]);
+    assert_eq!(find(&told), Some((there, By::Told, true)));
+    // Even a sure find goes when somebody says it is wrong, whatever it was found by.
+    let refused = answers(None, &[there]);
+    assert_ne!(find(&refused).map(|f| f.0), Some(there));
+
+    // The answers belong to one pair of maps, and to nothing that is not there.
+    assert!(told.check(&new, &old).is_err());
+    assert!(answers(None, &[]).check(&old, &new).is_err());
+    assert!(answers(Some(there), &[there]).check(&old, &new).is_err());
+    assert!(answers(Some(new.kinds.len()), &[])
+        .check(&old, &new)
+        .is_err());
+    let mut twice = told.clone();
+    twice.kinds.push(twice.kinds[0].clone());
+    assert!(twice.check(&old, &new).is_err());
+
+    // A value with an answer goes where the answer says, and needs no check.
+    let feeling = NamedValue {
+        offset: 0x28,
+        value: ValueType::U32,
+        description: String::new(),
+        check: false,
+    };
+    let names = Names {
+        schema: NAMES_SCHEMA.into(),
+        build: old.build.clone(),
+        kinds: [(
+            "Person".to_owned(),
+            NamedKind {
+                kind: person,
+                values: [("person.feeling".to_owned(), feeling)].into(),
+            },
+        )]
+        .into(),
+        lost: BTreeSet::new(),
+    };
+    let moved = names.carry(&carried, &new, &told);
+    let value = &moved.kinds["Person"].values["person.feeling"];
+    assert_eq!((value.offset, value.check), (0x44, false));
+
+    // What is told is not asked again. What is refused is, or it is lost.
+    let page = |answers: &Decisions, names: Option<&Names>| {
+        review(&old, &new, &Pairs::default(), answers, names)
+    };
+    assert!(page(&told, Some(&names)).starts_with("0 to be settled"));
+    let open = page(&refused, None);
+    assert!(
+        open.contains(&new.build) && open.contains("Values, old | new:"),
+        "{open}"
+    );
+}
+
+#[test]
+fn the_same_numbers_make_a_find_sure() {
+    let mut old = look(false);
+    let ranges: usize = old.kinds.iter().map(|k| k.fields.len()).sum();
+    assert!(ranges > 0);
+    for field in old.kinds.iter_mut().flat_map(|k| &mut k.fields) {
+        field.range = None;
+    }
+    let person = old.societies[0];
+    let numbers = |map: &mut Map, k: usize, count: usize| {
+        for (n, field) in map.kinds[k].fields.iter_mut().take(count).enumerate() {
+            let low = f64::from(u32::try_from(n).unwrap()) + 0.25;
+            (field.width, field.distinct, field.range) = (4, 9, Some((low, 300.0)));
+        }
+    };
+    numbers(&mut old, person, 3);
+    let mut new = old.clone();
+    let found = HashMap::from([(person, person)]);
+    assert_eq!(by_numbers(&old, &new, &found), [person]);
+
+    // Another one that shares nearly as many could be meant as well.
+    let other = (0..new.kinds.len())
+        .find(|&k| k != person && new.kinds[k].fields.len() >= 2)
+        .unwrap();
+    numbers(&mut new, other, 2);
+    assert!(by_numbers(&old, &new, &found).is_empty());
+    // Two numbers are too few, whoever else has them.
+    let mut few = old.clone();
+    few.kinds[person].fields[0].range = None;
+    assert!(by_numbers(&few, &old, &found).is_empty());
 }
 
 #[test]

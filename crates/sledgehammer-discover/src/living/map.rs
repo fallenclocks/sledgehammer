@@ -574,33 +574,39 @@ impl Map {
         }
         out.push_str("  Values:\n");
         for f in &kind.fields {
-            let _ = write!(out, "  +{:#05x} {}", f.offset, role(f.role));
-            if let Some(to) = f.to {
-                let _ = write!(out, " {} ({:.0}%)", self.call(to), f.share * 100.0);
-            }
-            let _ = write!(out, ", {} different", f.distinct);
-            if let Some((low, high)) = f.range {
-                let _ = write!(out, ", {low} to {high}");
-            }
-            if !f.values.is_empty() {
-                let _ = write!(out, ", {:?}", f.values);
-            }
-            if f.changes > 0.0 {
-                let how = match f.change {
-                    Some(Change::Clock) => ", as a clock",
-                    Some(Change::Rises) => ", only up",
-                    Some(Change::Falls) => ", only down",
-                    Some(Change::Both) => ", up and down",
-                    None => "",
-                };
-                let _ = write!(out, ", {:.0}% changed{how}", f.changes * 100.0);
-            }
-            if !f.texts.is_empty() {
-                let _ = write!(out, ", {:?}", f.texts);
-            }
-            out.push('\n');
+            let _ = writeln!(out, "  {}", self.value(f));
         }
         Ok(out)
+    }
+
+    /// A line about one value.
+    pub(super) fn value(&self, f: &Field) -> String {
+        let mut out = String::new();
+        let _ = write!(out, "+{:#05x} {}", f.offset, role(f.role));
+        if let Some(to) = f.to {
+            let _ = write!(out, " {} ({:.0}%)", self.call(to), f.share * 100.0);
+        }
+        let _ = write!(out, ", {} different", f.distinct);
+        if let Some((low, high)) = f.range {
+            let _ = write!(out, ", {low} to {high}");
+        }
+        if !f.values.is_empty() {
+            let _ = write!(out, ", {:?}", f.values);
+        }
+        if f.changes > 0.0 {
+            let how = match f.change {
+                Some(Change::Clock) => ", as a clock",
+                Some(Change::Rises) => ", only up",
+                Some(Change::Falls) => ", only down",
+                Some(Change::Both) => ", up and down",
+                None => "",
+            };
+            let _ = write!(out, ", {:.0}% changed{how}", f.changes * 100.0);
+        }
+        if !f.texts.is_empty() {
+            let _ = write!(out, ", {:?}", f.texts);
+        }
+        out
     }
 }
 
