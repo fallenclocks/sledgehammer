@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use super::find::{size, Length, FAR, LENGTHS, LONGEST, NEAR, TOO_FAR};
+use super::find::{size, Length, FAR, FEWEST_BARE, LENGTHS, LONGEST, NEAR, TOO_FAR};
 use super::held::{Held, Part};
 use super::slots::Sieve;
 use super::words::names;
@@ -15,8 +15,8 @@ use super::{Found, Layout, Member, Type};
 
 /// Ways to read the lists that are looked at closely.
 const CANDIDATES: usize = 24;
-/// Fewest types and members that a layout has to give. Without names it takes more to be sure.
-const FEWEST: (usize, usize) = (30, 150);
+/// Lists of each kind that are kept from one stretch of memory, to judge the kind by.
+const SAMPLE: usize = 256;
 /// Bytes of a record that are searched for a place and for a hash.
 const RECORD: u64 = 128;
 
@@ -57,6 +57,8 @@ struct Owner {
     /// The list of places, when there is one.
     places: u64,
     len: usize,
+    /// Its places come in order, as in most lists.
+    in_order: bool,
 }
 
 /// Whether `x` could be a hash of 32 bits, and no small number, text or round fraction.
@@ -77,14 +79,10 @@ fn is_even(numbers: &HashSet<u32>) -> bool {
     })
 }
 
-/// Whether the numbers can be the places of members. A few engines leave the order.
-fn are_places(places: &[u32]) -> bool {
+/// Whether the places come in the order of a type's members.
+fn in_order(places: &[u32]) -> bool {
     let rise = places.windows(2).filter(|w| w[0] < w[1]).count();
-    let different: HashSet<&u32> = places.iter().collect();
-    places.iter().all(|&p| p < FAR)
-        && places.first().is_some_and(|&p| p < 1 << 16)
-        && different.len() == places.len()
-        && rise * 10 >= (places.len() - 1) * 8
+    places.first().is_some_and(|&p| p < 1 << 16) && rise * 10 >= (places.len() - 1) * 8
 }
 
 pub(super) struct Hashed<'h, 'b> {
@@ -186,35 +184,33 @@ impl<'h, 'b> Hashed<'h, 'b> {
             list,
             places,
             len,
+            in_order: false,
         };
-        (len > 0 && self.fits(shape, &owner)).then_some(owner)
+        let in_order = self.fits(shape, &owner)?;
+        (len > 0).then_some(Owner { in_order, ..owner })
     }
 
-    fn fits(&self, shape: Shape, owner: &Owner) -> bool {
-        let mut seen = HashSet::new();
+    /// Whether every entry has another name and another place; then, whether they are in order.
+    fn fits(&self, shape: Shape, owner: &Owner) -> Option<bool> {
+        let (mut names, mut different) = (HashSet::new(), HashSet::new());
         let mut places = Vec::with_capacity(owner.len);
         let mut clear = 0;
         for i in 0..owner.len {
-            let Some(hash) = self
-                .record(shape.form, owner.list, i)
-                .and_then(|r| self.held.half(r + shape.hash))
-            else {
-                return false;
-            };
-            let Some(place) = self.place(shape, owner, i) else {
-                return false;
-            };
-            if !seen.insert(hash) || hash == 0 {
-                return false;
+            let hash = self
+                .held
+                .half(self.record(shape.form, owner.list, i)? + shape.hash)?;
+            let place = self.place(shape, owner, i)?;
+            if hash == 0 || place >= FAR || !names.insert(hash) || !different.insert(place) {
+                return None;
             }
             clear += usize::from(looks(hash));
             places.push(place);
         }
-        clear * 2 + 1 >= owner.len && are_places(&places)
+        (clear * 2 + 1 >= owner.len).then(|| in_order(&places))
     }
 
     /// Every way to read a list from word `i` of `part` that gives four or more members.
-    fn shapes(&self, part: &Part<'_>, i: usize, out: &mut Vec<Shape>) {
+    fn shapes(&self, part: &Part<'_>, i: usize, out: &mut Vec<(Shape, Owner)>) {
         let list = part.at(i);
         if !list.is_multiple_of(4) || self.held.find(list).is_none() {
             return;
@@ -223,13 +219,14 @@ impl<'h, 'b> Hashed<'h, 'b> {
         let mut lengths: Vec<(Option<Length>, usize)> = Vec::new();
         let mut add = |shape: Shape, places: u64, len: usize| {
             let owner = Owner {
-                at: 0,
+                at: part.start + i as u64 * 8,
                 list,
                 places,
                 len,
+                in_order: true,
             };
-            if self.fits(shape, &owner) {
-                out.push(shape);
+            if self.fits(shape, &owner) == Some(true) {
+                out.push((shape, owner));
             }
         };
         let counts = LENGTHS.iter().filter(|l| **l != Length::End);
@@ -248,14 +245,6 @@ impl<'h, 'b> Hashed<'h, 'b> {
                 .filter(|&by| records.iter().all(|r| self.clear_hash(*r, by).is_some()))
                 .collect();
             if hashes.is_empty() {
-                return;
-            }
-            lengths.push((None, self.until_empty(form, list)));
-            for how in counts.chain([&Length::End]) {
-                lengths.push((Some(*how), how.read(part, i, list, 8)));
-            }
-            lengths.retain(|l| l.1 >= 4);
-            if lengths.is_empty() {
                 return;
             }
             let mut places: Vec<(Place, u64)> = Vec::new();
@@ -277,6 +266,15 @@ impl<'h, 'b> Hashed<'h, 'b> {
                     places.push((Place::Inside(by), 0));
                 }
             }
+            // Cheap to see, and rarely so.
+            if places.is_empty() {
+                return;
+            }
+            lengths.push((None, self.until_empty(form, list)));
+            for how in counts.chain([&Length::End]) {
+                lengths.push((Some(*how), how.read(part, i, list, 8)));
+            }
+            lengths.retain(|l| l.1 >= 4);
             for &(length, len) in &lengths {
                 for &(place, row) in &places {
                     for &hash in &hashes {
@@ -302,16 +300,20 @@ impl<'h, 'b> Hashed<'h, 'b> {
                     continue;
                 }
                 let form = Form::Rows { step };
+                let rises = |&by: &u64| {
+                    let [a, b, c, d] = rows.map(|r| half(r + by).unwrap_or(0));
+                    a < b && b < c && c < d && d < FAR
+                };
+                let places: Vec<u64> = (0..step).step_by(4).filter(rises).collect();
+                if places.is_empty() {
+                    continue;
+                }
                 lengths.clear();
                 lengths.push((None, self.until_empty(form, list)));
                 for how in counts.clone().chain([&Length::End]) {
                     lengths.push((Some(*how), how.read(part, i, list, step)));
                 }
-                for by in (0..step).step_by(4) {
-                    let [a, b, c, d] = rows.map(|r| half(r + by).unwrap_or(0));
-                    if !(a < b && b < c && c < d && d < FAR) {
-                        continue;
-                    }
+                for by in places {
                     for &(length, len) in lengths.iter().filter(|l| l.1 >= 4) {
                         let shape = Shape {
                             form,
@@ -394,7 +396,7 @@ impl<'h, 'b> Hashed<'h, 'b> {
         let owners: Vec<(u64, usize, Option<u32>)> = (records.iter())
             .map(|&(at, hash)| (at, 2, types.get(&hash).copied()))
             .collect();
-        let (by, middle) = size(self.held, &owners)?;
+        let (by, middle) = size(self.held, &owners, NEAR)?;
         if middle > 3.0 {
             return None;
         }
@@ -432,10 +434,14 @@ impl<'h, 'b> Hashed<'h, 'b> {
         // Short lists count where long ones stand.
         let part = |at: u64| self.held.find(at).map(|f| f.0);
         let mut homes: BTreeMap<_, usize> = BTreeMap::new();
-        for owner in owners.iter().filter(|o| o.len >= 4) {
+        for owner in owners.iter().filter(|o| o.len >= 4 && o.in_order) {
             *homes.entry((part(owner.at), part(owner.list))).or_default() += 1;
         }
-        let long: Vec<Owner> = owners.iter().copied().filter(|o| o.len >= 4).collect();
+        let long: Vec<Owner> = owners
+            .iter()
+            .copied()
+            .filter(|o| o.len >= 4 && o.in_order)
+            .collect();
         let by_type = self.type_hash(&long).ok_or("the types have no hash")?;
         let mut seen = HashSet::new();
         let owners: Vec<Owner> = (owners.into_iter())
@@ -456,7 +462,7 @@ impl<'h, 'b> Hashed<'h, 'b> {
         if !is_even(&different) {
             return Err("the numbers are no hashes".into());
         }
-        if owners.len() < FEWEST.0 || records.len() < FEWEST.1 {
+        if owners.len() < FEWEST_BARE.0 || records.len() < FEWEST_BARE.1 {
             return Err(format!(
                 "{} members of {} types",
                 records.len(),
@@ -481,7 +487,7 @@ impl<'h, 'b> Hashed<'h, 'b> {
         let short_hash = |o: &Owner| self.held.half(o.at.wrapping_add_signed(by_type));
         let lasts: Vec<(u64, usize, Option<u32>)> =
             owners.iter().map(|o| (o.at, o.len, last(o))).collect();
-        let near = size(self.held, &lasts).filter(|s| s.1 <= 3.0);
+        let near = size(self.held, &lasts, NEAR).filter(|s| s.1 <= 3.0);
         let mut sizes = HashMap::new();
         if let Some((by, _)) = near {
             let of = |o: &Owner| {
@@ -561,22 +567,37 @@ impl<'h, 'b> Hashed<'h, 'b> {
     pub(super) fn find(&self, words: &[String], tell: &dyn Fn(String)) -> Vec<Found> {
         let votes = self.held.scan(|p, range| {
             let part = &self.held.parts()[p];
-            let mut votes: HashMap<Shape, usize> = HashMap::new();
+            let mut votes: HashMap<Shape, Vec<Owner>> = HashMap::new();
             let mut shapes = Vec::new();
             for i in range {
                 self.shapes(part, i, &mut shapes);
-                for shape in shapes.drain(..) {
-                    *votes.entry(shape).or_default() += 1;
+                for (shape, owner) in shapes.drain(..) {
+                    let lists = votes.entry(shape).or_default();
+                    if lists.len() < SAMPLE {
+                        lists.push(owner);
+                    }
                 }
             }
             votes
         });
-        let mut sums: BTreeMap<Shape, usize> = BTreeMap::new();
-        for (shape, n) in votes.into_iter().flatten() {
-            *sums.entry(shape).or_default() += n;
+        let mut sums: BTreeMap<Shape, Vec<Owner>> = BTreeMap::new();
+        for (shape, lists) in votes.into_iter().flatten() {
+            sums.entry(shape).or_default().extend(lists);
         }
-        let mut shapes: Vec<(Shape, usize)> = sums.into_iter().filter(|s| s.1 >= 8).collect();
-        tell(format!("{} ways to read lists without names", shapes.len()));
+        let all = sums.len();
+        // A big program is full of tables that look like this, but they belong to no type.
+        let mut shapes: Vec<(Shape, usize)> = (sums.into_iter())
+            .filter_map(|(shape, mut lists)| {
+                let mut seen = HashSet::new();
+                lists.retain(|o| seen.insert(o.list));
+                (lists.len() >= 8 && self.type_hash(&lists).is_some())
+                    .then_some((shape, lists.len()))
+            })
+            .collect();
+        tell(format!(
+            "{all} ways to read lists without names, {} of them with a hash for each type",
+            shapes.len()
+        ));
         shapes.sort_by_key(|s| std::cmp::Reverse(s.1));
         shapes.truncate(CANDIDATES);
 

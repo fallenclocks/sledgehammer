@@ -17,10 +17,17 @@ pub(super) const FAR: u32 = 1 << 20;
 pub(super) const TOO_FAR: u32 = 1 << 24;
 /// Bytes on each side of a pointer that are searched for a name and a size.
 pub(super) const NEAR: i64 = 160;
+/// The same around a pointer to a list that ends with an empty entry. Such a pointer is one of
+/// many things in a record that somebody wrote by hand, so it can stand further from the name.
+const NEAR_BARE: i64 = 256;
+/// Entries of a list that is no accident, and lists that make a place known for them.
+const CLEAR: usize = 3;
 /// Bytes of an owner that can stand before its list.
 const BODY: u64 = 512;
 /// Fewest types that a layout has to give.
 const FEWEST: usize = 5;
+/// Fewest types and members when nothing tells the size of a type.
+pub(super) const FEWEST_BARE: (usize, usize) = (30, 150);
 
 /// How a list holds its entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -67,6 +74,10 @@ pub(super) enum Length {
     End,
     /// A number, that many words from the pointer, in its lower or upper half.
     Count { word: i32, upper: bool },
+    /// The same with the number of the last entry, where the first is number 0.
+    Last { word: i32, upper: bool },
+    /// It does not: the list ends with an empty entry.
+    Empty,
 }
 
 impl Length {
@@ -77,29 +88,30 @@ impl Length {
             let at = i.checked_add_signed(by as isize)?;
             (at < part.bytes.len() / 8).then(|| part.at(at))
         };
+        let half = |by, upper| word(by).map(|w| if upper { w >> 32 } else { w & 0xFFFF_FFFF });
         let len = match self {
             Self::End => word(1)
                 .and_then(|end| end.checked_sub(start))
                 .filter(|bytes| bytes.is_multiple_of(step))
                 .map(|bytes| bytes / step),
-            Self::Count { word: by, upper } => {
-                word(by).map(|w| if upper { w >> 32 } else { w & 0xFFFF_FFFF })
-            }
+            Self::Count { word: by, upper } => half(by, upper),
+            // A list of one says too little for a zero to be its last number.
+            Self::Last { word: by, upper } => half(by, upper).filter(|&n| n > 0).map(|n| n + 1),
+            Self::Empty => None,
         };
         len.filter(|&len| (1..=LONGEST as u64).contains(&len))
             .unwrap_or(0) as usize
     }
 }
 
-pub(super) const LENGTHS: [Length; 15] = {
-    let mut all = [Length::End; 15];
+pub(super) const LENGTHS: [Length; 29] = {
+    let mut all = [Length::End; 29];
     let mut i = 0;
     while i < 14 {
         let word = [1, -1, 2, -2, 3, -3, 4][i / 2];
-        all[i + 1] = Length::Count {
-            word,
-            upper: i % 2 == 1,
-        };
+        let upper = i % 2 == 1;
+        all[i + 1] = Length::Count { word, upper };
+        all[i + 15] = Length::Last { word, upper };
         i += 1;
     }
     all
@@ -131,13 +143,24 @@ fn are_places(values: &[u32]) -> bool {
     rise && *first < 1 << 16 && *last < FAR && steps.len() >= 2 && aligned * 2 >= values.len() - 1
 }
 
+const fn near(how: Length) -> i64 {
+    match how {
+        Length::Empty => NEAR_BARE,
+        _ => NEAR,
+    }
+}
+
 /// Where the size stands: never below the last place, and close to it. Also how many times
 /// larger than the last place it is, in the middle.
 ///
 /// Each owner comes with its address, the length of its list and the last place in it.
-pub(super) fn size(held: &Held<'_>, owners: &[(u64, usize, Option<u32>)]) -> Option<(i64, f64)> {
+pub(super) fn size(
+    held: &Held<'_>,
+    owners: &[(u64, usize, Option<u32>)],
+    near: i64,
+) -> Option<(i64, f64)> {
     let mut best: Option<(i64, f64)> = None;
-    for by in (-NEAR..=NEAR).step_by(4) {
+    for by in (-near..=near).step_by(4) {
         let mut sizes = BTreeSet::new();
         let mut ratios = Vec::new();
         let mut all = 0;
@@ -343,6 +366,34 @@ impl<'h, 'b> Finder<'h, 'b> {
         sums.into_iter().map(|(s, (w, n))| (s, w, n)).collect()
     }
 
+    /// Entries of the list at `list` up to an empty one, when it starts there.
+    fn until_empty(&self, form: Form, list: u64, name: u64) -> usize {
+        let step = form.step();
+        let is_entry = |at: u64| match form {
+            Form::Pointers { .. } => {
+                (self.entry(form, at, 0)).is_some_and(|(n, _)| self.slots.listed(n).is_some())
+            }
+            _ => self.slots.listed(at).is_some(),
+        };
+        let first = list + name;
+        if !is_entry(first) || is_entry(first.wrapping_sub(step)) {
+            return 0;
+        }
+        let ends = |&i: &usize| {
+            self.held()
+                .word(first + i as u64 * step)
+                .is_none_or(|w| w == 0)
+        };
+        let len = (1..LONGEST).find(ends).unwrap_or(0);
+        // It has to be a zero, and not the end of what is held.
+        let end = self.held().word(first + len as u64 * step);
+        if end == Some(0) {
+            len
+        } else {
+            0
+        }
+    }
+
     /// For each shape: where the name stands in a row, and how the length is told, from the
     /// lists that are known to fit.
     fn ways(&self, shapes: &[Shape], lists: &[Vec<&List>]) -> Vec<Option<(u64, Length)>> {
@@ -381,7 +432,11 @@ impl<'h, 'b> Finder<'h, 'b> {
                     let how = LENGTHS
                         .into_iter()
                         .find(|&how| how.read(part, i, start, step) == len as usize);
-                    if let Some(how) = how {
+                    let ended = || {
+                        let (form, _) = shapes[s as usize];
+                        self.until_empty(form, start, name) == len as usize
+                    };
+                    if let Some(how) = how.or_else(|| ended().then_some(Length::Empty)) {
                         *seen.entry((s, name, how)).or_default() += 1;
                     }
                 }
@@ -395,6 +450,9 @@ impl<'h, 'b> Finder<'h, 'b> {
         let mut best = vec![None; shapes.len()];
         let mut most = vec![0; shapes.len()];
         for ((s, name, how), n) in sums {
+            // Whatever points to such a list has none that tells its length, so this counts
+            // for less than a length that is right.
+            let n = if how == Length::Empty { n / 4 } else { n };
             if n > most[s as usize] {
                 most[s as usize] = n;
                 best[s as usize] = Some((name, how));
@@ -416,7 +474,7 @@ impl<'h, 'b> Finder<'h, 'b> {
                 return false;
             };
             hashes += usize::from(self.slots.is_hash(word));
-            match self.slots.member(name) {
+            match self.slots.listed(name) {
                 Some(text) if names.insert(text) => {}
                 Some(_) => return false,
                 // The hash of a name that stands nowhere.
@@ -458,7 +516,11 @@ impl<'h, 'b> Finder<'h, 'b> {
                 }
                 for (s, way) in ways.iter().enumerate() {
                     let Some((name, how)) = *way else { continue };
-                    let len = how.read(part, i, list, shapes[s].0.step());
+                    let form = shapes[s].0;
+                    let len = match how {
+                        Length::Empty => self.until_empty(form, list, name),
+                        _ => how.read(part, i, list, form.step()),
+                    };
                     if len > 0 && self.is_list(shapes[s], list + name, len) {
                         let at = part.start + i as u64 * 8;
                         out.push((s, Owner { at, list, len }));
@@ -471,13 +533,30 @@ impl<'h, 'b> Finder<'h, 'b> {
         for (s, owner) in found.into_iter().flatten() {
             owners[s].push(owner);
         }
+        for (owners, way) in owners.iter_mut().zip(ways) {
+            if way.is_some_and(|w| w.1 == Length::Empty) {
+                self.keep_clear(owners);
+            }
+        }
         owners
+    }
+
+    /// Any text with a zero somewhere behind it is a list of one entry, when only a zero ends a
+    /// list. So short ones count only where the long ones stand.
+    fn keep_clear(&self, owners: &mut Vec<Owner>) {
+        let part = |at: u64| self.held().find(at).map(|f| f.0);
+        let home = |o: &Owner| (part(o.at), part(o.list));
+        let mut homes: HashMap<_, usize> = HashMap::new();
+        for owner in owners.iter().filter(|o| o.len >= CLEAR) {
+            *homes.entry(home(owner)).or_default() += 1;
+        }
+        owners.retain(|o| o.len >= CLEAR || homes.get(&home(o)).is_some_and(|&n| n >= CLEAR));
     }
 
     /// The place near each of `at` that has the most different names, and how many. Where two
     /// are about as good, one of them belongs to a neighbour, and the closer one is taken.
-    fn label(&self, at: &[u64]) -> (i64, usize) {
-        let counts: Vec<(i64, usize)> = (-NEAR..=NEAR)
+    fn label(&self, at: &[u64], near: i64) -> (i64, usize) {
+        let counts: Vec<(i64, usize)> = (-near..=near)
             .step_by(8)
             // The pointer itself is no name, also when what it leads to can be read as one.
             .filter(|&by| by != 0)
@@ -539,7 +618,7 @@ impl<'h, 'b> Finder<'h, 'b> {
         let groups: Vec<_> = groups.into_iter().filter(|g| g.1.len() < 200_000).collect();
         let labels = in_parallel(groups.len(), |g| {
             let at: Vec<u64> = groups[g].1.iter().map(|h| h.0).collect();
-            self.label(&at)
+            self.label(&at, NEAR)
         });
         let mut most = vec![0; owners.len()];
         for (((s, _), _), (_, names)) in groups.iter().zip(&labels) {
@@ -552,7 +631,7 @@ impl<'h, 'b> Finder<'h, 'b> {
                 let holders = self.pointed_back(holders, owners[s], by);
                 // Without the others it is clearer where the name stands.
                 let at: Vec<u64> = holders.iter().map(|h| h.0).collect();
-                let (by, names) = self.label(&at);
+                let (by, names) = self.label(&at, NEAR);
                 let up = holders.iter().map(|&(at, o)| Owner {
                     at,
                     ..owners[s][o as usize]
@@ -661,18 +740,21 @@ impl<'h, 'b> Finder<'h, 'b> {
             .filter(|o| self.slots.of_type(plus(o.at, by_name)).is_some())
             .map(|o| (*o, self.last(shape, name, o)))
             .collect();
-        let long = owners.iter().filter(|o| o.0.len >= 3).count();
-        if long * 3 < owners.len() {
+        let long = owners.iter().filter(|o| o.0.len >= CLEAR).count();
+        if long * if how == Length::Empty { 5 } else { 3 } < owners.len() {
             return Err(format!("only {long} of {} lists are long", owners.len()));
         }
         let lasts: Vec<_> = owners
             .iter()
             .map(|(o, last)| (o.at, o.len, *last))
             .collect();
-        let (by_size, middle) = size(self.held(), &lasts).ok_or("no size fits the lists")?;
-        if middle > 3.0 {
-            return Err("the size does not belong to the lists".into());
-        }
+        let by_size = match size(self.held(), &lasts, near(how)) {
+            Some((by, middle)) if middle <= 3.0 => Some(by),
+            // Programs with such lists often keep no size. Then it takes more types to be sure.
+            _ if how == Length::Empty => None,
+            Some(_) => return Err("the size does not belong to the lists".into()),
+            None => return Err("no size fits the lists".into()),
+        };
         let mut same = 0;
         let mut entries = Vec::new();
         let mut types: BTreeMap<(&str, u32), BTreeMap<u64, Member>> = BTreeMap::new();
@@ -680,7 +762,8 @@ impl<'h, 'b> Finder<'h, 'b> {
             let Some(text) = self.slots.of_type(plus(owner.at, by_name)) else {
                 continue;
             };
-            let size = self.held().half(plus(owner.at, by_size)).unwrap_or(0);
+            let size = by_size.and_then(|by| self.held().half(plus(owner.at, by)));
+            let size = size.unwrap_or(0);
             let size = if size < TOO_FAR { size } else { 0 };
             same += usize::from(size as usize == text.len());
             let members = types.entry((text, size)).or_default();
@@ -690,9 +773,9 @@ impl<'h, 'b> Finder<'h, 'b> {
                 };
                 let place = self.held().half(plus(record, shape.1));
                 let row = owner.list + i as u64 * shape.0.step();
-                entries.push(if at == record { row } else { record });
+                entries.extend([if at == record { row } else { record }, at]);
                 members.entry(record).or_insert_with(|| Member {
-                    name: self.slots.member(at).unwrap_or_default().into(),
+                    name: self.slots.listed(at).unwrap_or_default().into(),
                     place: place.filter(|&p| p < FAR),
                     getter: None,
                     kind: None,
@@ -705,7 +788,8 @@ impl<'h, 'b> Finder<'h, 'b> {
         }
         let (mut placed, mut places) = (0, 0);
         for members in types.values().filter(|m| m.len() >= 3) {
-            let all = || members.values().filter_map(|m| m.place);
+            // What has no place of its own can have a zero there.
+            let all = || members.values().filter_map(|m| m.place).filter(|&p| p > 0);
             placed += all().count();
             places += all().collect::<HashSet<u32>>().len();
         }
@@ -725,14 +809,19 @@ impl<'h, 'b> Finder<'h, 'b> {
         let good = types
             .iter()
             .filter(|((_, size), members)| {
-                members.len() > 1 && members.values().filter_map(|m| m.place).max() < Some(*size)
+                let last = members.values().filter_map(|m| m.place).max();
+                members.len() > 1 && (last < Some(*size) || by_size.is_none())
             })
             .count();
         let long = types.values().filter(|m| m.len() > 1).count();
         if good * 5 < long * 3 {
             return Err(format!("only {good} of {long} types hold their members"));
         }
-        if good < FEWEST || sizes.len() < 12.min(good / 5) {
+        let all: usize = types.values().map(BTreeMap::len).sum();
+        if by_size.is_none() && (good < FEWEST_BARE.0 || all < FEWEST_BARE.1) {
+            return Err(format!("no size fits the lists of {good} types"));
+        }
+        if by_size.is_some() && (good < FEWEST || sizes.len() < 12.min(good / 5)) {
             return Err(format!("{} sizes for {good} types", sizes.len()));
         }
 
@@ -747,8 +836,8 @@ impl<'h, 'b> Finder<'h, 'b> {
 
         let records: Vec<u64> = types.values().flat_map(|m| m.keys().copied()).collect();
         let sizes: HashMap<&str, u32> = types.keys().copied().collect();
-        let kind = self.kind(&records, &sizes, by_size - by_name);
-        if let Some((at, to_name)) = kind {
+        let kind = by_size.and_then(|by| self.kind(&records, &sizes, by - by_name));
+        if let (Some((at, to_name)), Some(by_size)) = (kind, by_size) {
             let to_size = to_name + by_size - by_name;
             for (record, member) in types.values_mut().flatten() {
                 let Some(kind) = self.held().word(plus(*record, at)) else {
@@ -767,7 +856,7 @@ impl<'h, 'b> Finder<'h, 'b> {
             place: shape.1,
             length: format!("{how:?}"),
             type_name: by_name,
-            type_size: by_size,
+            type_size: by_size.unwrap_or(0),
             kind,
         };
         Ok(Found {
@@ -822,9 +911,11 @@ impl<'h, 'b> Finder<'h, 'b> {
         let owners = self.owners(&shapes, &ways);
         tell("owners of the lists found".into());
         let labels = in_parallel(shapes.len(), |s| {
-            let long = owners[s].iter().filter(|o| o.len > 1);
+            let how = ways[s].map_or(Length::End, |w| w.1);
+            let least = if how == Length::Empty { CLEAR } else { 2 };
+            let long = owners[s].iter().filter(|o| o.len >= least);
             let at: Vec<u64> = long.map(|o| o.at).collect();
-            let (by, names) = self.label(&at);
+            let (by, names) = self.label(&at, near(how));
             (by, names, at.len())
         });
         let empty: &[Owner] = &[];

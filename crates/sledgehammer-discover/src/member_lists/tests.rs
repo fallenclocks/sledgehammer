@@ -147,10 +147,20 @@ fn read(found: &[Found]) -> Places {
         .collect()
 }
 
+/// Some types get members with names of one letter, as places in a world have.
+fn with_letters(mut truth: Vec<Truth>) -> Vec<Truth> {
+    for of in truth.iter_mut().step_by(5) {
+        for (member, letter) in of.members.iter_mut().zip(["x", "y", "z"]) {
+            member.0 = letter.into();
+        }
+    }
+    truth
+}
+
 #[test]
 fn rows_with_their_names_as_text_are_found() {
     let mut memory = Memory::new();
-    let truth = memory.truth();
+    let truth = with_letters(memory.truth());
     for t in &truth {
         let rows = memory.room(t.members.len() * 40);
         for (i, (name, place, _)) in t.members.iter().enumerate() {
@@ -176,7 +186,7 @@ fn rows_with_their_names_as_text_are_found() {
 #[test]
 fn records_behind_pointers_are_found() {
     let mut memory = Memory::new();
-    let truth = memory.truth();
+    let truth = with_letters(memory.truth());
     for t in &truth {
         let list = memory.room(t.members.len() * 8 + 16);
         for (i, (name, place, _)) in t.members.iter().enumerate() {
@@ -307,7 +317,7 @@ fn hashed_names_and_places_in_functions_are_found() {
 fn other_lists_are_left_alone() {
     // Names with numbers that are no places, and types whose size is the length of the name.
     let mut memory = Memory::new();
-    let truth = memory.truth();
+    let truth = with_letters(memory.truth());
     for t in &truth {
         let rows = memory.room(t.members.len() * 24);
         for (i, (name, _, _)) in t.members.iter().enumerate() {
@@ -411,6 +421,10 @@ fn plain_truth(m: &mut Memory) -> Vec<Truth> {
                 member.0 = format!("Common{}", used + i);
             }
         }
+        // A few lists do not keep the order of the places.
+        if used == 4 {
+            of.members.reverse();
+        }
     }
     truth
 }
@@ -456,4 +470,27 @@ fn names_that_are_only_hashes_are_found_by_everything_else() {
         let extra = seen.iter().find(|(k, v)| wanted.get(*k) != Some(*v));
         assert_eq!((missing, extra), (None, None));
     }
+}
+
+#[test]
+fn lists_that_end_with_an_empty_entry_are_found() {
+    let mut memory = Memory::new();
+    let truth = with_letters(memory.truth());
+    for t in &truth {
+        let rows = memory.room((t.members.len() + 1) * 32);
+        for (i, (name, place, _)) in t.members.iter().enumerate() {
+            let row = rows + i as u64 * 32;
+            let name = memory.text(name);
+            memory.put(row, name);
+            memory.put_half(row + 16, *place);
+        }
+        let owner = memory.room(64);
+        let name = memory.text(&t.name);
+        memory.put(owner + 8, name);
+        memory.put(owner + 40, rows);
+    }
+    let found = memory.find(None);
+    assert_eq!(found.len(), 1, "one way to read them");
+    let without_size = truth.into_iter().map(|t| Truth { size: 0, ..t });
+    same(&read(&found), &wanted(&without_size.collect::<Vec<_>>()));
 }

@@ -37,7 +37,7 @@ pub struct Layout {
     pub length: String,
     /// Where the type's name stands, from the pointer that leads to the list.
     pub type_name: i64,
-    /// Where its size stands, from there.
+    /// Where its size stands, from there; 0 when nothing tells it.
     pub type_size: i64,
     /// Where a record points to the kind of its value, and where the kind has its name.
     pub kind: Option<(i64, i64)>,
