@@ -146,7 +146,7 @@ What was found then leads to more (`led` in the file): when a person in both ver
 }
 ```
 
-`living-world ids map.json names.json game.exe --out ids.json` finds the functions that surely use each value and makes IDs with up to three signatures, each in another function. A value without such code gets an ID too, with its offset and no signature. FableExt then knows it in the listed versions of the game only, and says on others that it is missing, so a mod never writes to the wrong place. FableExt takes the IDs with `fablex addrlib merge`. After an update, `carry` with `--names names.json --names-out names-new.json` moves the names. What was not found surely gets `"check": true` and no ID until you have looked at it and taken that out.
+`living-world ids map.json names.json game.exe --out ids.json` finds the functions that surely use each value and makes IDs with up to three signatures, each in another function. A value without such code gets an ID too, with its offset and no signature. FableExt then knows it in the listed versions of the game only, and says on others that it is missing, so no mod uses an old offset there. FableExt takes the IDs with `fablex addrlib merge`. After an update, `carry` with `--names names.json --names-out names-new.json` moves the names. What was not found surely gets `"check": true` and no ID until you have looked at it and taken that out.
 
 Signatures need a kind with a table, an unpacked program file, and code that surely belongs to the class. On a new version a signature can work before anyone has made a new map. An offset alone needs the map and `carry` first.
 
