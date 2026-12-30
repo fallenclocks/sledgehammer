@@ -208,7 +208,7 @@ fn has_fixed_position(kind: &KindSeen) -> bool {
 
 /// Three decimals in a row that differ from member to member and are more than a direction
 /// or a color, or two whole numbers in one word.
-fn has_position(kind: &KindSeen) -> bool {
+pub(crate) fn has_position(kind: &KindSeen) -> bool {
     // In a young world many things still stand together.
     let spread_out = |f: &Field| f.distinct >= 8 && differs(kind, f, 0.12);
     let far = |f: &Field| f.range.is_some_and(|(low, high)| high - low > 10.0);

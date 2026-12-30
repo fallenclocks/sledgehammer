@@ -40,7 +40,7 @@ mod types;
 pub mod values;
 pub mod watch;
 pub mod ways;
-mod world;
+pub(crate) mod world;
 
 pub use kinds::Kinds;
 pub use memory::Moment;

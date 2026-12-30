@@ -156,6 +156,7 @@ fn help(step: &str) -> &'static str {
             "Usual. The list in the running game's memory, which comes later, often has more"
         }
         NAMES_IN_PROGRAM => "Usual. Most games only make the list when they start",
+        "class-names" => "Usual for a program that was built without them",
         "own-names" => "Usual. Functions then come from `goals`, see the skill",
         TYPES_IN_MEMORY => "Usual. The list in the data is enough when that step found one",
         NAMES_IN_DATA => {

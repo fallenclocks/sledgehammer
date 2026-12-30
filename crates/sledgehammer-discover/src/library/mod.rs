@@ -20,6 +20,7 @@ pub mod ids;
 pub mod join;
 pub mod numbers;
 pub mod state;
+pub mod systems;
 #[cfg(test)]
 mod tests;
 pub mod traces;
@@ -46,6 +47,22 @@ pub struct Wanted {
     /// Functions, by the ID they get.
     #[serde(default)]
     pub functions: BTreeMap<String, Function>,
+    /// Systems that the framework expects, such as `relationships`. The command names the
+    /// systems of a game by itself. This only says which of them to tell about when they are
+    /// missing, and adds words to look for.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub systems: BTreeMap<String, Expected>,
+}
+
+/// A system that a framework expects.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Expected {
+    /// What it is.
+    pub about: String,
+    /// Words of the game's names that speak of it, besides those that this tool knows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<String>,
 }
 
 /// How much depends on it.

@@ -1,0 +1,509 @@
+{
+  "schema": "sledgehammer.systems-vocabulary/1",
+  "shown": [
+    "gui", "ui", "hud", "widget", "window", "menu", "button", "panel", "screen", "view", "dialog",
+    "tooltip", "icon", "layout", "label", "textbox", "listbox", "popup", "scrollbar", "tab",
+    "checkbox", "cursor", "font", "wnd", "page", "overlay", "interface"
+  ],
+  "machinery": [
+    "render", "renderer", "rendering", "shader", "texture", "vertex", "mesh", "material",
+    "buffer", "audio", "sound", "music", "socket", "packet", "network", "net", "mutex", "thread",
+    "parser", "xml", "json", "yaml", "lua", "opengl", "gl", "vulkan", "d3d", "directx",
+    "framebuffer", "sampler", "codec", "http", "url", "allocator", "stream", "serializer",
+    "config", "option", "options", "file", "filesystem", "archive", "debug", "debugger", "logging",
+    "logger", "test", "plugin", "shadow", "light", "lighting", "camera", "particle", "bone",
+    "skeletal", "ragdoll", "rigidbody", "collision", "collider", "pixel", "image", "sprite",
+    "bitmap", "compiler", "bytecode", "editor", "telemetry", "profiler", "localization", "async",
+    "callback", "iterator", "server", "client", "video", "anim", "animation", "animator",
+    "compute", "gpu", "cpu", "cache", "hash", "string", "vector", "matrix", "quaternion",
+    "database", "sql", "crash", "exporter", "importer", "vk", "vma", "bt", "jpeg", "png", "zlib",
+    "zip", "vorbis", "ogg", "opus", "theora", "mbedtls", "openssl", "ssl", "curl", "irr", "ffx",
+    "nv", "nvidia", "amd", "dx", "dxgi", "dxc", "px", "physx", "hk", "havok", "ak", "wwise",
+    "fmod", "imgui", "rapidjson", "protobuf", "grpc", "std", "stl", "fmt", "spdlog", "boost",
+    "absl", "folly", "eastl", "freetype", "harfbuzz", "hb", "sqlite", "lex", "bison", "yy", "icu",
+    "utf", "crt", "pthread", "lconv", "tar", "egl", "glx", "sdl", "sfml", "openal", "al",
+    "ffmpeg", "av"
+  ],
+  "other": [
+    "attack surface", "buffer pool", "camera shake", "class name", "combo item", "credits entry",
+    "credits screen", "credits section", "critical section", "currency symbol", "date time",
+    "dead code", "dead lock", "dead zone", "deadlock", "death test", "detail level",
+    "device family", "dialog box", "factory", "fire wall", "firewall", "font family",
+    "gold standard", "hash table", "home dir", "home directory", "item list", "level of detail",
+    "life cycle", "life time", "lifetime", "list item", "load level", "log level", "magic id",
+    "magic number", "magic value", "menu item", "message box", "mip level", "motor strength",
+    "object factory", "party name", "plot area", "plot data", "plot style", "queue family",
+    "queue item", "race condition", "shield volume", "signal strength", "string factory",
+    "tab item", "third party", "thread pool", "thunderbolt", "time out", "time stamp", "timeout",
+    "timestamp", "trade mark", "tree item", "up time", "vendor id", "vendor info", "vendor name",
+    "work item", "work items"
+  ],
+  "systems": [
+    {
+      "id": "health",
+      "name": "Health",
+      "about": "How much somebody can take, and healing",
+      "words": [
+        "health", "hp", "hit points", "hitpoints", "heal", "healing", "vitality", "max health",
+        "regenerate health"
+      ],
+      "weak": ["life", "wound", "injury", "regen"],
+      "texts": ["bandage", "healing potion", "first aid"]
+    },
+    {
+      "id": "energy",
+      "name": "Mana and stamina",
+      "about": "What spells and effort use up",
+      "words": ["mana", "magicka", "stamina", "fatigue", "willpower", "will power", "energy level"],
+      "weak": ["energy", "mp", "breath"],
+      "texts": ["mana potion", "stamina potion"]
+    },
+    {
+      "id": "money",
+      "name": "Money",
+      "about": "What the player pays with",
+      "words": [
+        "gold", "money", "coins", "currency", "wallet", "cash", "funds", "income", "payment"
+      ],
+      "weak": ["purse", "bank account", "account", "cost", "credits"],
+      "texts": ["gold", "coins"]
+    },
+    {
+      "id": "experience",
+      "name": "Experience and levels",
+      "about": "How somebody grows",
+      "words": [
+        "experience", "xp", "exp points", "level up", "levelup", "character level",
+        "experience points", "player level"
+      ],
+      "weak": ["exp", "progression"]
+    },
+    {
+      "id": "skills",
+      "name": "Skills and abilities",
+      "about": "What somebody can learn, and the points for it",
+      "words": [
+        "skill", "skill point", "skill points", "skill tree", "skillpoints", "perk", "talent",
+        "ability", "abilities", "ability points", "feat", "proficiency"
+      ],
+      "weak": ["unlock", "training", "mutation"],
+      "texts": ["archery", "lockpicking", "swordsmanship"]
+    },
+    {
+      "id": "stats",
+      "name": "Attributes",
+      "about": "Numbers such as strength that describe somebody",
+      "words": [
+        "dexterity", "charisma", "agility", "primary stat", "character stats", "player stats",
+        "attribute points", "base stats", "stat modifier"
+      ],
+      "weak": [
+        "attribute", "stats", "stat", "constitution", "intelligence", "luck", "wisdom", "strength"
+      ],
+      "texts": ["strength", "agility", "intelligence", "charisma", "endurance"]
+    },
+    {
+      "id": "magic",
+      "name": "Magic",
+      "about": "Spells and enchantments",
+      "words": [
+        "spell", "spells", "magic", "enchant", "enchantment", "spellbook", "wizard", "cast spell",
+        "rune"
+      ],
+      "weak": ["cast", "ritual", "mage"],
+      "texts": ["fireball", "lightning", "heal", "summon", "frost"]
+    },
+    {
+      "id": "combat",
+      "name": "Combat and weapons",
+      "about": "Weapons, armour, attacks and damage",
+      "words": [
+        "weapon", "damage", "attack", "melee", "armor", "armour", "combat", "ammo", "projectile",
+        "parry", "block chance", "critical hit", "shield"
+      ],
+      "weak": ["hit", "strike", "fight", "battle", "explosion", "missile", "turret"],
+      "texts": [
+        "sword", "axe", "bow", "mace", "dagger", "pistol", "rifle", "helmet", "shield", "arrow"
+      ]
+    },
+    {
+      "id": "effects",
+      "name": "Status effects",
+      "about": "What helps or harms for a while, such as poison",
+      "words": [
+        "status effect", "buff", "debuff", "poison", "status effects", "poisoned", "stunned",
+        "active effect", "curse", "disease"
+      ],
+      "weak": ["effect", "resistance", "immunity"],
+      "texts": ["poison", "burning", "frozen", "stunned"]
+    },
+    {
+      "id": "inventory",
+      "name": "Items and inventory",
+      "about": "What somebody carries and wears",
+      "words": [
+        "inventory", "item", "items", "equipment", "backpack", "loot", "item stack", "equip",
+        "item slot", "lootable"
+      ],
+      "weak": ["container", "chest", "bag", "pickup", "stash", "cargo"],
+      "texts": ["ring", "amulet", "potion", "scroll", "key", "boots", "gloves"]
+    },
+    {
+      "id": "crafting",
+      "name": "Crafting and upgrades",
+      "about": "Making and improving things",
+      "words": [
+        "craft", "crafting", "recipe", "recipes", "ingredient", "blacksmithing", "alchemy",
+        "forge", "item upgrade", "weapon upgrade"
+      ],
+      "weak": ["upgrade", "repair", "brew", "material cost"],
+      "texts": ["iron ore", "leather", "ingot"]
+    },
+    {
+      "id": "shops",
+      "name": "Shops and trade",
+      "about": "Who sells what, and prices",
+      "words": [
+        "shop", "shops", "merchant", "vendor", "trader", "barter", "price", "prices", "haggle",
+        "trade route", "shopkeeper", "market price", "outfitter"
+      ],
+      "weak": ["trade", "store", "market", "buy", "sell", "sale", "stock", "purchase"],
+      "texts": ["general store", "tavern", "market"]
+    },
+    {
+      "id": "housing",
+      "name": "Homes and property",
+      "about": "Houses and other property, who owns or rents them",
+      "words": [
+        "house", "houses", "rent", "tenant", "landlord", "property owner", "real estate", "evict",
+        "home owner", "player home", "furniture", "housing", "household", "dwelling"
+      ],
+      "weak": ["home", "property", "ownership", "building", "bedroom", "bed"],
+      "texts": ["cottage", "mansion", "house"]
+    },
+    {
+      "id": "jobs",
+      "name": "Jobs and businesses",
+      "about": "Work, wages and staff",
+      "words": [
+        "occupation", "wage", "wages", "salary", "employee", "employer", "hire", "workplace",
+        "profession", "business", "npc job", "career", "employment"
+      ],
+      "weak": ["job", "staff", "worker", "workforce"],
+      "texts": [
+        "blacksmith", "farmer", "guard", "baker", "merchant", "miner", "innkeeper", "carpenter",
+        "priest"
+      ]
+    },
+    {
+      "id": "relationships",
+      "name": "Relationships and romance",
+      "about": "Who likes, loves or is married to whom",
+      "words": [
+        "relationship", "relationships", "friendship", "romance", "romantic", "marriage",
+        "married", "marry", "spouse", "wedding", "divorce", "lover", "flirt", "affection",
+        "courtship", "girlfriend", "boyfriend", "husband", "wife"
+      ],
+      "weak": ["friend", "relation", "relations", "partner", "date", "gift"]
+    },
+    {
+      "id": "family",
+      "name": "Families and children",
+      "about": "Parents, children and relatives",
+      "words": [
+        "pregnancy", "pregnant", "offspring", "family tree", "childbirth", "kinship",
+        "npc family", "adopt child", "ancestor"
+      ],
+      "weak": ["family", "baby", "birth", "relative", "sibling"],
+      "texts": ["mother", "father", "daughter", "son"]
+    },
+    {
+      "id": "reputation",
+      "name": "Reputation and opinions",
+      "about": "What people think of somebody",
+      "words": [
+        "reputation", "opinion", "disposition", "renown", "fame", "infamy", "karma", "morality",
+        "notoriety", "attitude", "popularity", "approval", "piety", "good evil"
+      ],
+      "weak": ["honor", "honour", "standing", "alignment", "respect", "trust"]
+    },
+    {
+      "id": "factions",
+      "name": "Factions and groups",
+      "about": "Groups that people belong to, and how they get along",
+      "words": [
+        "faction", "factions", "guild", "allegiance", "clan", "tribe", "faction rank",
+        "diplomatic", "hostility", "civilization"
+      ],
+      "weak": ["rank", "team", "government", "empire", "nation", "race", "enemy team"],
+      "texts": ["guild", "clan", "brotherhood"]
+    },
+    {
+      "id": "crime",
+      "name": "Crime and guards",
+      "about": "What is forbidden, who saw it and what follows",
+      "words": [
+        "crime", "crimes", "bounty", "witness", "arrest", "jail", "prison", "theft", "stolen",
+        "trespass", "police", "wanted level", "criminal", "pickpocket", "illegal", "contraband"
+      ],
+      "weak": ["steal", "guard", "fine", "law"],
+      "texts": ["guard", "bandit", "thief"]
+    },
+    {
+      "id": "residents",
+      "name": "People of the world",
+      "about": "Everyone who lives in the world",
+      "words": [
+        "npc", "npcs", "resident", "residents", "villager", "citizen", "population", "townsfolk",
+        "inhabitant", "pedestrian", "civilian", "passenger"
+      ],
+      "weak": ["crowd", "person", "people", "human", "actor"]
+    },
+    {
+      "id": "routines",
+      "name": "Daily routines",
+      "about": "Who does what at which hour",
+      "words": [
+        "npc schedule", "daily routine", "sleep schedule", "daily schedule", "npc routine",
+        "work hours", "bed time", "wake up time"
+      ],
+      "weak": ["routine", "schedule", "sleep", "wake"]
+    },
+    {
+      "id": "ai",
+      "name": "Behaviour of characters",
+      "about": "How characters decide what to do",
+      "words": [
+        "behavior tree", "behaviour tree", "ai package", "aggro", "combat ai", "ai state",
+        "perception", "ai behavior", "ai behaviour", "npc ai", "ai player", "ai sequence",
+        "ai target"
+      ],
+      "weak": ["ai", "behavior", "behaviour", "awareness", "goal", "pathfinding"]
+    },
+    {
+      "id": "quests",
+      "name": "Quests",
+      "about": "Tasks, their stages and rewards",
+      "words": [
+        "quest", "quests", "mission", "missions", "objective", "objectives", "quest stage",
+        "side quest", "quest reward", "campaign"
+      ],
+      "weak": ["journal", "task", "reward", "scenario", "bounty hunt"]
+    },
+    {
+      "id": "dialogue",
+      "name": "Dialogue",
+      "about": "Who says what, and the choices",
+      "words": [
+        "dialogue", "dialogues", "conversation", "npc dialog", "npc talk", "greeting",
+        "voice line", "bark", "subtitle", "dialog choice", "talk topic"
+      ],
+      "weak": ["topic", "speech", "talk", "phrase", "say"]
+    },
+    {
+      "id": "story",
+      "name": "Story and lasting choices",
+      "about": "What the world remembers of the story",
+      "words": [
+        "story", "world state", "world flag", "story flag", "narrative", "story choice",
+        "cutscene", "chapter", "global fact"
+      ],
+      "weak": ["fact", "consequence", "decision", "sequence", "plot"]
+    },
+    {
+      "id": "places",
+      "name": "Places and settlements",
+      "about": "Towns, regions and other places",
+      "words": [
+        "settlement", "settlements", "town", "village", "city", "dungeon", "region name",
+        "points of interest", "world map", "landmark", "province", "colony", "biome", "overworld"
+      ],
+      "weak": ["region", "location", "area", "planet", "zone", "room", "cell", "terrain", "level"],
+      "texts": ["village", "castle", "cave", "forest", "temple", "mine", "farm", "bridge"]
+    },
+    {
+      "id": "time",
+      "name": "Time of day",
+      "about": "The clock and the calendar",
+      "words": [
+        "time of day", "calendar", "day night", "game time", "game hour", "world time",
+        "day cycle", "game clock", "sunrise", "sunset", "moon phase", "game date"
+      ],
+      "weak": ["clock", "hour", "day", "month", "date"]
+    },
+    {
+      "id": "weather",
+      "name": "Weather",
+      "about": "Rain, storms and seasons",
+      "words": [
+        "weather", "rain", "rainfall", "thunder", "snowfall", "snow", "climate", "blizzard",
+        "season", "wetness"
+      ],
+      "weak": ["storm", "wind", "cloud", "fog", "temperature"]
+    },
+    {
+      "id": "travel",
+      "name": "Travel and map markers",
+      "about": "Fast travel and what the map shows",
+      "words": [
+        "fast travel", "waypoint", "map marker", "minimap", "teleport", "discovered location",
+        "travel point", "quest marker", "hyperspace", "teleporter", "portal"
+      ],
+      "weak": ["travel", "marker", "route", "destination", "discovery"]
+    },
+    {
+      "id": "vehicles",
+      "name": "Mounts and vehicles",
+      "about": "What somebody rides or drives",
+      "words": [
+        "vehicle", "vehicles", "mount point", "horse", "spaceship", "rider", "cart", "wagon",
+        "aircraft", "locomotive", "starship", "mounted", "fleet"
+      ],
+      "weak": ["mount", "ship", "boat", "car", "train", "truck", "wheel", "ufo", "driver"],
+      "texts": ["horse", "wagon", "boat"]
+    },
+    {
+      "id": "companions",
+      "name": "Companions and pets",
+      "about": "Who follows the player",
+      "words": [
+        "companion", "companions", "follower", "party member", "pet", "pets", "henchman",
+        "party leader", "squad", "escort", "familiar", "party members"
+      ],
+      "weak": ["party", "ally", "crew", "dog", "summoned"]
+    },
+    {
+      "id": "monsters",
+      "name": "Creatures and enemies",
+      "about": "What fights the player, and where it appears",
+      "words": [
+        "monster", "monsters", "creature", "creatures", "boss", "enemy", "enemies", "spawn point",
+        "spawner", "enemy type", "bestiary", "wildlife", "animal", "animals"
+      ],
+      "weak": ["spawn", "beast", "critter", "mob"],
+      "texts": ["wolf", "troll", "goblin", "bandit", "skeleton", "dragon", "rat", "spider", "bear"]
+    },
+    {
+      "id": "appearance",
+      "name": "Looks and clothes",
+      "about": "Faces, hair, clothes and tattoos",
+      "words": [
+        "hairstyle", "tattoo", "clothing", "clothes", "outfit", "wardrobe", "makeup",
+        "hair color", "hair style", "character customization", "beard", "costume", "body morph",
+        "haircut"
+      ],
+      "weak": ["hair", "skin tone", "dye", "body part", "face"],
+      "texts": ["hat", "shirt", "trousers", "dress"]
+    },
+    {
+      "id": "emotes",
+      "name": "Gestures and expressions",
+      "about": "What somebody does to be seen",
+      "words": ["emote", "emotes", "gesture", "emotion", "facial expression", "taunt"],
+      "weak": ["mood", "happiness", "morale"]
+    },
+    {
+      "id": "stealth",
+      "name": "Stealth",
+      "about": "Hiding and being seen",
+      "words": [
+        "stealth", "sneak", "sneaking", "detection level", "noise level", "invisible", "cloak",
+        "visibility range", "stealthy"
+      ],
+      "weak": ["noise", "detection", "hide", "crouch"]
+    },
+    {
+      "id": "death",
+      "name": "Death and return",
+      "about": "Who dies, and what follows",
+      "words": [
+        "death", "respawn", "corpse", "resurrect", "resurrection", "revive", "is dead",
+        "game over", "permadeath"
+      ],
+      "weak": ["dead", "die", "kill", "ghost"]
+    },
+    {
+      "id": "food",
+      "name": "Food and needs",
+      "about": "Hunger, sleep and other needs",
+      "words": ["hunger", "food", "thirst", "nutrition", "starvation", "cooking", "meal", "hungry"],
+      "weak": ["eat", "drink", "cook"],
+      "texts": ["bread", "meat", "apple", "ale", "cheese", "fish"]
+    },
+    {
+      "id": "movement",
+      "name": "Movement",
+      "about": "Walking, jumping, climbing and swimming",
+      "words": [
+        "jump height", "movement speed", "walk speed", "run speed", "climbing", "swimming",
+        "movement cost", "sprint", "movement points", "locomotion", "parkour", "movement type",
+        "flying"
+      ],
+      "weak": ["jump", "climb", "swim", "movement", "speed", "encumbrance", "velocity"]
+    },
+    {
+      "id": "minigames",
+      "name": "Small games",
+      "about": "Games inside the game",
+      "words": [
+        "minigame", "mini game", "lockpick", "lockpicking", "fishing", "gambling", "card game",
+        "dice game", "puzzle", "arcade", "soccer"
+      ],
+      "weak": ["lock", "dice"]
+    },
+    {
+      "id": "production",
+      "name": "Buildings and production",
+      "about": "What is built and what it makes",
+      "words": [
+        "production", "harvest", "construction site", "build queue", "farm", "farming",
+        "industry", "warehouse", "production line", "economy", "ware"
+      ],
+      "weak": ["resource", "resources", "construction", "worker", "supply", "output", "mining"],
+      "texts": ["mill", "sawmill", "quarry", "wheat", "lumber"]
+    },
+    {
+      "id": "research",
+      "name": "Research",
+      "about": "What can be invented",
+      "words": ["research", "technology", "tech tree", "tech level", "invention", "technologies"],
+      "weak": ["tech", "discover", "science"]
+    },
+    {
+      "id": "diplomacy",
+      "name": "Diplomacy and war",
+      "about": "How peoples deal with each other",
+      "words": [
+        "diplomacy", "treaty", "alliance", "peace treaty", "declare war", "war declaration",
+        "truce", "embargo"
+      ],
+      "weak": ["war", "peace", "allied", "vote"]
+    },
+    {
+      "id": "difficulty",
+      "name": "Difficulty",
+      "about": "How hard the game is",
+      "words": [
+        "difficulty", "difficulty level", "hardcore mode", "difficulty setting", "challenge level"
+      ],
+      "weak": ["challenge", "handicap"]
+    },
+    {
+      "id": "achievements",
+      "name": "Achievements",
+      "about": "What the player is praised for",
+      "words": ["achievement", "achievements", "trophy", "leaderboard", "highscore", "high score"],
+      "weak": ["badge", "unlocked"]
+    },
+    {
+      "id": "saves",
+      "name": "Saved games",
+      "about": "Saving and loading",
+      "words": [
+        "save game", "savegame", "saved game", "load game", "autosave", "quick save", "save slot",
+        "checkpoint", "quicksave", "save file", "saveload", "save load"
+      ],
+      "weak": ["save"]
+    }
+  ]
+}

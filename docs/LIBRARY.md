@@ -32,6 +32,7 @@ Then do what the last lines say, and run it again:
 | `--shown <id>=<number>` | What the game's screen shows for this ID right now (repeatable): a number, an amount such as `41.25` or a time such as `12:16` |
 | `--walks <thing>`, `--stands <thing>` | Somebody lets this thing walk straight ahead, or stand still, right now (only for a thing that is `one`) |
 | `--played <learned.json>` | Take in where [a session of normal play](PLAY.md) found the numbers (repeatable) |
+| `--accept <system>` | Take the values of [a system that it found](SYSTEMS.md#from-a-system-to-the-table) into the table, or `all` that are at least likely (repeatable) |
 | `--forget <id>` | Drop the numbers that were shown for this ID, or the walks of this thing, when one of them was wrong (repeatable) |
 | `--exe`, `--pid`, `--pack` | Which program, process and [engine pack](../packs/README.md), when the choice is not clear |
 | `--copy <how>` | How to read the running game, as for [`living-world`](LIVING-WORLD.md#use-it) |
@@ -54,8 +55,9 @@ Everything it writes stays on your PC. `candidates.md` holds names from the game
 2. **The names.** At the main menu it reads the game's own list of classes and members, [from its data alone](GAME-TYPES.md#from-the-games-data-alone) and then with its code. A game with scrambled code only gets the first.
 3. **The world.** With a save loaded, it [maps the world](LIVING-WORLD.md): the kinds of things, what each value does, who belongs to whom, and the [way from the program to each of them](LIVING-WORLD.md#ways-from-the-program).
 4. **The candidates.** It joins the names with the map. A kind of thing without a class name gets one when its size and places fit one of the game's types clearly better than any other. The page says so, because that is a guess. For each wanted entry it lists what it could be, best first, and why.
-5. **The table.** Your answers become IDs: a global for each way, a field for each step and value, a signature where the program's code surely uses the place, and the recipes that say how to read it.
-6. **The proof.** A number from the screen has to stand at the place that the table says. After a restart, the way has to lead there again.
+5. **The systems.** It names [the systems that the game has](SYSTEMS.md), such as money or relationships, without being asked for any, and says how sure it is.
+6. **The table.** Your answers become IDs: a global for each way, a field for each step and value, a signature where the program's code surely uses the place, and the recipes that say how to read it.
+7. **The proof.** A number from the screen has to stand at the place that the table says. After a restart, the way has to lead there again.
 
 ## When a step finds nothing
 

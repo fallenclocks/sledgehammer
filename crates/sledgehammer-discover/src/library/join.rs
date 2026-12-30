@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::numbers::Numbers;
 use super::traces::Walk;
 use super::{fits, words_of, Answers, Need, Wanted};
-use crate::frozen_types::{FieldSeen, FrozenTypes, TypeSeen};
+use crate::frozen_types::{FieldSeen, FrozenTypes, TypeSeen, ValuesSeen};
 use crate::living::map::{KindSeen, Map};
 use crate::living::names::ValueType;
 use crate::living::values::{Field, Role};
@@ -144,6 +144,10 @@ pub struct Known {
     pub map: Option<Map>,
     /// Functions with a name.
     pub functions: Vec<NamedFunction>,
+    /// Lists of choices, such as the stages of a quest.
+    pub choices: Vec<ValuesSeen>,
+    /// Names of classes that nothing more is known of.
+    pub class_names: Vec<String>,
     /// For kinds that the program gives no name: the type of the game's list whose places fit,
     /// when only one does.
     shapes: HashMap<usize, usize>,
@@ -190,6 +194,7 @@ impl Known {
             ..Self::default()
         };
         for report in reports {
+            known.choices.extend(report.values);
             for f in report.functions {
                 known.functions.push(NamedFunction {
                     name: f.name,
