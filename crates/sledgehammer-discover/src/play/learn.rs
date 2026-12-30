@@ -45,6 +45,12 @@ const LATE: f64 = 0.3;
 const PAST: [f64; 2] = [0.25, 0.25];
 /// Places that do this much worse than the best one still count as fitting.
 const NEAR: f64 = 0.5;
+/// What speaks against hundredths when the screen never showed any.
+const HUNDREDTHS: f64 = 1.0;
+/// The most that may speak against a way, for each number, when it is said to be proven.
+const PROVEN: f64 = 0.3;
+/// Members of things that are kept for the next start of the game to tell apart.
+const NEXT: usize = 2000;
 /// So much rarer than the places that are tried has to be a number that is seen again, if it is
 /// the only one.
 const RARER: f64 = 20.0;
@@ -161,6 +167,9 @@ pub struct Member {
     pub example: (f64, f64),
     /// Address of the thing in that example, in this start of the game.
     pub at: u64,
+    /// How much spoke for it in an earlier start of the game. It is part of the score.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier: Option<f32>,
 }
 
 /// A single place that went along.
@@ -390,8 +399,8 @@ struct Left {
 struct Score {
     /// Which notes it does not fit.
     wrong: Vec<u32>,
-    /// How many notes it only went past.
-    passed: usize,
+    /// Which notes it only went past.
+    passed: Vec<u32>,
     /// What speaks against it. Nothing for a place that had each number when it was shown.
     against: f64,
 }
@@ -460,6 +469,11 @@ impl Asked {
     /// How well a place fits. None when too much speaks against it.
     fn judge(&self, pair: &Pair<'_>, form: ValueType, divide: u32, odd: bool) -> Option<Score> {
         let mut out = Score::default();
+        if divide != 1
+            && !(self.told.iter()).any(|t| matches!(t.says, Says::Shown(Shown::Cents(_))))
+        {
+            out.against = HUNDREDTHS;
+        }
         let (mut met, mut missed) = (0, 0);
         for run in &self.runs {
             let (mut exact, mut wrong, mut past) = (0, 0, 0.0);
@@ -468,7 +482,7 @@ impl Asked {
                 match one.fits(pair, form, divide, odd) {
                     Fit::Exact => exact += 1,
                     Fit::Passed(far) => {
-                        out.passed += 1;
+                        out.passed.push(one.t_ms);
                         past += PAST[0] + PAST[1] * far;
                     }
                     Fit::No => {
@@ -494,7 +508,12 @@ impl Asked {
     /// Whether a place that fits proves something, when so many were tried: it had two different
     /// numbers, or one that is much rarer than that.
     fn proves(&self, tried: usize, score: &Score, divide: u32) -> bool {
-        let good = self.told.iter().filter(|t| !score.wrong.contains(&t.t_ms));
+        if score.against > PROVEN * self.runs.len() as f64 {
+            return false;
+        }
+        // To go past a number proves nothing.
+        let bad = |t: u32| score.wrong.contains(&t) || score.passed.contains(&t);
+        let good = self.told.iter().filter(|t| !bad(t.t_ms));
         let mut numbers: Vec<f64> = good.clone().filter_map(Told::number).collect();
         numbers.sort_by(f64::total_cmp);
         numbers.dedup();
@@ -794,7 +813,7 @@ pub fn learn(
                 .map(|l| l.0.score.wrong.clone())
                 .unwrap_or_default(),
             notes: notes.len(),
-            passed: left.first().map_or(0, |l| l.0.score.passed),
+            passed: left.first().map_or(0, |l| l.0.score.passed.len()),
             ..Value::default()
         };
         for shown in notes.iter().filter_map(|n| n.shows.as_ref()) {
@@ -820,7 +839,7 @@ pub fn learn(
         value.held = (still.iter()).any(|(s, score)| asked.proves(tried.len(), score, s.divide));
         value.fits_again = !still.is_empty() && !value.held;
         if let Some((_, score)) = still.first() {
-            value.passed = score.passed;
+            value.passed = score.passed.len();
             value.wrong.clone_from(&score.wrong);
             value.places = value.places.max(1);
         }
@@ -831,7 +850,20 @@ pub fn learn(
                 shown: value.shown.clone(),
                 places: left.iter().take(FEW).map(|l| l.0.here).collect(),
             };
-            trace.spots(&moment, session.base, sizes)
+            let mut spots = trace.spots(&moment, session.base, sizes);
+            // The shortest way to each place, the best place first. Then the next ways to them.
+            let best: HashMap<(u64, u32), usize> = (left.iter().take(FEW).enumerate())
+                .map(|(i, l)| ((l.0.here.at, l.0.here.divide), i))
+                .collect();
+            let mut ways = [0; FEW + 1];
+            spots.sort_by_cached_key(|s| {
+                let at = address(s, session.base, &word);
+                let place = at.and_then(|a| best.get(&(a, s.divide)));
+                let place = place.map_or(FEW, |i| *i);
+                ways[place] += 1;
+                (ways[place], place)
+            });
+            spots
         } else {
             Vec::new()
         };
@@ -846,8 +878,10 @@ pub fn learn(
             "the ways to what went along with \"{}\"",
             case.what
         ));
+        let before = known.and_then(|e| e.happened.iter().find(|h| h.what == case.what));
         out.happened.push(happened(
             case,
+            before,
             places,
             members,
             (&moment, &things),
@@ -1038,6 +1072,7 @@ fn look_at(left: &[Fitting], notes: &[&Note], session: &Session) -> Vec<u32> {
 
 fn happened(
     case: &Case<'_>,
+    before: Option<&Happened>,
     mut places: Vec<Going>,
     members: HashMap<(u64, u32), Along>,
     (moment, things): (&Moment<'_>, &Things),
@@ -1068,6 +1103,10 @@ fn happened(
                 .next()
         })
         .collect();
+    // The same member of the same sort of thing goes along in every start, chance does not.
+    let before: HashMap<(u64, u32), f32> = (before.iter().flat_map(|b| &b.members))
+        .map(|m| ((m.table, m.offset), m.score))
+        .collect();
     let mut found: Vec<Member> = members
         .into_iter()
         .filter_map(|((table, offset), along)| {
@@ -1076,8 +1115,12 @@ fn happened(
             if !sort_of(old, new).1 {
                 score -= 3.0;
             }
+            let table_at = table - session.base;
+            let earlier = before.get(&(table_at, offset)).copied();
+            score += f64::from(earlier.unwrap_or(0.0));
             Some(Member {
-                table: table - session.base,
+                earlier,
+                table: table_at,
                 offset,
                 along: along.count(),
                 other: along.other,
@@ -1089,9 +1132,10 @@ fn happened(
         })
         .collect();
     found.sort_by(|a, b| {
-        (b.score.total_cmp(&a.score)).then((a.table, a.offset).cmp(&(b.table, b.offset)))
+        // Far from its table, a member may belong to something else.
+        (b.score.total_cmp(&a.score)).then((a.offset, a.table).cmp(&(b.offset, b.table)))
     });
-    found.truncate(TOLD);
+    found.truncate(NEXT);
     Happened {
         what: case.what.into(),
         times: case.windows.len(),

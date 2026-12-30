@@ -226,6 +226,10 @@ fn normal_play_tells_where_the_gold_is_and_what_anger_changes() {
     assert!(gold.held);
     assert_eq!(gold.spots, found.values["player.gold"].spots);
     assert!(gold.numbers().best().is_some());
+    // What went along in both starts has the scores of both.
+    let (one, two) = (&found.happened[0].members[0], &again.happened[0].members[0]);
+    assert_eq!((one.table, one.offset), (two.table, two.offset));
+    assert!(two.earlier == Some(one.score) && two.score > 1.5 * one.score);
 }
 
 #[test]

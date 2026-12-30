@@ -358,6 +358,31 @@ fn happened(out: &mut String, one: &Happened, session: &Session, names: &HashMap
              | --- | --- | --- | --- | --- | --- | --- |\n",
         );
         out.push_str(&rows);
+        let twice = one
+            .members
+            .iter()
+            .filter(|m| m.score >= 3.0 && m.earlier.is_some());
+        let twice = twice.count();
+        if twice > 0 {
+            let _ = writeln!(
+                out,
+                "\n{twice} of them went along in an earlier start of the game too, and their score \
+                 is of both."
+            );
+        }
+        let best = one.members[0].score;
+        let alike = one
+            .members
+            .iter()
+            .filter(|m| m.score >= best - 0.01)
+            .count();
+        if alike > 12 {
+            let _ = writeln!(
+                out,
+                "\n{alike} members fit equally well, so none stands out yet. Note it each time that \
+                 it happens, and in another start of the game."
+            );
+        }
     }
     let _ = writeln!(
         out,
