@@ -136,6 +136,12 @@ impl Shooter {
         self.inner.lock().map_or(0, |i| i.count)
     }
 
+    /// The budget gap has been recorded. Further captures would be wasted.
+    #[cfg(windows)]
+    pub(crate) fn exhausted(&self) -> bool {
+        self.inner.lock().is_ok_and(|inner| inner.budget_noted)
+    }
+
     /// The folder the pictures and `visual.jsonl` are in.
     #[must_use]
     pub fn dir(&self) -> &Path {
@@ -164,7 +170,14 @@ impl Shooter {
             .inner
             .lock()
             .map_err(|_| "the screenshot state is poisoned".to_owned())?;
-        if inner.count >= self.room.0 || inner.bytes >= self.room.1 {
+        let jpeg = if inner.budget_noted || inner.count >= self.room.0 || inner.bytes >= self.room.1
+        {
+            None
+        } else {
+            let data = frame.to_jpeg(quality);
+            (data.len() as u64 <= self.room.1 - inner.bytes).then_some(data)
+        };
+        let Some(jpeg) = jpeg else {
             if !inner.budget_noted {
                 inner.budget_noted = true;
                 let now = self.now_ms();
@@ -180,8 +193,7 @@ impl Shooter {
                 self.room.0,
                 self.room.1 >> 20
             ));
-        }
-        let jpeg = frame.to_jpeg(quality);
+        };
         let file = format!(
             "{FRAMES_DIR}/{}-{:06}-{label}.jpg",
             self.session,
@@ -368,6 +380,18 @@ mod tests {
         assert!(visual.frames.is_empty());
         assert_eq!(visual.gaps.len(), 1);
         assert_eq!(visual.gaps[0].2, GapReason::Budget);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn last_picture_does_not_overrun_the_byte_limit() {
+        let dir = std::env::temp_dir().join(format!("sh-shots-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shooter = Shooter::new(dir.clone(), "s", Instant::now()).with_room((10, 10));
+        assert!(shooter.store(&frame(0), 10, "x", 85, false).is_err());
+        assert_eq!(shooter.count(), 0);
+        assert!(shooter.inner.lock().unwrap().budget_noted);
+        assert!(!dir.join(FRAMES_DIR).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

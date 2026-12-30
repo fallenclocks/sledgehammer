@@ -15,6 +15,75 @@ const HEAP: u64 = 0x2_0000_0000;
 /// Milliseconds between two looks.
 const EVERY: u32 = 1000;
 
+#[test]
+fn memory_cache_and_offload_replay_identical_pages_and_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut checkpoints = Vec::new();
+    let mut changes = Vec::new();
+    for disk in [false, true] {
+        let game = Game::new();
+        let page = PAGE as u64;
+        let images = [(BASE, BASE + 3 * page)];
+        let mut keeper = Keeper::default();
+        if disk {
+            keeper.offload_fixed(dir.path()).unwrap();
+        }
+        let mut observations = Vec::new();
+        for step in 0..=LEARNS + 3 {
+            let index = HEAP + 15 * page + 12;
+            if step == LEARNS {
+                game.put(index, &51_u32.to_le_bytes());
+                game.put(BASE + 2 * page, &21_u32.to_le_bytes());
+            }
+            if step == LEARNS + 1 {
+                game.put(index, &0_u32.to_le_bytes());
+            }
+            let (found, _) = keeper.look(
+                &game,
+                &images,
+                &Pace {
+                    now: &|| step * EVERY,
+                    over: Duration::ZERO,
+                    threads: 2,
+                    glance: None,
+                    stop: &|| false,
+                },
+            );
+            observations.extend(found);
+            // This chunk contains both a read-only page and a live page.
+            assert_eq!(keeper.word(BASE + page + 0x40), Some(BASE));
+            assert_eq!(keeper.word(BASE), None);
+            assert_eq!(keeper.word(HEAP), Some(0));
+            let (ram, scratch) = keeper.payload_bytes();
+            let live = u64::from(step >= LEARNS) + u64::from(step == LEARNS);
+            assert_eq!(ram, (live + u64::from(!disk)) * page);
+            assert_eq!(scratch, u64::from(disk) * page);
+            assert!(!keeper.offload_fallback());
+        }
+        assert!(keeper.offload_fixed(dir.path()).is_err());
+        assert_eq!(keeper.word(BASE + 2 * page - 4), Some(21_u64 << 32));
+        let file = dir.path().join(format!("checkpoint-{disk}"));
+        keeper.save(&file).unwrap();
+        keeper.save(&file).unwrap();
+        drop(keeper);
+        let saved = Saved::open(&file).unwrap();
+        for r in game.regions().iter().filter(|r| !r.executable) {
+            let mut expected = vec![0; r.len as usize];
+            let mut actual = expected.clone();
+            assert!(game.read(r.start, &mut expected));
+            assert!(saved.read(r.start, &mut actual));
+            assert_eq!(actual, expected);
+        }
+        assert!(!saved.read(BASE, &mut [0; 8]));
+        assert_eq!(observations.iter().map(|v| v.words.len()).sum::<usize>(), 3);
+        changes.push(observations);
+        checkpoints.push(std::fs::read(file).unwrap());
+    }
+    assert_eq!(checkpoints[0], checkpoints[1]);
+    assert_eq!(changes[0], changes[1]);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
 /// A program with a page each of code, tables and data, and a heap.
 struct Game {
     regions: Vec<Region>,

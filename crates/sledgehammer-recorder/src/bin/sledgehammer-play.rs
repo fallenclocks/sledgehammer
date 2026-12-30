@@ -13,11 +13,14 @@ Press the marker key when something happens that matters. Hold it to end the rec
 while the game's world is still loaded. It also ends with the game.
 
   --voice            Record the microphone too, so that you can say what you do
+  --screens-only     Keep pictures and marks without a memory copy (requires game.exe)
+  --offload          Cache read-only program data on this drive between checkpoints
   --key <F1..F24>    The marker key (default F8)
   --every <seconds>  From one look over the memory to the next (default 10)
   --quick <seconds>  From one glance to the next at the places where numbers changed lately
                      (default 1, 0 for none)
   --pictures <seconds>  From one picture to the next (default 3, 0 for none)
+  --picture-size <pixels>  Long side of pictures, 640 to 2560 (default 1280)
   --minutes <N>      End by itself (default 240)
   --save <minutes>   From one copy of the memory to the next (default 20)
   --threads <N>      Threads that read the memory (default 2)
@@ -55,13 +58,16 @@ fn run(args: &[String]) -> Result<(), String> {
     use sledgehammer_recorder::outside::{record, Options};
 
     let (mut name, mut pid, mut out) = (None, None, None);
+    let mut screens_only = false;
     let mut options = Options {
         pid: 0,
         folder: std::path::PathBuf::new(),
         voice: false,
+        offload: false,
         every: Duration::from_secs(10),
         quick: Some(Duration::from_secs(1)),
         pictures: Some(Duration::from_secs(3)),
+        picture_size: sledgehammer_recorder::shots::DEFAULT_MAX_SIDE,
         key: 0x77,
         longest: Duration::from_secs(240 * 60),
         save: Duration::from_secs(20 * 60),
@@ -87,6 +93,8 @@ fn run(args: &[String]) -> Result<(), String> {
             "--pid" => pid = Some(number(value()?, u32::MAX.into())? as u32),
             "--out" => out = Some(value()?.into()),
             "--voice" => options.voice = true,
+            "--offload" => options.offload = true,
+            "--screens-only" => screens_only = true,
             "--key" => {
                 let key = value()?.to_ascii_uppercase();
                 let n: Option<u32> = key.strip_prefix('F').and_then(|n| n.parse().ok());
@@ -99,6 +107,12 @@ fn run(args: &[String]) -> Result<(), String> {
             "--quick" => {
                 let seconds = number(value()?, 600)?;
                 options.quick = (seconds > 0).then(|| Duration::from_secs(seconds));
+            }
+            "--picture-size" => {
+                options.picture_size = number(value()?, 2560)? as u32;
+                if options.picture_size < 640 {
+                    return Err("--picture-size must be at least 640".into());
+                }
             }
             "--pictures" => {
                 let seconds = number(value()?, 600)?;
@@ -121,9 +135,9 @@ fn run(args: &[String]) -> Result<(), String> {
         }
     }
     options.folder = out.ok_or("it needs --out, a new folder")?;
-    options.pid = match (pid, name) {
+    options.pid = match (pid, name.as_deref()) {
         (Some(pid), None) => pid,
-        (None, Some(name)) => match sledgehammer_emu::process::find(&name)?.as_slice() {
+        (None, Some(name)) => match sledgehammer_emu::process::find(name)?.as_slice() {
             [one] => *one,
             [] => return Err(format!("{name} does not run")),
             many => return Err(format!("several run; pass one of {many:?} as --pid")),
@@ -131,8 +145,28 @@ fn run(args: &[String]) -> Result<(), String> {
         _ => return Err("it needs the name of the game's program or --pid".into()),
     };
     let stop = AtomicBool::new(false);
-    let done = record(&options, &stop, &|line| println!("{line}"))?;
+    let say = |line: &str| println!("{line}");
+    let done = if screens_only {
+        let name = name
+            .as_deref()
+            .ok_or("--screens-only needs the game name")?;
+        sledgehammer_recorder::outside::screens(&options, name, &say)?
+    } else {
+        record(&options, &stop, &say)?
+    };
     let s = &done.session;
+    let coverage = serde_json::json!({
+        "schema": "sledgehammer.capture/1",
+        "low_memory": done.low_memory,
+        "pictures": done.pictures,
+        "marks": done.marks,
+        "unavailable": done.unavailable,
+        "blank": done.blank,
+        "duplicates": done.duplicates,
+        "trouble": done.trouble,
+    });
+    std::fs::write(options.folder.join("capture.json"), coverage.to_string())
+        .map_err(|e| format!("saving the recording summary: {e}"))?;
     println!(
         "recorded {}:{:02}: {} looks, {} changes, {} pictures, {} marks",
         s.ms / 60_000,
@@ -153,6 +187,10 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     for line in &done.trouble {
         println!("{line}");
+    }
+    if screens_only {
+        println!("screen recording saved in {}", options.folder.display());
+        return Ok(());
     }
     println!(
         "next: sledgehammer-discover play \"{}\"",

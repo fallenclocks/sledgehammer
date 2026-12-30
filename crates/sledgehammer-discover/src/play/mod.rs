@@ -22,6 +22,7 @@ pub mod keeper;
 pub mod learn;
 pub mod lists;
 pub mod log;
+mod pages;
 #[cfg(test)]
 mod tests;
 mod together;

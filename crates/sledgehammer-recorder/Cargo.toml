@@ -25,6 +25,7 @@ sha2 = "0.11"
 jpeg-decoder = { version = "0.3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+fs4 = "1.1.1"
 sledgehammer-emu = { path = "../sledgehammer-emu" }
 sledgehammer-hook = { path = "../sledgehammer-hook" }
 sledgehammer-seh = { path = "../sledgehammer-seh" }

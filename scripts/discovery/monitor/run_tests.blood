@@ -1,0 +1,136 @@
+namespace monitor
+
+test "read a live update without loading any pictures" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("status.json", r#"{"status":"recording","worker":42}"#)?
+        std.sys.write_text("live.json", r#"{"schema":"sledgehammer.live/1","ms":74000,"pictures":16}"#)?
+        let run = read_run(".")
+        assert run.status == "recording"
+        assert run.live.pictures == 16
+        assert timer(run.live.ms / 1000) == "01:14"
+        assert timer(3661) == "1:01:01"
+    }
+}
+
+priv fn example() -> Run {
+    Run { status: "recording", live: Live {
+        schema: "sledgehammer.live/1", updated: 100, ms: 72000, limit_s: 1800,
+        rdr2: true, foreground: true, feed: "saved", pictures: 14,
+        warmup: 6, memory: Sweep { looks: 7, changes: 4231 }
+    } }
+}
+
+test "no advice on a stale feed, a blank picture, or loss of focus" {
+    let run = example()
+    assert advise(run, 110, 0).label == "No signal"
+    run.live.foreground = false
+    assert advise(run, 101, 0).label == "Game in background"
+    run.live.foreground = true
+    run.live.feed = "blank"
+    assert advise(run, 101, 0).label == "Blank picture"
+    run.live.feed = "unchanged"
+    assert advise(run, 101, 0).optional
+}
+
+test "only the memory recorder waits for warmup" {
+    let run = example()
+    run.live.memory.looks = 5
+    assert advise(run, 100, 0).label == "Warming up"
+    run.live.screens_only = true
+    assert advise(run, 100, 0).optional
+}
+
+test "activity ideas respond to player marks" {
+    let run = example()
+    assert advise(run, 100, 0).title == "Open your satchel"
+    assert advise(run, 100, 1).title == "Walk, jog, then rest"
+    run.live.key_marks = 1
+    run.live.last_key_ms = 71000
+    assert advise(run, 100, 0).title == "Mark saved"
+    run.live.ms = 80000
+    assert advise(run, 100, 0).title == "Walk, jog, then rest"
+}
+
+test "capture, review, completion and failures remain distinct" {
+    let run = example()
+    run.live.saving = true
+    assert advise(run, 150, 0).label == "Saving"
+    run.status = "reviewing screenshots"
+    assert advise(run, 150, 0).label == "Reviewing"
+    run.status = "finished"
+    assert advise(run, 150, 0).label == "Finished"
+    run.capture_only = true
+    assert advise(run, 150, 0).label == "Saved"
+    run.status = "saved under memory pressure"
+    assert advise(run, 150, 0).label == "Saved early"
+    run.status = "failed"
+    assert advise(run, 150, 0).tone == .Bad
+}
+
+test "mic off, failure, no buffers, quiet input and a pause are different" {
+    let run = example()
+    assert sound(run.live).0 == "Off  /  start with --voice"
+    run.live.voice_requested = true
+    assert advise(run, 100, 0).label == "Mic unavailable"
+    run.live.voice = true
+    run.live.mic = .Some(Mic { state: "no_data" })
+    assert advise(run, 100, 0).label == "Check microphone"
+    run.live.mic = .Some(Mic { state: "quiet", quiet_s: 9 })
+    assert advise(run, 100, 0).title == "No clear signal yet"
+    run.live.mic = .Some(Mic { state: "quiet", quiet_s: 12, heard: true })
+    assert sound(run.live).0 == "Quiet for 00:12"
+    assert advise(run, 100, 0).optional
+    run.live.mic = .Some(Mic { state: "signal", db: -25, heard: true })
+    assert sound(run.live).0 == "-25 dBFS"
+    run.live.mic = .Some(Mic { state: "signal", db: -25, heard: true, dropped: 2 })
+    assert sound(run.live).1
+    run.live.mic = .Some(Mic { state: "signal", db: -23, heard: true, interrupted: true })
+    assert sound(run.live).0 == "-23 dBFS"
+    run.live.saving = true
+    run.status = "finished"
+    assert sound(run.live).0 == "Audio interrupted"
+    assert advise(run, 100, 0).title == "Check the narration"
+}
+
+test "cached page sizes and warnings come from the recording" {
+    let run = example()
+    run.live.memory.ram_mib = 1200
+    assert page_data(run.live) == "1200 MiB RAM"
+    run.live.offload = true
+    run.live.memory.cache_mib = 420
+    assert page_data(run.live) == "1200 MiB RAM  /  420 MiB cached"
+    run.live.memory.fallback = true
+    assert page_data(run.live) == "Cache error  /  using RAM"
+    run.live.memory.disk_low = true
+    assert advise(run, 101, 0).label == "Low disk space"
+    run.live.screens_only = true
+    assert page_data(run.live) == "No memory copy"
+}
+
+test "accept a disabled microphone and reject invalid live data" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("status.json", r#"{"status":"recording"}"#)?
+        std.sys.write_text("live.json", r#"{"schema":"sledgehammer.live/1","ms":70000,"mic":null,"memory":{"looks":6,"ram_mib":200}}"#)?
+        let sample = read_run(".")
+        assert sample.live.memory.ram_mib == 200
+        assert sound(sample.live).0 == "Off  /  start with --voice"
+        std.sys.write_text("live.json", r#"{"schema":"sledgehammer.live/2","pictures":20}"#)?
+        assert read_run(".").live.schema == ""
+        std.sys.write_text("live.json", "{")?
+        assert advise(read_run("."), 100, 0).label == "No signal"
+    }
+}
+
+test "read a meter with a recovered signal and the last successful checkpoint" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("status.json", r#"{"status":"recording"}"#)?
+        std.sys.write_text("live.json", r#"{"schema":"sledgehammer.live/1","voice":true,"mic":{"state":"signal","heard":true,"interrupted":true,"db":-18},"memory":{"looks":129,"saved_ms":1203000}}"#)?
+        let run = read_run(".")
+        assert sound(run.live).0 == "-18 dBFS"
+        assert memory(run.live) == "129 sweeps  /  saved 20:03"
+        run.live.memory.checkpointing = true
+        assert memory(run.live) == "Saving checkpoint"
+        run.live.saving = true
+        assert sound(run.live).0 == "Audio interrupted"
+    }
+}

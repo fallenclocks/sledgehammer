@@ -1,0 +1,44 @@
+namespace monitor
+
+priv fn preview(now: u64) -> Run {
+    Run { status: "recording", live: Live {
+        schema: "sledgehammer.live/1", updated: now, ms: 247000, limit_s: 1800,
+        rdr2: true, foreground: true, pictures: 69, marks: 3, feed: "saved", age_s: 1,
+        warmup: 6, offload: true, memory: Sweep { looks: 24, changes: 12521, ram_mib: 2216, cache_mib: 384 },
+        voice: true, voice_requested: true, mic: .Some(Mic { state: "signal", db: -20, heard: true })
+    } }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Window } {
+        let args = std.os.args()
+        if args.is_empty() { return 2 }
+        let demo = args[0] == "--demo"
+        let once = args.len() > 1 && args[1] == "--once"
+        if !once && Window.open(528, 656) == 0 { return 2 }
+        let skip: u64 = 0
+        while true {
+            let now = (std.time.wall_ns() / 1000000000).to_u64()
+            let run = if demo { preview(now) } else { read_run(args[0]) }
+            let tip = advise(run, now, skip)
+            if once {
+                let s = run.live
+                let counts = "${s.pictures} pictures, ${s.marks} marks, ${s.memory.changes} changes"
+                let mic = sound(s)
+                let info = if s.schema.is_empty() {
+                    "Waiting for capture details"
+                } else {
+                    "Microphone  ${mic.0}\nMemory  ${memory(s)}\nPage data  ${page_data(s)}"
+                }
+                std.sys.Stdio.write_out("[${timer(s.ms / 1000)}] ${tip.label}  $counts\n$info\n${tip.title}\n${tip.detail}\n") ?? ()
+                if tip.tone == .Bad { return 1 }
+                return 0
+            }
+            draw(run, tip, demo)
+            let event = Window.next()
+            if event == 0 { break }
+            if event == 2 { skip = (skip + 1) % 5 }
+        }
+        0
+    }
+}

@@ -139,10 +139,15 @@ fn run(request: &Request) -> Result<ExitCode, String> {
         return Err(format!("--earlier is not a {LEARNED_SCHEMA} file"));
     }
     let exe = request.exe.clone().unwrap_or(session.exe.clone().into());
-    let (sizes, names) = classes(&exe, &session.build).unwrap_or_else(|why| {
-        eprintln!("nothing about classes from the program file: {why}");
+    let (sizes, names) = if exe.as_os_str().is_empty() {
+        // Standalone synthetic recordings have no program file to inspect.
         Default::default()
-    });
+    } else {
+        classes(&exe, &session.build).unwrap_or_else(|why| {
+            eprintln!("nothing about classes from the program file: {why}");
+            Default::default()
+        })
+    };
     let say = |line: &str| eprintln!("{line}");
     let learned = learn(
         &request.folder,
