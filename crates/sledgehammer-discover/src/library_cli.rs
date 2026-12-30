@@ -14,6 +14,7 @@ use sledgehammer_discover::library::state::{
     report, Do, Now, Outcome, State, NAMES_IN_DATA, NAMES_IN_PROGRAM, STATE_SCHEMA,
     TYPES_IN_MEMORY, WORLD, WORLD_AGAIN,
 };
+use sledgehammer_discover::library::systems::{summary, Trust};
 use sledgehammer_discover::library::traces::{self, Moved, Sizes, Traces};
 use sledgehammer_discover::library::{Answers, Wanted};
 use sledgehammer_discover::living::map::{Map, LIVING_WORLD_SCHEMA};
@@ -29,6 +30,8 @@ use sledgehammer_scan::{CodeState, PeImage};
 
 use super::{pack_cli, write_pretty_json_atomic};
 
+mod systems;
+
 const LIBRARY_USAGE: &str = "\
 Usage: sledgehammer-discover library <game folder> --want <wanted.json> [options]
 
@@ -39,6 +42,8 @@ something in the game, such as loading a save, or a decision about what a value 
 It starts no game and changes nothing in it. The framework's list of wanted IDs says what to
 look for. Everything is written to a private folder:
 
+  systems.md      which systems the game has, such as health, money or relationships, found
+                  without a list of them (names of the game: private)
   candidates.md   what each wanted thing could be, best first (names of the game: private)
   answers.json    your decisions, with the reason for each (sledgehammer.library-answers/1)
   ids.json        the IDs, for the framework's table
@@ -53,7 +58,10 @@ Options:
   --pid <N>             The game's process, when several have its name
   --shown <id=number>   What the game's screen shows for an ID right now (repeatable), such as
                         417, 41.25 or 12:16. It is compared with what the game has at that
-                        place. Without a place, it is looked for
+                        place. Without a place, it is looked for. What nobody asked for gets an
+                        ID of its own: --shown skill_points=3
+  --accept <system>     Take the values of a system from systems.md into the table, by its short
+                        name (repeatable), or all that are at least likely
   --walks <thing>       Somebody lets this thing walk straight ahead right now, such as the player
   --stands <thing>      The same, and it stands still. Walk, stand and walk again: what does the
                         same is the thing, and the ways to it are looked for
@@ -82,6 +90,7 @@ struct Request {
     shown: Vec<(String, String)>,
     again: Vec<String>,
     forget: Vec<String>,
+    accept: Vec<String>,
     moves: Vec<(String, Does)>,
     types: Vec<PathBuf>,
     played: Vec<PathBuf>,
@@ -108,6 +117,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
         shown: Vec::new(),
         again: Vec::new(),
         forget: Vec::new(),
+        accept: Vec::new(),
         moves: Vec::new(),
         types: Vec::new(),
         played: Vec::new(),
@@ -142,6 +152,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
             "--walks" => request.moves.push((value()?.clone(), Does::Walks)),
             "--stands" => request.moves.push((value()?.clone(), Does::Stands)),
             "--forget" => request.forget.push(value()?.clone()),
+            "--accept" => request.accept.push(value()?.clone()),
             "--copy" => {
                 let how = value()?;
                 if !["auto", "clone", "pause", "live"].contains(&how.as_str()) {
@@ -221,10 +232,12 @@ impl Work {
     }
 }
 
-fn run(request: Request) -> Result<ExitCode, String> {
-    let wanted: Wanted = read_json(&request.want)?;
-    wanted.check()?;
+fn run(mut request: Request) -> Result<ExitCode, String> {
+    let own: Wanted = read_json(&request.want)?;
+    own.check()?;
     let mut work = open(&request)?;
+    let mut wanted = systems::wanted(&work, &own)?;
+    systems::labels(&work, &own, &mut wanted, &mut request.shown)?;
     for step in &request.again {
         let known = work.state.steps.remove(step);
         known.ok_or(format!("no step '{step}' was done"))?;
@@ -253,6 +266,7 @@ fn run(request: Request) -> Result<ExitCode, String> {
     }
     let image = PeImage::from_file_bytes(&exe).map_err(|e| e.to_string())?;
     from_files(&mut work, &image)?;
+    systems::from_file(&mut work, &image)?;
     take_in(&mut work, &request)?;
     take_played(&mut work, &wanted, &request.played)?;
 
@@ -260,6 +274,8 @@ fn run(request: Request) -> Result<ExitCode, String> {
     if !answers_file.exists() {
         write_json(&answers_file, &Answers::new(&work.state.build))?;
     }
+    systems::take(&work, &own, &request, &mut known(&work)?)?;
+    let wanted = systems::wanted(&work, &own)?;
     let answers: Answers = read_json(&answers_file)?;
     answers.check(&wanted, &work.state.build)?;
 
@@ -318,7 +334,8 @@ fn run(request: Request) -> Result<ExitCode, String> {
     } else {
         work.state.next(&wanted, &answers, &made, now)
     };
-    let known = known(&work)?;
+    let mut known = known(&work)?;
+    let found = systems::name(&work, &wanted, &mut known)?;
     let candidates = known.candidates(&wanted, &answers, &work.state.walks, &work.state.build);
     let next = next.sorted(&candidates, &wanted, &work.state.numbers, &work.state.walks);
     write_json(&work.file("candidates.json"), &candidates)?;
@@ -328,11 +345,12 @@ fn run(request: Request) -> Result<ExitCode, String> {
     )?;
     write_json(&work.file("ids.json"), &made.table)?;
     write_json(&work.file("proofs.json"), &made.proofs)?;
-    let page = report(&work.state, &wanted, &made);
+    let page = report(&work.state, &wanted, &made) + &summary(&found, &wanted);
     write_text(&work.file("report.md"), &page)?;
     if request.json {
         super::print(&serde_json::json!({
             "schema": "sledgehammer.library-next/1",
+            "systems": found.systems.iter().filter(|s| s.trust < Trust::Hint).count(),
             "next": next,
             "work": work.folder,
             "ids": made.proofs.len(),
@@ -1104,6 +1122,8 @@ mod tests {
         assert_eq!(request.shown.len(), 2);
         let request = parse(&args("game --want w.json --copy live")).unwrap();
         assert_eq!(request.copy.as_deref(), Some("live"));
+        let request = parse(&args("game --want w.json --accept money --accept skills")).unwrap();
+        assert_eq!(request.accept, ["money", "skills"]);
         for bad in [
             "game",
             "--want w.json",

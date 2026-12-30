@@ -55,6 +55,7 @@ To let your AI model do the digging, [connect it over MCP](docs/AI-ASSISTANTS.md
 | Which functions belong to the same feature? | [`pieces`](docs/PIECES.md) | No |
 | Does it keep its data in SQLite? | [`sqlite`](docs/SQLITE.md) | No |
 | Which function changes the number on screen? | [`frozen`](docs/FROZEN.md) | One paused screen |
+| Which systems does it have, such as money or marriage? | [`library`](docs/SYSTEMS.md) | No, and it finds more with a save loaded |
 | Who lives here, and who belongs to whom? | [`living-world`](docs/LIVING-WORLD.md) | Yes, nobody plays |
 | What changed while I just played? | [`play`](docs/PLAY.md) | Yes, you play as you like |
 | What code touches the values in my save? | [`goals watch marked`](docs/MARKED-SAVES.md) | Yes |
