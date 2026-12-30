@@ -47,6 +47,7 @@ To let your AI model do the digging, [connect it over MCP](docs/AI-ASSISTANTS.md
 | You want to know | Command | Game running? |
 | --- | --- | --- |
 | Where do I even start with this game? | [`first-look`](docs/FIRST-LOOK.md) | No |
+| How much can I learn before playing, or while I play normally? | [Passive discovery](docs/PASSIVE.md) | Files first, then an optional single snapshot or background recording |
 | What can my framework's address library get out of this game? | [`library`](docs/LIBRARY.md) | Yes, with a save loaded |
 | What does the game call its own data? | [`types`](docs/GAME-TYPES.md), [`type-names`](docs/TYPE-NAMES.md) | No, or a copy of it |
 | What does it call its data when its code is scrambled? | [`types --data-only`](docs/GAME-TYPES.md#from-the-games-data-alone) | Yes, at the main menu |
@@ -57,6 +58,7 @@ To let your AI model do the digging, [connect it over MCP](docs/AI-ASSISTANTS.md
 | Which function changes the number on screen? | [`frozen`](docs/FROZEN.md) | One paused screen |
 | Who lives here, and who belongs to whom? | [`living-world`](docs/LIVING-WORLD.md) | Yes, nobody plays |
 | What changed while I just played? | [`play`](docs/PLAY.md) | Yes, you play as you like |
+| Can a screen reader discover values and test its predictions? | [HUD lab](docs/HUD-LAB.md) | No, use the synthetic game or a completed recording |
 | What code touches the values in my save? | [`goals watch marked`](docs/MARKED-SAVES.md) | Yes |
 | Where did everything go after the patch? | [`match-builds`](docs/FINDING-THINGS.md#addresses-and-patch-day), [`living-world carry`](docs/LIVING-WORLD.md#use-it) | No, once both versions are mapped |
 

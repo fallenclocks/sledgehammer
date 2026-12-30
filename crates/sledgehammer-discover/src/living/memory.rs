@@ -43,6 +43,21 @@ const PLACES: [Place; 5] = [
 ];
 
 impl Place {
+    /// Classify an existing region without constructing the random-access page index.
+    pub(crate) fn of(region: &Region, images: &[(u64, u64)]) -> Self {
+        if region.start >= USER_END || region.len > USER_END - region.start {
+            return Self::Nowhere;
+        }
+        let in_image = images.iter().any(|i| (i.0..i.1).contains(&region.start));
+        match (region.private, in_image) {
+            (_, true) if region.executable => Self::Code,
+            (_, true) if region.writable => Self::Data,
+            (_, true) => Self::Fixed,
+            (true, false) if region.writable => Self::Heap,
+            _ => Self::Nowhere,
+        }
+    }
+
     /// Any of the four that can be read.
     #[must_use]
     pub const fn is_somewhere(self) -> bool {
@@ -95,17 +110,10 @@ impl<'s> Moment<'s> {
             leaves: Vec::new(),
         };
         for r in source.regions() {
-            if r.start >= USER_END || r.start + r.len > USER_END {
+            let place = Place::of(r, images);
+            if place == Place::Nowhere {
                 continue;
             }
-            let in_image = images.iter().any(|i| (i.0..i.1).contains(&r.start));
-            let place = match (r.private, in_image) {
-                (_, true) if r.executable => Place::Code,
-                (_, true) if r.writable => Place::Data,
-                (_, true) => Place::Fixed,
-                (true, false) if r.writable => Place::Heap,
-                _ => continue,
-            };
             moment.mark(r, place);
             if place.is_live() {
                 moment.live.push(*r);

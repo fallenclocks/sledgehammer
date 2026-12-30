@@ -599,22 +599,24 @@ impl<'h, 'b> Hashed<'h, 'b> {
 
     /// Finds the kind of list with the most types. A program has one such list of its types, and
     /// what else passes are parts of it, read from a wrong end.
-    pub(super) fn find(&self, words: &[String], tell: &dyn Fn(String)) -> Option<Found> {
-        let votes = self.held.scan(|p, range| {
-            let part = &self.held.parts()[p];
-            let mut votes: HashMap<Shape, Vec<Owner>> = HashMap::new();
-            let mut shapes = Vec::new();
-            for i in range {
-                self.shapes(part, i, &mut shapes);
-                for (shape, owner) in shapes.drain(..) {
-                    let lists = votes.entry(shape).or_default();
-                    if lists.len() < SAMPLE {
-                        lists.push(owner);
+    pub(super) fn find(&self, words: &[String], tell: &(dyn Fn(String) + Sync)) -> Option<Found> {
+        let votes = self
+            .held
+            .scan_with_progress("unnamed lists", tell, |p, range| {
+                let part = &self.held.parts()[p];
+                let mut votes: HashMap<Shape, Vec<Owner>> = HashMap::new();
+                let mut shapes = Vec::new();
+                for i in range {
+                    self.shapes(part, i, &mut shapes);
+                    for (shape, owner) in shapes.drain(..) {
+                        let lists = votes.entry(shape).or_default();
+                        if lists.len() < SAMPLE {
+                            lists.push(owner);
+                        }
                     }
                 }
-            }
-            votes
-        });
+                votes
+            });
         let mut sums: BTreeMap<Shape, Vec<Owner>> = BTreeMap::new();
         for (shape, lists) in votes.into_iter().flatten() {
             sums.entry(shape).or_default().extend(lists);
@@ -636,16 +638,18 @@ impl<'h, 'b> Hashed<'h, 'b> {
         shapes.sort_by_key(|s| std::cmp::Reverse(s.1));
         shapes.truncate(CANDIDATES);
 
-        let owners = self.held.scan(|p, range| {
-            let part = &self.held.parts()[p];
-            let mut out = Vec::new();
-            for i in range {
-                for (s, (shape, _)) in shapes.iter().enumerate() {
-                    out.extend(self.owner(part, i, *shape).map(|o| (s, o)));
+        let owners = self
+            .held
+            .scan_with_progress("list owners", tell, |p, range| {
+                let part = &self.held.parts()[p];
+                let mut out = Vec::new();
+                for i in range {
+                    for (s, (shape, _)) in shapes.iter().enumerate() {
+                        out.extend(self.owner(part, i, *shape).map(|o| (s, o)));
+                    }
                 }
-            }
-            out
-        });
+                out
+            });
         let mut of_shape = vec![Vec::new(); shapes.len()];
         for (s, owner) in owners.into_iter().flatten() {
             of_shape[s].push(owner);
@@ -664,6 +668,9 @@ impl<'h, 'b> Hashed<'h, 'b> {
                 Err(why) => tell(format!("{shape:?} left out: {why}")),
             }
         }
-        best.map(|lists| self.read(lists, words, tell))
+        best.map(|lists| {
+            tell("matching names to records".into());
+            self.read(lists, words, tell)
+        })
     }
 }

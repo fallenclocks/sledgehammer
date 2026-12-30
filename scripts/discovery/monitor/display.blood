@@ -1,0 +1,143 @@
+namespace monitor
+
+// The native host owns the message queue and a double-buffered GDI surface.
+// Coordinates here are at 96 dpi. The host scales on a monitor change.
+priv extern service Window {
+    fn open(w: i32, h: i32) -> i32 = "sh_open"
+    fn next() -> i32 = "sh_next"
+    fn rect(x: i32, y: i32, w: i32, h: i32, r: i32, rgb: u32) = "sh_rect"
+    fn logo(x: i32, y: i32, size: i32) = "sh_logo"
+    fn text(x: i32, y: i32, w: i32, h: i32, size: i32, weight: i32, rgb: u32,
+            align: i32, bytes: [u8]) = "sh_text"
+    fn action(x: i32, y: i32, w: i32, h: i32) = "sh_action"
+    fn present(idle: i32) = "sh_present"
+}
+
+priv const PAPER: u32 = 0x10171e
+priv const CARD: u32 = 0x1b2933
+priv const RULE: u32 = 0x2d404c
+priv const INK: u32 = 0xf0f6fa
+priv const MUTED: u32 = 0xa5b8c5
+priv const MINT: u32 = 0x7de2bd
+priv const GOLD: u32 = 0xffc373
+priv const CORAL: u32 = 0xff978c
+
+priv fn accent(tone: Tone) -> u32 {
+    match tone {
+        .Good => MINT
+        .Caution => GOLD
+        .Bad => CORAL
+        .Quiet => 0x92bff4
+    }
+}
+
+priv fn label(x: i32, y: i32, w: i32, h: i32, size: i32, weight: i32,
+              color: u32, align: i32, value: str) needs { Window } {
+    Window.text(x, y, w, h, size, weight, color, align, std.bytes.of_str(value))
+}
+
+priv fn count(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    if n < 1000000 { return "${n / 1000}.${n / 100 % 10}k" }
+    "${n / 1000000}.${n / 100000 % 10}M"
+}
+
+priv fn picture(s: Live) -> str {
+    if s.feed == "limit" { return "Picture limit reached" }
+    if s.feed == "write_error" { return "Write failed" }
+    if !s.foreground && !s.saving { return "Waiting for focus" }
+    if s.feed == "blank" { return "Blank window" }
+    if s.feed == "unavailable" { return "Window unavailable" }
+    if s.pictures == 0 { return "No frames yet" }
+    if s.saving { return "${s.pictures} saved" }
+    if s.feed == "unchanged" { return "Unchanged  /  ${s.duplicates} skipped" }
+    "Saved ${s.age_s}s ago"
+}
+
+priv fn memory(s: Live) -> str {
+    if s.screens_only { return "Off  /  pictures only" }
+    if s.memory.low_memory { return "Low RAM" }
+    if s.memory.dropped > 0 || s.memory.left_out > 0 { return "Partial coverage" }
+    if s.memory.checkpointing { return "Saving checkpoint" }
+    if s.memory.saved_ms > 0 {
+        return "${s.memory.looks} sweeps  /  saved ${timer(s.memory.saved_ms / 1000)}"
+    }
+    if s.memory.looks < s.warmup { return "Warm-up  /  ${s.memory.looks} of ${s.warmup}" }
+    if s.saving { return "${s.memory.looks} sweeps" }
+    "Tracking  /  ${s.memory.looks} sweeps"
+}
+
+priv fn metric(x: i32, name: str, value: str) needs { Window } {
+    label(x, 156, 138, 41, 30, 600, INK, 0, value)
+    label(x, 198, 138, 21, 15, 400, MUTED, 0, name)
+}
+
+priv fn row(y: i32, name: str, value: str, attention: bool) needs { Window } {
+    label(30, y, 164, 30, 16, 400, MUTED, 0, name)
+    label(194, y, 304, 30, 16, 600, if attention { GOLD } else { INK }, 2, value)
+}
+
+priv fn draw(run: Run, advice: Advice, demo: bool) needs { Window } {
+    let s = run.live
+    let hue = accent(advice.tone)
+    let valid = s.schema == "sledgehammer.live/1"
+    let waiting = !valid || advice.label == "No signal" || advice.label == "No status"
+    Window.rect(0, 0, 528, 656, 0, PAPER)
+    Window.logo(28, 13, 40)
+    label(80, 20, 180, 26, 15, 700, INK, 0, "SLEDGEHAMMER")
+    let name = if demo { "PREVIEW" } else if s.rdr2 { "RDR2   /   STORY MODE" } else { "PLAY MONITOR" }
+    label(260, 20, 238, 26, 13, 600, MUTED, 2, name)
+    Window.rect(30, 85, 12, 12, 6, hue)
+    label(53, 66, 270, 48, 26, 600, hue, 0, advice.label)
+    let clock = if valid { "${timer(s.ms / 1000)}  /  ${timer(s.limit_s)}" } else { "--:--" }
+    label(305, 72, 193, 39, 18, 600, INK, 2, clock)
+    Window.rect(30, 124, 468, 5, 2, RULE)
+    if s.limit_s > 0 {
+        let progress = std.num.min(468, s.ms * 468 / (s.limit_s * 1000))
+        Window.rect(30, 124, std.num.max(progress, 4).to_i32(), 5, 2, hue)
+    }
+    metric(30, "Pictures", if valid { count(s.pictures) } else { "-" })
+    metric(198, "Marks", if valid { count(s.marks) } else { "-" })
+    metric(366, "Changes", if valid && !s.screens_only { count(s.memory.changes) } else { "-" })
+    Window.rect(174, 164, 1, 52, 0, RULE)
+    Window.rect(342, 164, 1, 52, 0, RULE)
+    Window.rect(30, 241, 468, 1, 0, RULE)
+    let bad_feed = s.feed != "saved" && s.feed != "unchanged"
+    row(256, "Picture feed", if waiting { "No update" } else { picture(s) },
+        !waiting && (bad_feed || (!s.foreground && !s.saving)))
+    row(293, "Memory", if waiting { "-" } else { memory(s) },
+        s.memory.low_memory || s.memory.dropped > 0 || s.memory.left_out > 0)
+    row(330, if s.saving { "Last page data" } else { "Page data" },
+        if waiting { "-" } else { page_data(s) }, s.memory.fallback || s.memory.disk_low)
+    let mic_status = sound(s)
+    row(367, "Microphone", if waiting { "-" } else { mic_status.0 }, !waiting && mic_status.1)
+    if !waiting && !s.saving && s.mic is .Some(mic) {
+        let level = (std.num.clamp(mic.db, -60, 0) + 60).to_u64() / 5
+        for i in 0..12 {
+            let color = if i >= level { RULE } else if i >= 10 { GOLD } else { MINT }
+            Window.rect(169 + i.to_i32() * 10, 377, 7, 11, 2, color)
+        }
+    }
+    Window.rect(24, 423, 480, 163, 12, CARD)
+    let heading = if advice.optional { "TRY NEXT" } else if advice.recording { "CAPTURE TIP" } else { "SESSION" }
+    label(44, 436, 285, 28, 13, 700, hue, 0, heading)
+    if advice.optional {
+        Window.rect(379, 435, 105, 30, 7, RULE)
+        label(379, 435, 105, 30, 14, 600, INK, 1, "Next idea  >")
+        Window.action(379, 435, 105, 30)
+    } else {
+        Window.action(0, 0, 0, 0)
+    }
+    label(44, 470, 440, 32, 21, 600, INK, 0, advice.title)
+    label(44, 509, 440, 65, 16, 400, MUTED, 3, advice.detail)
+    if advice.recording {
+        Window.rect(30, 607, 34, 26, 5, RULE)
+        label(30, 607, 34, 26, 14, 600, INK, 1, "F8")
+        label(76, 605, 200, 30, 15, 400, MUTED, 0, "Mark a moment")
+        label(259, 605, 239, 30, 15, 400, MUTED, 2, "Hold F8 for 2s to finish")
+    } else {
+        label(30, 605, 468, 30, 15, 400, MUTED, 0, "Closing this window leaves the recorder alone.")
+    }
+    let done = run.status == "finished" || run.status == "failed" || run.status == "saved under memory pressure"
+    Window.present(if demo || done { 1 } else { 0 })
+}

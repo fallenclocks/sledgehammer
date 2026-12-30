@@ -9,10 +9,11 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use sledgehammer_discover::naming::file_sha256;
-use sledgehammer_discover::play::keeper::{Look, Pace};
+use sledgehammer_discover::naming::reader_sha256;
+use sledgehammer_discover::play::keeper::{Look, Pace, LEARNS};
 use sledgehammer_discover::play::learn::{address, jumped, Learned};
 use sledgehammer_discover::play::log::Writer;
 use sledgehammer_discover::play::{files, Keeper, Mark, MarkedBy, Session, PLAY_SCHEMA};
@@ -28,7 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::MB_OK;
 
 use crate::frame::Frame;
 use crate::sheets::Sheets;
-use crate::shots::{Shooter, DEFAULT_MAX_SIDE, DEFAULT_QUALITY};
+use crate::shots::{Shooter, DEFAULT_QUALITY};
 use crate::{AudioConfig, AudioRecorder};
 
 /// How often the key, the voice and followed values are looked at.
@@ -61,6 +62,8 @@ pub struct Options {
     pub folder: PathBuf,
     /// Record the microphone too.
     pub voice: bool,
+    /// Keep read-only data on the recording drive between checkpoints.
+    pub offload: bool,
     /// Time from one look over the memory to the next.
     pub every: Duration,
     /// Time from one glance to the next at the places where numbers changed lately. None to do
@@ -68,6 +71,8 @@ pub struct Options {
     pub quick: Option<Duration>,
     /// Time from one picture to the next. None for no pictures.
     pub pictures: Option<Duration>,
+    /// Longest side of a saved screenshot. A larger size helps with small HUD text.
+    pub picture_size: u32,
     /// Key that marks a moment, as Windows numbers them.
     pub key: u32,
     /// Ends by itself after this time.
@@ -91,6 +96,99 @@ pub struct Done {
     pub pictures: u32,
     /// What did not work, such as the microphone.
     pub trouble: Vec<String>,
+    /// Recording ended early because the game needed more memory.
+    pub low_memory: bool,
+    /// Capture attempts that could not see the foreground game window.
+    pub unavailable: u32,
+    /// Blank captures, such as loading screens or unsupported display modes.
+    pub blank: u32,
+    /// Pictures omitted because the preceding one still showed the same thing.
+    pub duplicates: u32,
+}
+
+/// Capture visible game frames and marks without retaining a copy of game memory.
+///
+/// # Errors
+/// Rejects an ambiguous launch, gate refusals, missing pictures and value following.
+pub fn screens(options: &Options, name: &str, say: &dyn Fn(&str)) -> Result<Done, String> {
+    use sledgehammer_emu::process::screen_identity;
+    if options.offload {
+        return Err("--offload requires memory recording".into());
+    }
+    if options.pictures.is_none() || options.follow.is_some() {
+        return Err("--screens-only requires pictures and cannot follow memory values".into());
+    }
+    let identity = || screen_identity(name).map_err(|e| e.to_string());
+    let launch = identity()?;
+    if launch.0 != options.pid {
+        return Err("the game restarted before recording".into());
+    }
+    let folder = &options.folder;
+    if folder.join(files::SESSION).exists() || folder.join("visual.jsonl").exists() {
+        return Err("choose a new recording folder".into());
+    }
+    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    let mut session = Session {
+        schema: "sledgehammer.screens/1".into(),
+        exe: name.to_owned(),
+        start: launch.1,
+        began: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |t| t.as_millis() as u64),
+        ..Session::default()
+    };
+    // SAFETY: A pseudo-handle for this process, with no pointer arguments.
+    unsafe { SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) };
+    let start = Instant::now();
+    let mut side = Side::begin(options, &session, start)?;
+    keep(folder, &session)?;
+    for line in &side.trouble {
+        say(line);
+    }
+    say("recording pictures and marks only");
+    let mut check = start;
+    let mut refusal = None;
+    while start.elapsed() < options.longest && !folder.join("stop").exists() {
+        if check.elapsed() >= Duration::from_secs(1) {
+            match identity() {
+                Ok(id) if id == launch => {}
+                Ok(_) => break,
+                Err(why) => {
+                    if sledgehammer_emu::process::find(name).is_ok_and(|ids| ids.is_empty()) {
+                        break;
+                    }
+                    refusal = Some(why);
+                    break;
+                }
+            }
+            check = Instant::now();
+        }
+        if side.tick(options) {
+            break;
+        }
+        side.publish(options, None, None);
+        if let Some(news) = side.news.take() {
+            say(&news);
+        }
+        std::thread::sleep(TICK);
+    }
+    session.ms = side.now();
+    side.end();
+    side.publish(options, None, Some(session.ms));
+    keep(folder, &session)?;
+    if let Some(why) = refusal {
+        return Err(why);
+    }
+    Ok(Done {
+        session,
+        marks: side.marks,
+        pictures: side.shooter.count(),
+        trouble: side.trouble,
+        low_memory: false,
+        unavailable: side.unavailable,
+        blank: side.blank,
+        duplicates: side.duplicates,
+    })
 }
 
 /// Records until the key is held, the game ends, `stop` is set, or a file named `stop` is in
@@ -104,7 +202,9 @@ pub fn record(
     say: &(dyn Fn(&str) + Sync),
 ) -> Result<Done, String> {
     let mut game = RunningData::open(options.pid).map_err(|e| e.to_string())?;
-    let exe = std::fs::read(&game.exe).map_err(|e| format!("reading the program file: {e}"))?;
+    let build = std::fs::File::open(&game.exe)
+        .and_then(|file| reader_sha256(file, u64::MAX))
+        .map_err(|e| format!("reading the program file: {e}"))?;
     let base = *game.modules().first().ok_or("the game has no program")?;
     let own = |e: std::io::Error| format!("{}: {e}", options.folder.display());
     if options.folder.join(files::SESSION).exists() {
@@ -130,7 +230,7 @@ pub fn record(
     let mut session = Session {
         schema: PLAY_SCHEMA.into(),
         exe: game.exe.display().to_string(),
-        build: file_sha256(&exe),
+        build,
         start: game.started()?,
         began: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -145,11 +245,16 @@ pub fn record(
     {
         return Err("the values to follow are of another version of the game".into());
     }
-    drop(exe);
     // SAFETY: No pointers; the handle stands for this process. When it fails, the recorder
     // only is as urgent as every other program.
     unsafe { SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) };
     let started = Instant::now();
+    let mut keeper = Keeper::default();
+    keeper.most = most.map(|most| most / 5 * 4);
+    if options.offload {
+        keeper.offload_fixed(&options.folder).map_err(own)?;
+        say("read-only pages will be cached on the recording drive");
+    }
     let mut changes = Writer::create(&options.folder.join(files::CHANGES)).map_err(own)?;
     keep(&options.folder, &session)?;
 
@@ -158,21 +263,30 @@ pub fn record(
     for line in &side.trouble {
         say(line);
     }
-    let over = AtomicBool::new(false);
     let ended = AtomicBool::new(false);
-    let mut keeper = Keeper::default();
-    keeper.most = most.map(|most| most / 5 * 4);
+    let mut pressure = false;
+    let progress = Mutex::new(Sweep::default());
     let result = std::thread::scope(|scope| {
         let beside = scope.spawn(|| {
-            while !over.load(Ordering::Relaxed) {
-                if side.tick(options) || stop.load(Ordering::Relaxed) {
+            while !ended.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Relaxed)
+                    || started.elapsed() >= options.longest
+                    || options.folder.join("stop").exists()
+                    || side.tick(options)
+                {
                     ended.store(true, Ordering::Relaxed);
+                    break;
                 }
                 if let Some(news) = side.news.take() {
                     say(&news);
                 }
+                side.publish(options, Some(&progress), None);
                 std::thread::sleep(TICK);
             }
+            let ms = side.now();
+            side.publish(options, Some(&progress), Some(ms));
+            side.end();
+            ms
         });
         let looked = looks(
             options,
@@ -182,22 +296,57 @@ pub fn record(
             &mut session,
             started,
             &ended,
+            &mut pressure,
+            &progress,
             say,
         );
-        over.store(true, Ordering::Relaxed);
+        ended.store(true, Ordering::Relaxed);
         let beside = beside
             .join()
             .map_err(|_| "taking pictures failed".to_owned());
         looked.and(beside)
     });
-    side.end();
-    result?;
+    // A final frame may have been in flight as the last sweep ended.
+    session.ms = session.ms.max(result?);
+    keep(&options.folder, &session)?;
+    if pressure {
+        side.trouble
+            .push("recording ended early to leave memory for the game".into());
+    }
+    if keeper.offload_fallback() {
+        side.trouble
+            .push("the temporary file stopped accepting pages, later pages stayed in RAM".into());
+    }
+    // A stop can reach the picture thread before the last memory job has
+    // published its counts. Reconcile both streams after they have joined.
+    side.publish(options, Some(&progress), Some(session.ms));
     Ok(Done {
         session,
         marks: side.marks,
         pictures: side.shooter.count(),
         trouble: side.trouble,
+        low_memory: pressure,
+        unavailable: side.unavailable,
+        blank: side.blank,
+        duplicates: side.duplicates,
     })
+}
+
+/// The picture thread publishes a copy of these counts, never the sampled values.
+#[derive(Clone, Copy, Default, serde::Serialize)]
+struct Sweep {
+    looks: u32,
+    changes: u64,
+    dropped: u64,
+    left_out: u64,
+    low_memory: bool,
+    ram_mib: u64,
+    cache_mib: u64,
+    trace_mib: u64,
+    fallback: bool,
+    disk_low: bool,
+    checkpointing: bool,
+    saved_ms: u32,
 }
 
 /// Looks over the memory again and again.
@@ -210,16 +359,15 @@ fn looks(
     session: &mut Session,
     started: Instant,
     ended: &AtomicBool,
+    pressure: &mut bool,
+    progress: &Mutex<Sweep>,
     say: &(dyn Fn(&str) + Sync),
 ) -> Result<(), String> {
     let now = || u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
     let folder = &options.folder;
     let written = |e: std::io::Error| format!("{}: {e}", folder.display());
-    let is_over = || {
-        ended.load(Ordering::Relaxed)
-            || started.elapsed() >= options.longest
-            || folder.join("stop").exists()
-    };
+    // The side thread checks the stop file once per tick instead of every memory read.
+    let is_over = || ended.load(Ordering::Relaxed) || started.elapsed() >= options.longest;
     let mut saved = started;
     let mut told = started;
     let mut all = Look::default();
@@ -232,13 +380,30 @@ fn looks(
         }
         let images = game.images.clone();
         let source: &RunningData = game;
+        // Check during a sweep too. A level load can consume the remaining
+        // headroom well before the next sweep starts.
+        let low = AtomicBool::new(free_memory().is_some_and(|bytes| bytes < SPARE / 2));
+        let checked = std::sync::atomic::AtomicU32::new(now());
+        let stop = || {
+            let ms = now();
+            let last = checked.load(Ordering::Relaxed);
+            if ms.saturating_sub(last) >= 1000
+                && checked
+                    .compare_exchange(last, ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                && free_memory().is_some_and(|bytes| bytes < SPARE / 2)
+            {
+                low.store(true, Ordering::Relaxed);
+            }
+            low.load(Ordering::Relaxed) || is_over() || !source.is_running()
+        };
         let pace = Pace {
             now: &now,
             // The glances go on for as long as the look does, so there is no rest after it.
             over: (options.every).mul_f64(if options.quick.is_some() { 1.0 } else { 0.9 }),
             threads: options.threads,
             glance: options.quick,
-            stop: &|| is_over() || !source.is_running(),
+            stop: &stop,
         };
         let learned = keeper.has_learned();
         let (found, look) = keeper.look(source, &images, &pace);
@@ -250,6 +415,9 @@ fn looks(
                 say("the game's own noise is known. From here on everything counts");
             }
         }
+        drop(found);
+        *pressure =
+            low.load(Ordering::Relaxed) || free_memory().is_some_and(|bytes| bytes < SPARE / 2);
         all.changes += look.changes;
         all.dropped += look.dropped;
         session.looks = keeper.looks();
@@ -258,6 +426,28 @@ fn looks(
         session.changes = all.changes;
         session.dropped = all.dropped;
         session.left_out = session.left_out.max(look.left_out);
+        let (resident, cached) = keeper.payload_bytes();
+        let disk_low =
+            fs4::available_space(folder).is_ok_and(|free| free < resident + cached + (1 << 30));
+        if session.looks == 1 && keeper.offload_fallback() {
+            say("disk cache unavailable, keeping remaining pages in RAM");
+        }
+        if let Ok(mut latest) = progress.lock() {
+            *latest = Sweep {
+                looks: session.looks,
+                changes: session.changes,
+                dropped: session.dropped,
+                left_out: session.left_out,
+                low_memory: *pressure,
+                ram_mib: resident >> 20,
+                cache_mib: cached >> 20,
+                trace_mib: changes.bytes >> 20,
+                fallback: keeper.offload_fallback(),
+                disk_low,
+                checkpointing: false,
+                saved_ms: session.memory_ms.unwrap_or_default(),
+            };
+        }
         let take = begin.elapsed();
         if told.elapsed() >= Duration::from_secs(60) || (session.looks == 1) {
             told = Instant::now();
@@ -272,6 +462,18 @@ fn looks(
                 all.changes,
                 changes.bytes >> 20
             ));
+            say(&format!(
+                "page data: {} MiB in RAM, {} MiB on the recording drive",
+                resident >> 20,
+                cached >> 20
+            ));
+            if disk_low {
+                say("low free space for the next checkpoint, consider ending the recording");
+            }
+        }
+        if *pressure {
+            say("low available RAM, ending the recording and saving the last look");
+            break;
         }
         if is_over() || !game.is_running() {
             // Whoever holds the key looks at the game and not at this.
@@ -280,8 +482,15 @@ fn looks(
             break;
         }
         if saved.elapsed() >= options.save {
+            if let Ok(mut latest) = progress.lock() {
+                latest.checkpointing = true;
+            }
             save(keeper, folder)?;
             session.memory_ms = Some(session.ms);
+            if let Ok(mut latest) = progress.lock() {
+                latest.checkpointing = false;
+                latest.saved_ms = session.ms;
+            }
             saved = Instant::now();
         }
         keep(folder, session)?;
@@ -289,6 +498,8 @@ fn looks(
             std::thread::sleep(TICK);
         }
     }
+    // Stop the microphone and pictures before packing a potentially large final file.
+    ended.store(true, Ordering::Relaxed);
     session.ms = now();
     // When the game ended by itself, its world was probably gone before. A copy from the
     // middle is better then.
@@ -296,6 +507,9 @@ fn looks(
         say("saving the game's memory");
         save(keeper, folder)?;
         session.memory_ms = Some(session.ms);
+    }
+    if let Ok(mut latest) = progress.lock() {
+        latest.saved_ms = session.memory_ms.unwrap_or_default();
     }
     keep(folder, session)
 }
@@ -331,7 +545,14 @@ struct Side {
     shooter: Shooter,
     sheets: Sheets,
     voice: Option<AudioRecorder>,
+    final_mic: Option<crate::audio::MicReading>,
+    last_mic_state: &'static str,
     marks: u32,
+    key_marks: u32,
+    last_key_ms: u32,
+    next_update: Instant,
+    picture_state: &'static str,
+    rdr2: bool,
     trouble: Vec<String>,
     folder: PathBuf,
     base: u64,
@@ -343,11 +564,15 @@ struct Side {
     spoke: Instant,
     /// When a picture was tried last, for a picture that is due, and when one was kept.
     tried: Option<Instant>,
+    follow_up: Option<Instant>,
     kept: Option<(Instant, Frame)>,
     asked: Option<Instant>,
     /// Since when no picture can be taken, and whether that was said.
     unseen: Instant,
     told_unseen: bool,
+    unavailable: u32,
+    blank: u32,
+    duplicates: u32,
     /// Something to say.
     news: Option<String>,
 }
@@ -392,7 +617,16 @@ impl Side {
             shooter: Shooter::new(options.folder.clone(), "play", started).with_room(ROOM),
             sheets: Sheets::new(&options.folder),
             voice,
+            final_mic: None,
+            last_mic_state: "off",
             marks: 0,
+            key_marks: 0,
+            last_key_ms: 0,
+            next_update: started,
+            picture_state: "waiting",
+            rdr2: Path::new(&session.exe)
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("RDR2.exe")),
             trouble,
             folder: options.folder.clone(),
             base: session.base,
@@ -402,16 +636,89 @@ impl Side {
             speaking: 0,
             spoke: started,
             tried: None,
+            follow_up: None,
             kept: None,
             asked: None,
             unseen: started,
             told_unseen: false,
+            unavailable: 0,
+            blank: 0,
+            duplicates: 0,
             news: None,
         })
     }
 
     fn now(&self) -> u32 {
         u32::try_from(self.started.elapsed().as_millis()).unwrap_or(u32::MAX)
+    }
+
+    /// A small, replaceable heartbeat for a separate display. Nothing in the
+    /// capture path waits for a reader or depends on this file being writable.
+    fn publish(&mut self, options: &Options, sweep: Option<&Mutex<Sweep>>, ended_ms: Option<u32>) {
+        let saving = ended_ms.is_some();
+        if !saving && Instant::now() < self.next_update {
+            return;
+        }
+        self.next_update = Instant::now() + Duration::from_secs(1);
+        let memory = sweep
+            .and_then(|m| m.lock().ok().map(|s| *s))
+            .unwrap_or_default();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let mic = self
+            .voice
+            .as_ref()
+            .map(AudioRecorder::input_level)
+            .or(self.final_mic);
+        if let Some(level) = &mic {
+            if self.last_mic_state != level.state && !saving {
+                let warning = match level.state {
+                    "no_data" => Some("no new microphone data for three seconds"),
+                    "stopped" => Some("microphone recording has stopped"),
+                    "quiet" => {
+                        Some("microphone very quiet for eight seconds, check mute if speaking")
+                    }
+                    "signal" if matches!(self.last_mic_state, "quiet" | "no_data") => {
+                        Some("microphone signal resumed")
+                    }
+                    _ => None,
+                };
+                if let Some(line) = warning {
+                    self.news = Some(line.into());
+                }
+            }
+            self.last_mic_state = level.state;
+        }
+        let update = serde_json::json!({
+            "schema": "sledgehammer.live/1",
+            "updated": now.as_secs(),
+            "ms": ended_ms.unwrap_or_else(|| self.now()),
+            "limit_s": options.longest.as_secs(),
+            "rdr2": self.rdr2,
+            "saving": saving,
+            "screens_only": sweep.is_none(),
+            "offload": options.offload,
+            "memory": memory,
+            "warmup": LEARNS,
+            "foreground": crate::capture::game_in_front(),
+            "feed": if self.shooter.exhausted() { "limit" } else { self.picture_state },
+            "pictures": self.shooter.count(),
+            "age_s": self.kept.as_ref().map_or(0, |(at, _)| at.elapsed().as_secs()),
+            "duplicates": self.duplicates,
+            "blank": self.blank,
+            "unavailable": self.unavailable,
+            "marks": self.marks,
+            "key_marks": self.key_marks,
+            "last_key_ms": self.last_key_ms,
+            "voice": mic.is_some(),
+            "voice_requested": options.voice,
+            "mic": mic,
+            "warnings": self.trouble.len(),
+        });
+        let temp = self.folder.join("live.part");
+        let _ = std::fs::write(&temp, update.to_string())
+            .and_then(|()| std::fs::rename(&temp, self.folder.join("live.json")));
     }
 
     /// Looks at everything once. Says whether the recording shall end.
@@ -444,29 +751,42 @@ impl Side {
         let Some(every) = options.pictures else {
             return end;
         };
+        if self.shooter.exhausted() {
+            return end;
+        }
         let apart = |t: Option<Instant>, by: Duration| t.is_none_or(|t| t.elapsed() >= by);
         // The key always gets a picture. The others can come many times in a row.
         if pressed || (wants && apart(self.asked, APART)) {
             self.asked = Some(Instant::now());
-            self.picture("mark", true);
+            self.picture("mark", true, options.picture_size);
+            self.follow_up = Some(Instant::now() + Duration::from_secs(1));
+        } else if self.follow_up.is_some_and(|at| Instant::now() >= at) {
+            self.follow_up = None;
+            self.tried = Some(Instant::now());
+            self.picture("after", false, options.picture_size);
         } else if apart(self.tried, every) {
             self.tried = Some(Instant::now());
-            self.picture("play", false);
+            self.picture("play", false, options.picture_size);
         }
         end
     }
 
-    fn picture(&mut self, label: &str, always: bool) {
+    fn picture(&mut self, label: &str, always: bool, side: u32) {
         // The game is not in front, or its window is too small: nothing to see.
         let at = self.now();
-        let frame = match crate::capture::game_window_full() {
-            Ok((frame, _)) => frame,
+        let attempt = crate::capture::game_window(side);
+        let frame = match attempt {
+            Ok(frame) if !frame.is_blank() => frame,
+            Ok(_) => {
+                self.picture_state = "blank";
+                self.blank += 1;
+                self.unseen("the window looks blank, check borderless mode");
+                return;
+            }
             Err(why) => {
-                // Nobody should play for an hour and find out then.
-                if !self.told_unseen && self.unseen.elapsed() > UNSEEN {
-                    self.told_unseen = true;
-                    self.news = Some(format!("no pictures right now: {why}"));
-                }
+                self.picture_state = "unavailable";
+                self.unavailable += 1;
+                self.unseen(&why);
                 return;
             }
         };
@@ -475,22 +795,46 @@ impl Side {
             self.told_unseen = false;
             self.news = Some("pictures of the game arrive".into());
         }
-        let frame = frame.resize_fit(DEFAULT_MAX_SIDE);
-        let same = self
-            .kept
-            .as_ref()
-            .is_some_and(|(when, last)| when.elapsed() < SAME && last.differs(&frame) < OTHER);
+        let same = self.kept.as_ref().is_some_and(|(when, last)| {
+            when.elapsed() < SAME && last.differences_up_to(&frame, OTHER) < OTHER
+        });
         if same && !always {
+            self.picture_state = "unchanged";
+            self.duplicates += 1;
             return;
         }
+        let transition = label == "play"
+            && self
+                .kept
+                .as_ref()
+                .is_some_and(|(_, last)| last.diff_score(&frame) >= 55.0);
+        let label = if transition { "transition" } else { label };
         let stored = (self.shooter).store(&frame, at.into(), label, DEFAULT_QUALITY, false);
-        let done = stored.and_then(|shot| self.sheets.add(&frame, at, &shot.file));
-        self.kept = Some((Instant::now(), frame));
+        self.picture_state = if stored.is_ok() {
+            "saved"
+        } else {
+            "write_error"
+        };
+        if transition && stored.is_ok() {
+            self.follow_up = Some(Instant::now() + Duration::from_secs(1));
+        }
+        let done = stored.and_then(|shot| {
+            let result = self.sheets.add(&frame, at, &shot.file);
+            self.kept = Some((Instant::now(), frame));
+            result
+        });
         if let Err(why) = done {
             let new = !self.trouble.contains(&why);
             if new && self.trouble.len() < 20 {
                 self.trouble.push(why);
             }
+        }
+    }
+
+    fn unseen(&mut self, why: &str) {
+        if !self.told_unseen && self.unseen.elapsed() > UNSEEN {
+            self.told_unseen = true;
+            self.news = Some(format!("no pictures right now: {why}"));
         }
     }
 
@@ -559,7 +903,13 @@ impl Side {
                 writeln!(file, "{line}")
             });
         match written {
-            Ok(()) => self.marks += 1,
+            Ok(()) => {
+                self.marks += 1;
+                if matches!(mark.by, MarkedBy::Key) {
+                    self.key_marks += 1;
+                    self.last_key_ms = mark.t_ms;
+                }
+            }
             Err(e) => self.trouble.push(format!("a mark is lost: {e}")),
         }
     }
@@ -569,7 +919,23 @@ impl Side {
             self.trouble.push(why);
         }
         if let Some(voice) = self.voice.take() {
-            let lost = voice.stop().dropped_buffers;
+            let (audio, level) = voice.finish_narration();
+            self.final_mic = Some(level);
+            if audio.pcm_bytes == 0 {
+                self.trouble.push("no microphone audio was written".into());
+            } else {
+                if !level.heard {
+                    self.trouble
+                        .push("microphone recording stayed silent or very quiet".into());
+                }
+                if level.state == "stopped" {
+                    self.trouble
+                        .push("microphone capture stopped before the recording ended".into());
+                } else if level.interrupted {
+                    self.trouble.push("no new microphone data arrived for at least three seconds during the recording".into());
+                }
+            }
+            let lost = audio.dropped_buffers;
             if lost > 0 {
                 self.trouble
                     .push(format!("{lost} pieces of the voice are lost"));

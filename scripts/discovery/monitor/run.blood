@@ -1,0 +1,122 @@
+namespace monitor
+
+@derive(std.Json)
+priv struct Sweep {
+    looks: u64 = 0
+    changes: u64 = 0
+    dropped: u64 = 0
+    left_out: u64 = 0
+    low_memory: bool = false
+    ram_mib: u64 = 0
+    cache_mib: u64 = 0
+    trace_mib: u64 = 0
+    fallback: bool = false
+    disk_low: bool = false
+    checkpointing: bool = false
+    saved_ms: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Mic {
+    state: str = ""
+    db: i64 = -96
+    quiet_s: u64 = 0
+    heard: bool = false
+    interrupted: bool = false
+    dropped: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Live {
+    schema: str = ""
+    updated: u64 = 0
+    ms: u64 = 0
+    limit_s: u64 = 0
+    rdr2: bool = false
+    saving: bool = false
+    screens_only: bool = false
+    offload: bool = false
+    memory: Sweep = Sweep {}
+    warmup: u64 = 0
+    foreground: bool = false
+    feed: str = "waiting"
+    pictures: u64 = 0
+    age_s: u64 = 0
+    duplicates: u64 = 0
+    blank: u64 = 0
+    unavailable: u64 = 0
+    marks: u64 = 0
+    key_marks: u64 = 0
+    last_key_ms: u64 = 0
+    voice: bool = false
+    voice_requested: bool = false
+    mic: Option<Mic> = .None
+    warnings: u64 = 0
+}
+
+priv fn page_data(s: Live) -> str {
+    if s.screens_only { return "No memory copy" }
+    if s.memory.looks == 0 { return "Measuring" }
+    if s.memory.fallback { return "Cache error  /  using RAM" }
+    if s.offload { return "${s.memory.ram_mib} MiB RAM  /  ${s.memory.cache_mib} MiB cached" }
+    "${s.memory.ram_mib} MiB RAM"
+}
+
+priv fn sound(s: Live) -> (str, bool) {
+    if !s.voice && !s.voice_requested {
+        if s.saving { return ("Off", false) }
+        return ("Off  /  start with --voice", false)
+    }
+    if !s.voice { return ("Could not open", true) }
+    let .Some(mic) = s.mic else { return ("No meter available", true) }
+    if mic.state == "stopped" { return ("Capture stopped", true) }
+    if mic.state == "no_data" { return ("No audio data", true) }
+    if !s.saving && mic.state == "quiet" { return ("Quiet for ${timer(mic.quiet_s)}", true) }
+    if s.saving && mic.interrupted { return ("Audio interrupted", true) }
+    if mic.dropped == 1 { return ("1 audio warning", true) }
+    if mic.dropped > 1 { return ("${mic.dropped} audio warnings", true) }
+    if s.saving {
+        if mic.heard { return ("Signal detected", false) }
+        return ("No clear signal", true)
+    }
+    if mic.state == "starting" { return ("Starting", false) }
+    if mic.db <= -96 { return ("Listening", false) }
+    ("${mic.db} dBFS", false)
+}
+
+priv struct Run {
+    status: str
+    reason: str = ""
+    capture_only: bool = false
+    live: Live
+}
+
+// Keep I/O fixed as the frame list and memory trace grow.
+priv fn small_file(folder: str, name: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(std.path.join(folder, name), 8192) ?? std.bytes.Bytes.new()
+    bytes.to_str() ?? ""
+}
+
+priv fn read_run(folder: str) -> Run needs { std.sys.Fs } {
+    let state = std.json.Value.parse(small_file(folder, "status.json")) ?? .Null
+    let key = state.get("status") ?? .Null
+    let reason = state.get("reason") ?? .Null
+    let capture = state.get("capture_only") ?? .Null
+    let live = std.json.decode<Live>(small_file(folder, "live.json")) ?? Live {}
+    let valid = live.schema == "sledgehammer.live/1" && live.ms <= 4294967295 && live.limit_s <= 86400
+    Run {
+        status: key.as_str() ?? "unknown"
+        reason: reason.as_str() ?? ""
+        capture_only: capture.as_bool() ?? false
+        live: if valid { live } else { Live {} }
+    }
+}
+
+priv fn pad(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn timer(seconds: u64) -> str {
+    let short = "${pad(seconds / 60 % 60)}:${pad(seconds % 60)}"
+    if seconds >= 3600 { "${seconds / 3600}:$short" } else { short }
+}

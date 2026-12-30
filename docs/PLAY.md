@@ -6,6 +6,8 @@ Nobody has to walk, stop and buy on command. It fits a first playthrough: every 
 
 Windows, 64-bit and single player only. Nothing is loaded into the game, and nothing in it is changed or paused. The [safety gate](ARCHITECTURE.md#2-hard-rules) checks the game first, and its refusal is final. Developer only: nothing here ships to players.
 
+For an installation inventory, one startup snapshot or automatic local screenshot review, start with [passive discovery](PASSIVE.md). The commands here expose the recorder and memory matcher separately.
+
 ## Record
 
 Start the game, load a save, and set the game to **borderless window**. Then:
@@ -30,16 +32,23 @@ Wait for "the game's own noise is known", about a minute. Then play.
 | `--every <seconds>` | From one look over the memory to the next (default 10) |
 | `--quick <seconds>` | From one glance to the next at the places where a small number changed lately (default 1, 0 for none) |
 | `--pictures <seconds>` | From one picture to the next (default 3, 0 for none) |
+| `--picture-size <pixels>` | Longest side of the screenshot from 640 to 2560 (default 1280) |
+| `--screens-only` | Pictures and marks, plus optional voice, without a copy of game memory. Requires an executable name and pictures. Use [passive review](PASSIVE.md) afterwards |
+| `--offload` | Put fixed data in a private temporary file on the recording drive between saves. Requires memory capture |
 | `--save <minutes>` | From one copy of the memory to the next (default 20) |
 | `--minutes <N>` | End by itself (default 240) |
 | `--threads <N>` | Threads that read the memory (default 2) |
 | `--follow <learned.json>` | Watch the values that an earlier session found, and mark and picture each jump |
 
-**What it needs:** free memory of a quarter more than the game uses, besides 3 GB, because it keeps a copy to compare with. It says so at the start when that is missing. It does not watch the memory afterwards, so close what else needs much, such as a compiler or a game engine. A file named `stop` in the session's folder ends it cleanly too.
+**Memory.** A full recording checks for approximately 1.25 times the game's private writable data plus 3 GiB of headroom before starting. During sweeps it checks available physical and commit memory and saves early below 1.5 GiB. These checks cannot guarantee a minimum during sudden allocations. A file named `stop` in the session's folder ends it cleanly too.
+
+The recorder retains only nonzero page payloads, preserves a separate readable-page mask and retires expired noise history. The scratch file used by `--offload` contains uncompressed private game data until closed. Page payloads in RAM and in the cache are reported separately from total process memory. Checkpoints compress in bounded batches with up to four workers. The last successful checkpoint remains in place while a new one is written.
+
+The recorder replaces `live.json` about once a second. It contains counts and capture health, including an optional microphone meter. It contains no samples, frames or game addresses. Use the [passive play monitor](PASSIVE.md#second-monitor-window) for a live window. With `--voice`, the recorder also logs missing audio data after three seconds, very quiet input after eight seconds, and signal recovery. Check `capture.json` for problems after the recording ends.
 
 **Pictures are only taken while the game is in front.** It says "pictures of the game arrive" when the first is there, and tells when none could be taken for 20 seconds.
 
-**What it leaves out:** a picture that is the same as the one before. Pictures end at 9,000 or 2 GB. An overlay on top of the game is in the pictures too.
+**Picture coverage.** The recorder skips blank frames and suppresses duplicates for up to 30 seconds. A mark or a large change in brightness triggers a follow-up attempt a second later. Pictures end at 9,000 or 2 GiB. The rest of the recording has separate storage costs. Overlays can appear in pictures. See `capture.json` for counts and warnings.
 
 **Everything stays in that folder on your PC.** It holds pictures of the game, your voice and the game's data, though not its code. Never put it anywhere shared.
 

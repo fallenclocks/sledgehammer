@@ -231,6 +231,21 @@ fn a_folder_becomes_a_table_step_by_step() {
     let gold = serde_json::from_value(gold).unwrap();
     answers.values.insert("player.gold".into(), gold);
 
+    // A matching display copy can survive every sample and another launch.
+    // Choosing the top result must not give it the readings of both.
+    let mut tied = state.clone();
+    let matches = tied.numbers.get_mut("player.gold").unwrap();
+    matches.restarted = true;
+    let mut copy = matches.places[0].clone();
+    copy.offset += 4;
+    matches.places.push(copy);
+    assert!(matches.best().is_some() && matches.sure().is_none());
+    let pending = made(&wanted, &answers, &known, &[], &tied);
+    assert!(pending.proofs["player.gold"].on_screen.is_empty());
+    assert_ne!(pending.proofs["player.gold"].trust(), Trust::Proven);
+    let page = found.page(&wanted, &tied.numbers, &tied.walks);
+    assert!(page.contains("2 candidates still agree"), "{page}");
+
     // Everything is answered. Do the ways hold in another start?
     assert_eq!(next(&state, &answers, &[], playing).what, Do::RestartGame);
     let again = Now {
@@ -397,6 +412,48 @@ fn what_does_not_hold_is_said() {
     assert!(look("a lot").is_err());
     assert_eq!((numbers.shown.len(), numbers.places.len()), (1, some));
     assert!(numbers.sure().is_none(), "it never changed");
+}
+
+#[test]
+fn equal_readings_do_not_make_two_different_fields_one() {
+    let known = known(None);
+    let mut numbers: Numbers = serde_json::from_value(json!({
+        "shown": ["70", "65"], "restarted": true,
+        "places": [
+            {"global": 16, "steps": [], "offset": 4, "type": "i32", "moved": true},
+            {"global": 24, "steps": [], "offset": 4, "type": "i32", "moved": true}
+        ]
+    }))
+    .unwrap();
+    let read = |other: u64, amount: u64| {
+        move |address| {
+            let value = match address {
+                a if a == PROGRAM + 16 => 100,
+                a if a == PROGRAM + 24 => other,
+                104 | 204 => amount,
+                _ => return None,
+            };
+            Some(value.to_le_bytes())
+        }
+    };
+    // Older state has no information about whether the routes coincide.
+    assert!(numbers.ambiguous() && numbers.sure().is_none());
+    numbers
+        .look(&known, &at(&[], &read(100, 50)), "50")
+        .unwrap();
+    assert!(numbers.same_field && numbers.sure().is_some());
+    // The same two routes split on a scene change. Both still agree with the HUD.
+    numbers
+        .look(&known, &at(&[], &read(200, 45)), "45")
+        .unwrap();
+    assert!(numbers.ambiguous() && numbers.sure().is_none());
+    assert_eq!(numbers.places.len(), 2);
+    // A failed sample must not manufacture a shared destination.
+    assert_eq!(
+        numbers.look(&known, &at(&[], &read(100, 45)), "40"),
+        Ok(Found::Nowhere(2))
+    );
+    assert!(numbers.ambiguous());
 }
 
 #[test]
@@ -621,6 +678,24 @@ fn a_clock_is_found_by_watching_it_run() {
     let mut numbers = Numbers::default();
     assert!(matches!(look(&mut numbers, "12:10"), Found::Left(n) if n > 500));
     assert!(!numbers.ran && numbers.best().is_none());
+}
+
+#[test]
+fn a_deferred_step_has_a_serializable_next_action() {
+    let wanted = wanted();
+    let known = known(None);
+    let answers = Answers::new("b");
+    let state = State::default();
+    let now = Now {
+        pid: Some(4),
+        loaded: true,
+    };
+    let next = state.next(&wanted, &answers, &Made::default(), now);
+    assert_eq!(next.what, Do::Run(NAMES_IN_DATA));
+    let found = known.candidates(&wanted, &answers, &state.walks, "b");
+    let pending = next.sorted(&found, &wanted, &state.numbers, &state.walks);
+    assert_eq!(serde_json::to_value(&pending).unwrap()["do"], "resume");
+    assert!(pending.text.contains(NAMES_IN_DATA));
 }
 
 #[test]

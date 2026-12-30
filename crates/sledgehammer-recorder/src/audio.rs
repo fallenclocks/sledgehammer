@@ -9,6 +9,8 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+#[cfg(any(windows, test))]
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -1027,6 +1029,87 @@ mod winmm {
     }
 }
 
+/// A meter of *written* PCM. The monitor receives no samples and cannot open a microphone.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Signal {
+    latest: AtomicU32,
+    peak: AtomicU32,
+    last_buffer: AtomicU64,
+    last_sound: AtomicU64,
+    interrupted: AtomicBool,
+    dropped: AtomicU64,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Serialize)]
+pub(crate) struct MicReading {
+    pub(crate) state: &'static str,
+    db: i32,
+    quiet_s: u64,
+    pub(crate) heard: bool,
+    pub(crate) interrupted: bool,
+    dropped: u64,
+}
+
+#[cfg(any(windows, test))]
+impl Signal {
+    // About -51 dBFS. This indicates input energy and cannot identify speech.
+    const AUDIBLE: u32 = 96;
+    const STALL_MS: u64 = 3000;
+
+    fn written(&self, pcm: &[u8], ms: u64) {
+        if pcm.len() < 2 {
+            return;
+        }
+        // Count a missing feed even when it resumes between display updates.
+        // Receiving quiet PCM at the normal cadence is a healthy connection.
+        if ms.saturating_sub(self.last_buffer.load(Ordering::Relaxed)) >= Self::STALL_MS {
+            self.interrupted.store(true, Ordering::Relaxed);
+        }
+        let level = rms(pcm);
+        self.latest.store(level, Ordering::Relaxed);
+        self.peak.fetch_max(level, Ordering::Relaxed);
+        if level >= Self::AUDIBLE {
+            self.last_sound.store(ms.max(1), Ordering::Relaxed);
+        }
+        self.last_buffer.store(ms.max(1), Ordering::Release);
+    }
+
+    fn reading(&self, ms: u64, running: bool) -> MicReading {
+        let last = self.last_buffer.load(Ordering::Acquire);
+        let sound = self.last_sound.load(Ordering::Relaxed);
+        let quiet_s = ms.saturating_sub(sound) / 1000;
+        let peak = self.peak.swap(0, Ordering::Relaxed);
+        let late = ms.saturating_sub(last) >= Self::STALL_MS;
+        let state = if !running {
+            "stopped"
+        } else if late {
+            "no_data"
+        } else if last == 0 {
+            "starting"
+        } else if quiet_s >= 8 {
+            "quiet"
+        } else if peak >= Self::AUDIBLE {
+            "signal"
+        } else {
+            "listening"
+        };
+        MicReading {
+            state,
+            db: if peak == 0 {
+                -96
+            } else {
+                (20.0 * (f64::from(peak) / 32768.0).log10()).round() as i32
+            },
+            quiet_s,
+            heard: sound != 0,
+            interrupted: late || self.interrupted.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Synchronized Windows microphone recorder writing 16-bit PCM WAV audio and an atomic
 /// `sledgehammer.audio-sync/1` JSON sidecar.
 #[cfg(windows)]
@@ -1035,7 +1118,8 @@ pub struct AudioRecorder {
     actual_trace_start_ms: u64,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     event: std::sync::Arc<winmm::EventHandle>,
-    loudness: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    signal: std::sync::Arc<Signal>,
+    meter_start: std::time::Instant,
     thread: Option<std::thread::JoinHandle<AudioSyncMetadata>>,
 }
 
@@ -1095,8 +1179,9 @@ impl AudioRecorder {
         let stop_flag = std::sync::Arc::clone(&stop);
         let event_ref = std::sync::Arc::clone(&event);
         let worker_cfg = cfg.clone();
-        let loudness = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let louder = std::sync::Arc::clone(&loudness);
+        let signal = std::sync::Arc::new(Signal::default());
+        let meter_start = std::time::Instant::now();
+        let meter = std::sync::Arc::clone(&signal);
 
         let thread = match std::thread::Builder::new()
             .name("sledgehammer-audio".into())
@@ -1108,7 +1193,7 @@ impl AudioRecorder {
                     actual_trace_start_ms,
                     stop_flag,
                     event_ref,
-                    &louder,
+                    (&meter, meter_start),
                 )
             }) {
             Ok(handle) => handle,
@@ -1124,7 +1209,8 @@ impl AudioRecorder {
             actual_trace_start_ms,
             stop,
             event,
-            loudness,
+            signal,
+            meter_start,
             thread: Some(thread),
         })
     }
@@ -1138,7 +1224,32 @@ impl AudioRecorder {
     /// How loud the last tenth of a second was, from 0 to 32767.
     #[must_use]
     pub fn loudness(&self) -> u32 {
-        self.loudness.load(std::sync::atomic::Ordering::Relaxed)
+        let latest = self.signal.last_buffer.load(Ordering::Acquire);
+        if self.meter_start.elapsed().as_millis() > u128::from(latest) + 500 {
+            return 0;
+        }
+        self.signal.latest.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn input_level(&self) -> MicReading {
+        self.signal.reading(
+            self.meter_start.elapsed().as_millis() as u64,
+            self.is_running(),
+        )
+    }
+
+    pub(crate) fn finish_narration(mut self) -> (AudioSyncMetadata, MicReading) {
+        let running = self.is_running();
+        let end_ms = self.meter_start.elapsed().as_millis() as u64;
+        let meta = self.stop_inner();
+        // Include the last drained buffers and any error while finalizing the WAV.
+        let mut final_level = self.signal.reading(end_ms, running);
+        final_level.dropped = meta.dropped_buffers;
+        if meta.pcm_bytes == 0 {
+            final_level.heard = false;
+            final_level.state = "stopped";
+        }
+        (meta, final_level)
     }
 
     /// Exact monotonic trace timestamp (ms) recorded when `waveInStart` succeeded.
@@ -1196,7 +1307,7 @@ impl Drop for AudioRecorder {
 }
 
 /// The effective loudness of 16-bit sound.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn rms(pcm: &[u8]) -> u32 {
     let samples = pcm.as_chunks::<2>().0;
     let sum: f64 = samples
@@ -1204,6 +1315,53 @@ fn rms(pcm: &[u8]) -> u32 {
         .map(|s| f64::from(i16::from_le_bytes(*s)).powi(2))
         .sum();
     (sum / samples.len().max(1) as f64).sqrt() as u32
+}
+
+#[cfg(test)]
+#[test]
+fn a_late_buffer_remains_reportable_after_recovery_but_quiet_pcm_is_healthy() {
+    let signal = Signal::default();
+    for ms in (100..=10_000).step_by(100) {
+        signal.written(&[0, 0], ms);
+    }
+    let quiet = signal.reading(10_000, true);
+    assert_eq!(quiet.state, "quiet");
+    assert!(!quiet.interrupted);
+    signal.written(&[0, 64], 10_100);
+    assert!(!signal.reading(10_200, true).interrupted);
+    // No meter poll during the interruption.
+    signal.written(&[0, 64], 13_200);
+    let recovered = signal.reading(13_300, true);
+    assert_eq!(recovered.state, "signal");
+    assert!(recovered.interrupted);
+    assert!(recovered.heard);
+}
+
+#[cfg(test)]
+#[test]
+fn narration_meter_distinguishes_silence_from_a_stalled_device() {
+    let input = Signal::default();
+    assert_eq!(input.reading(500, true).state, "starting");
+    input.written(&[], 2000);
+    assert_eq!(input.reading(3000, true).state, "no_data");
+    input.written(&[0; 3200], 8000);
+    let silent = input.reading(8100, true);
+    assert_eq!(silent.state, "quiet");
+    assert!(!silent.heard);
+    assert_eq!(silent.db, -96);
+    input.written(&[0, 64, 0, 192], 8300);
+    input.written(&[0; 3200], 8400);
+    let audible = input.reading(8500, true);
+    assert!(audible.heard);
+    assert_eq!(audible.db, -6);
+    assert_eq!(audible.state, "signal");
+    assert_eq!(input.reading(8600, true).state, "listening");
+    assert_eq!(input.reading(11400, true).state, "no_data");
+    input.written(&[1, 0], 17200);
+    let pause = input.reading(17300, true);
+    assert_eq!(pause.state, "quiet");
+    assert!(pause.heard);
+    assert_eq!(input.reading(17400, false).state, "stopped");
 }
 
 #[cfg(windows)]
@@ -1214,7 +1372,7 @@ fn capture_worker(
     actual_trace_start_ms: u64,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     event: std::sync::Arc<winmm::EventHandle>,
-    loudness: &std::sync::atomic::AtomicU32,
+    (meter, start): (&Signal, std::time::Instant),
 ) -> AudioSyncMetadata {
     let mut last_checkpoint = std::time::Instant::now();
     let mut next_idx = 0usize;
@@ -1223,17 +1381,16 @@ fn capture_worker(
     while !stop.load(std::sync::atomic::Ordering::Acquire) {
         event.wait_ms(100);
         let mut write_dropped = 0u64;
-        let queue_dropped = session.drain_ready(&mut next_idx, |data| {
-            loudness.store(rms(data), std::sync::atomic::Ordering::Relaxed);
-            match wav.write_pcm_bytes(data) {
+        let queue_dropped =
+            session.drain_ready(&mut next_idx, |data| match wav.write_pcm_bytes(data) {
                 Ok(n) if n < data.len() => write_dropped = write_dropped.saturating_add(1),
                 Err(_) => write_dropped = write_dropped.saturating_add(1),
-                Ok(_) => {}
-            }
-        });
+                Ok(_) => meter.written(data, start.elapsed().as_millis() as u64),
+            });
         dropped_buffers = dropped_buffers
             .saturating_add(queue_dropped)
             .saturating_add(write_dropped);
+        meter.dropped.store(dropped_buffers, Ordering::Relaxed);
         if last_checkpoint.elapsed() >= std::time::Duration::from_secs(2) {
             if wav.checkpoint_header().is_err() {
                 // The file cursor may still be inside the header.
@@ -1256,10 +1413,11 @@ fn capture_worker(
         }
     }
 
+    let end_ms = start.elapsed().as_millis() as u64;
     session.stop_and_drain_all(next_idx, |data| match wav.write_pcm_bytes(data) {
         Ok(n) if n < data.len() => dropped_buffers = dropped_buffers.saturating_add(1),
         Err(_) => dropped_buffers = dropped_buffers.saturating_add(1),
-        Ok(_) => {}
+        Ok(_) => meter.written(data, end_ms),
     });
 
     finish_capture(wav, &cfg, actual_trace_start_ms, dropped_buffers)

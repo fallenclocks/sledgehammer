@@ -1,0 +1,145 @@
+namespace monitor
+
+// The monitor sees counters only. Suggestions are optional experiments, never
+// assertions about what the player did or what a particular screen contains.
+@derive(Copy, Eq)
+priv enum Tone { Good, Caution, Bad, Quiet }
+
+priv struct Advice {
+    label: str
+    title: str
+    detail: str
+    tone: Tone = .Quiet
+    optional: bool = false
+    recording: bool = false
+}
+
+priv fn note(tone: Tone, label: str, title: str, detail: str) -> Advice {
+    Advice { tone, label: label.clone(), title: title.clone(), detail: detail.clone() }
+}
+
+priv fn attention(label: str, title: str, detail: str) -> Advice {
+    Advice { tone: .Caution, label: label.clone(), title: title.clone(), detail: detail.clone(), recording: true }
+}
+
+priv fn idea(n: u64, rdr2: bool) -> Advice {
+    let tip = match n % 5 {
+        0 => if rdr2 {
+            ("Open your satchel", "Pause on an item with a visible count for a few seconds, then return to the world.")
+        } else {
+            ("Show an item count", "Open your inventory and pause on a stack for a few seconds. Close the menu.")
+        }
+        1 => ("Walk, jog, then rest", "Keep the HUD visible. Try a short jog in a safe area, then stand still while your stamina recovers.")
+        2 => ("Compare two views", "Open the map, zoom once and wait a few seconds. Return to the same spot in the world.")
+        3 => if rdr2 {
+            ("Try a change of pace", "If your horse is nearby, stand beside it, mount up and pause. Dismount in the same place.")
+        } else {
+            ("Switch equipment", "Select a different tool, pause, then select the original one. Keep the counters in view.")
+        }
+        _ => ("Repeat one change", "Repeat a small action from earlier. Tap F8 as a visible number changes to help compare both moments.")
+    }
+    Advice { label: "Recording", title: tip.0, detail: tip.1, tone: .Good, optional: true, recording: true }
+}
+
+priv fn advise(run: Run, now: u64, skip: u64) -> Advice {
+    let s = run.live
+    if run.status == "failed" {
+        let why = if run.reason.is_empty() { "Check progress.log in the recording folder." } else { run.reason }
+        return note(.Bad, "Run failed", "Check the recording", why)
+    }
+    if run.status == "saved under memory pressure" {
+        return note(.Caution, "Saved early", "The recorder ran low on memory",
+            "The recording is saved. Close the game before running a separate review.")
+    }
+    if s.memory.low_memory {
+        return note(.Caution, "Low memory", "Saving early to protect the game",
+            "Let the recorder finish. Close the game before reviewing the saved session.")
+    }
+    if run.status == "finished" {
+        if s.schema.is_empty() {
+            return note(.Caution, "Finished", "No live frame count available",
+                "Check capture.json in the recording folder before relying on the pictures.")
+        }
+        if s.pictures == 0 {
+            return note(.Caution, "Finished", "No pictures were saved",
+                "Check the recording log. Keep the game in front in borderless mode on the next run.")
+        }
+        if sound(s).1 {
+            return note(.Caution, "Finished", "Check the narration",
+                "The microphone reported an issue. Check voice.wav and capture.json before relying on the audio.")
+        }
+        if run.capture_only {
+            return note(.Good, "Saved", "Recording complete", "The files are ready for a separate review when you want one.")
+        }
+        return note(.Good, "Finished", "Your review is ready",
+            "Open review/index.html in the recording folder to browse highlights and readings.")
+    }
+    if run.status == "reviewing screenshots" {
+        return note(.Quiet, "Reviewing", "Reading the saved pictures",
+            "Capture has stopped. The game can be closed while Sledgehammer prepares the local review.")
+    }
+    if run.status == "starting recorder" {
+        return note(.Quiet, "Starting", "Waiting for the recorder", "Return to the game. The first picture will confirm the feed.")
+    }
+    if run.status != "recording" {
+        return note(.Caution, "No status", "Waiting for a recording update", "Check status.json and progress.log if this continues.")
+    }
+    if s.saving {
+        return note(.Quiet, "Saving", "Finishing the recording", "Keep the game loaded until the recorder finishes saving.")
+    }
+    if s.updated == 0 || (now > s.updated && now - s.updated > 6) {
+        return note(.Caution, "No signal", "Recorder updates are late",
+            "Check recorder.log and status.json. The numbers here are the last available counts.")
+    }
+    if s.memory.disk_low {
+        return attention("Low disk space", "Consider finishing this run",
+            "The recording drive may run short of space for the next checkpoint. Hold F8 while the game is loaded to save now.")
+    }
+    if s.feed == "limit" || s.feed == "write_error" {
+        return attention("Check storage", "Pictures are no longer saving",
+            "Hold F8 in the game to finish. Check the picture limit and free disk space before another run.")
+    }
+    if s.voice_requested && !s.voice {
+        return attention("Mic unavailable", "Narration is off",
+            "The microphone could not open. Check the default Windows input and microphone permission, then start a new run with voice enabled.")
+    }
+    if s.mic is .Some(mic) {
+        if mic.state == "stopped" || mic.state == "no_data" {
+            return attention("Check microphone", "No new audio is being saved",
+                "Check your input device and free disk space. If the meter stays silent, finish this run and restart the recorder.")
+        }
+        if mic.state == "quiet" && !mic.heard {
+            return attention("Check microphone", "No clear signal yet",
+                "Say a few words and watch the level. If it stays quiet, check mute and the default Windows microphone.")
+        }
+    }
+    if !s.foreground {
+        return attention("Game in background", "Bring the game to the front",
+            "Pictures and F8 marks need the game in front. The recording clock is still running.")
+    }
+    if s.feed == "blank" {
+        return attention("Blank picture", "Wait for a clear picture",
+            "A loading screen can be blank. If this persists, check borderless window mode.")
+    }
+    if s.feed == "unavailable" || s.pictures == 0 {
+        return attention("Waiting for picture", "Check the game window",
+            "Keep the game visible in borderless mode. Wait for the next picture attempt.")
+    }
+    if s.limit_s > 0 && s.ms / 1000 + 15 >= s.limit_s {
+        return note(.Quiet, "Ending soon", "Stay in the game", "Keep the world loaded while the recorder takes its final readings.")
+    }
+    if !s.screens_only && s.memory.looks < s.warmup {
+        return Advice {
+            label: "Warming up", title: "Settle into the game", tone: .Quiet, recording: true
+            detail: "Pictures are saving. Stay still for a moment while the recorder learns which memory changes happen on their own."
+        }
+    }
+    if s.key_marks > 0 && s.ms >= s.last_key_ms && s.ms - s.last_key_ms < 5000 {
+        return Advice {
+            label: "Recording", title: "Mark saved", tone: .Good, recording: true
+            detail: "Keep the result on screen for a moment so the recorder can capture what happened next."
+        }
+    }
+    let since_mark = if s.ms >= s.last_key_ms { s.ms - s.last_key_ms } else { 0 }
+    idea(s.key_marks % 5 + since_mark / 90000 + skip % 5, s.rdr2)
+}

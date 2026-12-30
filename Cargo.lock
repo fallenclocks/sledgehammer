@@ -855,6 +855,7 @@ dependencies = [
 name = "sledgehammer-recorder"
 version = "0.0.0"
 dependencies = [
+ "fs4",
  "iced-x86",
  "jpeg-decoder",
  "serde",

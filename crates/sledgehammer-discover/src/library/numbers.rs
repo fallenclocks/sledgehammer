@@ -133,6 +133,10 @@ pub struct Numbers {
     pub shown: Vec<String>,
     /// The places that had them all.
     pub places: Vec<Spot>,
+    /// Multiple routes resolved to the same field and representation at the
+    /// last successful comparison. Never persist the process address itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub same_field: bool,
     /// They were found in one start of the game and were right in another.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restarted: bool,
@@ -303,10 +307,10 @@ impl Where<'_> {
         Some(at)
     }
 
-    fn bytes(&self, spot: &Spot) -> Option<[u8; 8]> {
+    fn location(&self, spot: &Spot) -> Option<u64> {
         if let Some(global) = spot.global {
             let Some(steps) = &spot.steps else {
-                return (self.word)(self.base + global);
+                return self.base.checked_add(global);
             };
             let path = Path {
                 global,
@@ -314,26 +318,35 @@ impl Where<'_> {
                 offset: spot.offset,
             };
             let word = |at: u64| Some(u64::from_le_bytes((self.word)(at)?));
-            return (self.word)(path.place(self.base, &word)?);
+            return path.place(self.base, &word);
         }
         let to = |(thing, path): &(usize, Vec<u32>)| self.object(*thing, path);
         let at = spot.from.iter().find_map(to)?;
-        (self.word)(at.checked_add(spot.offset.into())?)
+        at.checked_add(spot.offset.into())
+    }
+
+    fn bytes(&self, spot: &Spot) -> Option<[u8; 8]> {
+        (self.word)(self.location(spot)?)
     }
 }
 
 impl Numbers {
-    /// The only place that is left, after it changed with the screen.
+    /// More than one candidate, without evidence that all read one field.
     #[must_use]
-    pub fn sure(&self) -> Option<&Spot> {
-        match self.places.as_slice() {
-            [one] if one.moved && self.holds(one) => Some(one),
-            _ => None,
-        }
+    pub fn ambiguous(&self) -> bool {
+        self.places.len() > 1 && !self.same_field
     }
 
-    /// The place to take: the only one that is left, or the first of a few that stayed together
-    /// so often that they must be copies of one value.
+    /// One matching field after it changed with the screen. Keep all paths
+    /// for later comparisons in case they diverge on another load.
+    #[must_use]
+    pub fn sure(&self) -> Option<&Spot> {
+        let first = self.places.first()?;
+        (!self.ambiguous() && self.places.iter().all(|p| p.moved && self.holds(p))).then_some(first)
+    }
+
+    /// The first candidate to review after enough observations. Several
+    /// synchronised fields can still agree. Use `sure` for a unique match.
     #[must_use]
     pub fn best(&self) -> Option<&Spot> {
         let enough = match self.ran {
@@ -357,6 +370,7 @@ impl Numbers {
         // Those that are here already had only the numbers since they were found.
         self.places.retain(|p| p.moved && p.steps.is_none());
         self.places.extend(spots);
+        self.same_field = false;
         self.shown = shown.to_vec();
         self.restarted = false;
     }
@@ -407,15 +421,23 @@ impl Numbers {
             }
             self.shown.push(text.into());
             self.places = left;
+            self.same_field = false;
             self.ran = ran;
             return Ok(Found::Left(self.places.len()));
         }
         let before: Vec<Shown> = self.shown.iter().filter_map(|s| Shown::parse(s)).collect();
         let mut left = Vec::new();
+        let mut first = None;
+        let mut same_field = true;
         for spot in &self.places {
-            let Some(bytes) = at.bytes(spot).filter(|b| spot.fits(*b, shown)) else {
+            let Some(location) = at.location(spot) else {
                 continue;
             };
+            let Some(bytes) = (at.word)(location).filter(|b| spot.fits(*b, shown)) else {
+                continue;
+            };
+            let key = (location, spot.value, spot.divide, spot.minutes_behind);
+            same_field &= *first.get_or_insert(key) == key;
             let mut spot = spot.clone();
             spot.moved |= before.iter().any(|b| !spot.fits(bytes, *b));
             left.push(spot);
@@ -432,6 +454,7 @@ impl Numbers {
         }
         self.places = left;
         let count = self.places.len();
+        self.same_field = count > 1 && same_field;
         Ok(if new {
             Found::Left(count)
         } else {

@@ -959,6 +959,14 @@ impl Candidates {
                         false => ". It has to change in the game and be passed again",
                     }
                 );
+                if found.ambiguous() {
+                    let _ = writeln!(
+                        out,
+                        "       {} candidates still agree. Check for different routes to one field \
+                         or a display copy before choosing.",
+                        found.places.len()
+                    );
+                }
                 for spot in found.places.iter().take(TOLD) {
                     if spot.steps.is_some() {
                         let _ = writeln!(out, "       by a way: {}", spot.answer());

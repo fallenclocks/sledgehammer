@@ -279,7 +279,7 @@ fn run(request: Request) -> Result<ExitCode, String> {
         let game = open_game(pid.ok_or("--walks and --stands need the running game")?)?;
         let sizes = known(&work)?.sizes();
         follow(&mut work, &wanted, &request.moves, &game, &sizes)?;
-        println!();
+        eprintln!();
     }
     let mut made;
     let next = loop {
@@ -337,6 +337,7 @@ fn run(request: Request) -> Result<ExitCode, String> {
             "work": work.folder,
             "ids": made.proofs.len(),
             "types": known.types(),
+            "screen_matches": screen_matches(&work.state),
             "steps": work.state.steps,
         }))?;
     } else {
@@ -371,6 +372,29 @@ fn run(request: Request) -> Result<ExitCode, String> {
         println!("\nFiles: {}", work.folder.display());
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// A route and a mapped field can describe the same bytes. Count descriptions,
+/// not independent observations, and keep their private locations out of stdout.
+fn screen_matches(state: &State) -> serde_json::Value {
+    let mut matches = serde_json::Map::new();
+    for (id, numbers) in &state.numbers {
+        let fields = numbers.places.iter().filter(|p| p.kind.is_some()).count();
+        let paths = numbers.places.iter().filter(|p| p.steps.is_some()).count();
+        matches.insert(
+            id.clone(),
+            serde_json::json!({
+                "readings": numbers.shown.len(),
+                "candidates": numbers.places.len(),
+                "mapped_fields": fields,
+                "paths": paths,
+                "restarted": numbers.restarted,
+                "ambiguous": numbers.ambiguous(),
+                "unique_match": numbers.sure().is_some(),
+            }),
+        );
+    }
+    matches.into()
 }
 
 /// Finds the folder for this build of the game. The first time, the game's files are looked at.
@@ -553,12 +577,12 @@ fn take_played(work: &mut Work, wanted: &Wanted, all: &[PathBuf]) -> Result<(), 
         }
         for (id, value) in &learned.values {
             if !wanted.values.contains_key(id) {
-                println!("{id} is not in the list of what is wanted, so it is left out");
+                eprintln!("{id} is not in the list of what is wanted, so it is left out");
             } else if value.spots.is_empty() {
-                println!("{id}: the session told no way to it");
+                eprintln!("{id}: the session told no way to it");
             } else {
                 let numbers = value.numbers();
-                println!("{id}: {} ways, taken in", numbers.places.len());
+                eprintln!("{id}: {} ways, taken in", numbers.places.len());
                 work.state.numbers.insert(id.clone(), numbers);
             }
         }
@@ -805,7 +829,7 @@ fn compare(
                 .get(id)
                 .ok_or(format!("nobody asked for '{id}'"))?;
             if !wanted.things[&value.of].one {
-                println!(
+                eprintln!(
                     "{id}: there are many of '{}', so one number tells nothing",
                     value.of
                 );
@@ -837,7 +861,7 @@ fn compare(
                 if matches!(found, Ok(Found::Left(_) | Found::Same(_))) {
                     numbers.restarted = true;
                 } else {
-                    println!(
+                    eprintln!(
                         "{id}: no way from the last start of the game holds, so this begins again"
                     );
                     *numbers = Numbers::default();
@@ -848,8 +872,8 @@ fn compare(
                 let trace = traces.numbers.entry(id.clone()).or_default();
                 let left = trace.look(&moment, text);
                 match &left {
-                    Err(why) => println!("{id}: {why}"),
-                    Ok(left) => println!("{id}: in all of the game's memory, {}", says(*left)),
+                    Err(why) => eprintln!("{id}: {why}"),
+                    Ok(left) => eprintln!("{id}: in all of the game's memory, {}", says(*left)),
                 }
                 if left.is_ok() && traces::join(numbers, trace, &moment, base, &known.sizes()) > 0 {
                     found = Ok(Found::Left(numbers.places.len()));
@@ -859,19 +883,19 @@ fn compare(
             continue;
         };
         let Some(has) = place.value(base, &word) else {
-            println!("{id}: the way to it does not hold right now");
+            eprintln!("{id}: the way to it does not hold right now");
             continue;
         };
         let fits = |number: Shown| number.fits(has, place.divide, place.whole());
         if fits(number) {
-            println!("{id}: the game has {has} there, as its screen shows");
+            eprintln!("{id}: the game has {has} there, as its screen shows");
             let all = work.state.on_screen.entry(id.clone()).or_default();
             // One that says no more than an earlier one is no second proof.
             if !all.iter().filter_map(|s| Shown::parse(s)).any(fits) {
                 all.push(text.clone());
             }
         } else {
-            println!("{id}: the game has {has} there, and its screen shows {text}: wrong place");
+            eprintln!("{id}: the game has {has} there, and its screen shows {text}: wrong place");
             // One that does not fit ends what fitted by chance.
             work.state.on_screen.remove(id);
             work.state.numbers.remove(id);
@@ -914,29 +938,30 @@ fn tell(id: &str, numbers: &Numbers, found: Result<Found, String>) {
     };
     let ways = numbers.places.iter().any(|p| p.steps.is_some());
     match found {
-        Err(why) => println!("{id}: {why}"),
+        Err(why) => eprintln!("{id}: {why}"),
         Ok(Found::Nowhere(0)) => {
-            println!("{id}: nothing that the map leads to has this number");
+            eprintln!("{id}: nothing that the map leads to has this number");
         }
-        Ok(Found::Nowhere(left)) => println!(
+        Ok(Found::Nowhere(left)) => eprintln!(
             "{id}: {left} places had every number before, and not this one, so it was not \
              counted. If an earlier one was wrong, begin again with --forget {id}"
         ),
-        Ok(_) if numbers.best().is_some() => println!(
-            "{id}: {}. Answer: {}",
-            match numbers.places.len() {
-                1 => "one place is left".into(),
-                n => format!("{n} places are left that always agree, so take the first"),
-            },
+        Ok(_) if numbers.sure().is_some() => eprintln!(
+            "{id}: one matching field remains. Candidate: {}",
             numbers.places[0].answer()
         ),
-        Ok(Found::Same(left)) => println!(
+        Ok(_) if numbers.ambiguous() && numbers.best().is_some() => eprintln!(
+            "{id}: {} candidates still agree. Check whether they lead to the same field or \
+             include a display copy. Keep the choice open until you can tell them apart.",
+            numbers.places.len()
+        ),
+        Ok(Found::Same(left)) => eprintln!(
             "{id}: {} this number, which was passed before. Only another one tells more, so \
              change it in the game first",
             some(left)
         ),
         Ok(Found::Left(left)) if ways && !numbers.restarted => {
-            println!(
+            eprintln!(
                 "{id}: {left} ways lead to it, and some only by chance. End the game, start it \
                  again, load a save and pass the number then: the right ones still hold"
             );
@@ -949,10 +974,10 @@ fn tell(id: &str, numbers: &Numbers, found: Result<Found, String>) {
                 ),
                 false => ("", "Change it in the game and pass the new one"),
             };
-            println!("{id}: {} this number{what}. {then}", some(left));
+            eprintln!("{id}: {} this number{what}. {then}", some(left));
             if left <= 5 || numbers.ran {
                 for spot in numbers.places.iter().take(5) {
-                    println!("  {}{}", spot.answer(), spot.hint());
+                    eprintln!("  {}{}", spot.answer(), spot.hint());
                 }
             }
         }
@@ -982,23 +1007,23 @@ fn follow(
             Does::Stands => "Now let it walk again and pass --walks",
         };
         match walk.look(&eyes, game.base, game.start, *does, sizes) {
-            Err(why) => println!("{name}: {why}"),
-            Ok(Moved::Nothing) => println!(
+            Err(why) => eprintln!("{name}: {why}"),
+            Ok(Moved::Nothing) => eprintln!(
                 "{name}: nothing did this, so it was not counted. It has to go on for as long as \
                  this looks, without a turn or a stop"
             ),
-            Ok(Moved::Places(all, spot)) => println!(
+            Ok(Moved::Places(all, spot)) => eprintln!(
                 "{name}: {all} places did the same so far, {spot} of them at one spot. {next} {name}"
             ),
-            Ok(Moved::Ways(ways)) => println!(
+            Ok(Moved::Ways(ways)) => eprintln!(
                 "{name}: {ways} ways lead to what moved, and some only by chance. End the game, \
                  start it again, load a save, and let it walk and stand again: the right ones \
                  still hold"
             ),
-            Ok(Moved::Held(ways)) if !walk.restarted => println!(
+            Ok(Moved::Held(ways)) if !walk.restarted => eprintln!(
                 "{name}: {ways} ways from the last start of the game hold so far. {next} {name}"
             ),
-            Ok(Moved::Held(ways)) => println!(
+            Ok(Moved::Held(ways)) => eprintln!(
                 "{name}: {ways} ways still hold after a restart. Answer: {}",
                 walk.ways[0].answer()
             ),
@@ -1088,10 +1113,38 @@ fn open_game(pid: u32) -> Result<Game, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{parse, screen_matches, State};
+    use serde_json::json;
 
     fn args(line: &str) -> Vec<String> {
         line.split(' ').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn screen_summary_distinguishes_a_tie_from_an_unchecked_path() {
+        let mut state = State::default();
+        let search = serde_json::from_value(json!({
+            "shown": ["80", "63", "51"],
+            "places": [
+                {"global": 1234, "steps": [16], "offset": 4, "type": "i32", "moved": true},
+                {"kind": 5, "offset": 4, "type": "i32", "moved": true}
+            ]
+        }))
+        .unwrap();
+        state.numbers.insert("health".into(), search);
+        assert_eq!(
+            screen_matches(&state)["health"],
+            json!({
+                "readings": 3, "candidates": 2, "mapped_fields": 1, "paths": 1,
+                "restarted": false, "ambiguous": true, "unique_match": false
+            })
+        );
+        state.numbers.get_mut("health").unwrap().places.pop();
+        let result = screen_matches(&state);
+        assert_eq!(result["health"]["ambiguous"], false);
+        assert_eq!(result["health"]["unique_match"], false);
+        state.numbers.get_mut("health").unwrap().restarted = true;
+        assert_eq!(screen_matches(&state)["health"]["unique_match"], true);
     }
 
     #[test]

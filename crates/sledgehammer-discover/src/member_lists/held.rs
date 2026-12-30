@@ -1,11 +1,15 @@
 //! Memory of a program that is held in full, so that any address in it can be looked up.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 const PAGE: u64 = 4096;
 /// Addresses of a 64-bit program end here.
 const USER_END: u64 = 1 << 47;
-const PAGES_PER_LEAF: usize = 1 << 20;
+// Each populated four-MiB range needs 4 KiB of page indices. A sparse DLL
+// mapping should not reserve a full 4 MiB index for each 4 GiB address range.
+const BLOCK: usize = 1 << 10;
+type Directory = Vec<Option<Box<[u32; BLOCK]>>>;
 /// Words that one thread goes over at a time.
 const CHUNK: usize = 1 << 19;
 /// Longest name that is read.
@@ -27,32 +31,34 @@ pub struct Part<'b> {
 /// Data of a program at one moment. Nothing in it is code.
 pub struct Held<'b> {
     parts: Vec<Part<'b>>,
-    /// For each 4 GB of address space, one more than its place in `leaves`.
+    /// For each 4 GiB of address space, one more than its directory index.
     tops: Vec<u32>,
     /// For each page, one more than its place in `parts`.
-    leaves: Vec<Vec<u32>>,
+    directories: Vec<Directory>,
 }
 
 impl<'b> Held<'b> {
     /// Takes the parts, which may come in any order. Every part starts at a page.
     #[must_use]
     pub fn new(mut parts: Vec<Part<'b>>) -> Self {
-        parts.retain(|p| p.start + (p.bytes.len() as u64) < USER_END);
+        parts.retain(|p| p.start.saturating_add(p.bytes.len() as u64) <= USER_END);
         parts.sort_unstable_by_key(|p| p.start);
         let mut held = Self {
             parts,
             tops: vec![0; (USER_END >> 32) as usize],
-            leaves: Vec::new(),
+            directories: Vec::new(),
         };
         for (i, part) in held.parts.iter().enumerate() {
             let end = part.start + part.bytes.len() as u64;
             for page in part.start / PAGE..end.div_ceil(PAGE) {
-                let (top, at) = split(page);
+                let (top, block, at) = split(page);
                 if held.tops[top] == 0 {
-                    held.leaves.push(vec![0; PAGES_PER_LEAF]);
-                    held.tops[top] = held.leaves.len() as u32;
+                    held.directories.push(vec![None; BLOCK]);
+                    held.tops[top] = held.directories.len() as u32;
                 }
-                held.leaves[held.tops[top] as usize - 1][at] = i as u32 + 1;
+                let directory = &mut held.directories[held.tops[top] as usize - 1];
+                let pages = directory[block].get_or_insert_with(|| Box::new([0; BLOCK]));
+                pages[at] = i as u32 + 1;
             }
         }
         held
@@ -70,9 +76,10 @@ impl<'b> Held<'b> {
         if !(PAGE..USER_END).contains(&address) {
             return None;
         }
-        let (top, at) = split(address / PAGE);
-        let leaf = self.tops[top].checked_sub(1)?;
-        let part = self.leaves[leaf as usize][at].checked_sub(1)? as usize;
+        let (top, block, at) = split(address / PAGE);
+        let directory = self.tops[top].checked_sub(1)?;
+        let pages = self.directories[directory as usize][block].as_ref()?;
+        let part = pages[at].checked_sub(1)? as usize;
         let into = address.checked_sub(self.parts[part].start)? as usize;
         (into < self.parts[part].bytes.len()).then_some((part, into))
     }
@@ -124,6 +131,33 @@ impl<'b> Held<'b> {
             .collect();
         in_parallel(pieces.len(), |i| job(pieces[i].0, pieces[i].1.clone()))
     }
+
+    /// Count completed words in a long pass. Pieces have very different sizes.
+    /// Serialize only the end of each piece so that progress cannot run backwards.
+    pub(super) fn scan_with_progress<T: Send>(
+        &self,
+        stage: &str,
+        tell: &(dyn Fn(String) + Sync),
+        job: impl Fn(usize, std::ops::Range<usize>) -> T + Sync,
+    ) -> Vec<T> {
+        let total: usize = self.parts.iter().map(|p| p.bytes.len() / 8).sum();
+        if total == 0 {
+            return Vec::new();
+        }
+        let completed = Mutex::new(0_usize);
+        tell(format!("{stage}: 0% scanned"));
+        self.scan(|p, range| {
+            let words = range.len();
+            let result = job(p, range);
+            let mut done = completed.lock().expect("progress counter");
+            let before = *done * 20 / total;
+            *done += words;
+            if *done * 20 / total > before {
+                tell(format!("{stage}: {}% scanned", *done * 100 / total));
+            }
+            result
+        })
+    }
 }
 
 impl Part<'_> {
@@ -135,11 +169,69 @@ impl Part<'_> {
     }
 }
 
-const fn split(page: u64) -> (usize, usize) {
-    (
-        page as usize / PAGES_PER_LEAF,
-        page as usize % PAGES_PER_LEAF,
-    )
+const fn split(page: u64) -> (usize, usize, usize) {
+    let n = page as usize;
+    (n / (BLOCK * BLOCK), n / BLOCK % BLOCK, n % BLOCK)
+}
+
+#[cfg(test)]
+#[test]
+fn scan_progress_counts_whole_words_and_preserves_results() {
+    let parts = [33, 3, 9].into_iter().enumerate().map(|(i, len)| Part {
+        start: (i as u64 + 1) * PAGE,
+        bytes: &[0; 33][..len],
+        program: false,
+    });
+    let held = Held::new(parts.collect());
+    let log = Mutex::new(Vec::new());
+    let tell = |line| log.lock().unwrap().push(line);
+    let job = |part, words: std::ops::Range<usize>| (part, words.len());
+    assert_eq!(held.scan_with_progress("pass", &tell, job), held.scan(job));
+    let lines = log.lock().unwrap();
+    assert_eq!(lines[0], "pass: 0% scanned");
+    // The smaller piece may finish first on another core.
+    assert!(matches!(
+        lines[1].as_str(),
+        "pass: 20% scanned" | "pass: 80% scanned"
+    ));
+    assert_eq!(lines[2], "pass: 100% scanned");
+    assert!(Held::new(vec![])
+        .scan_with_progress("empty", &|_| panic!("empty pass"), job)
+        .is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn sparse_lookup_handles_holes_and_both_directory_boundaries() {
+    let two = vec![27; 2 * PAGE as usize];
+    let here = |start| Part {
+        start,
+        bytes: &two,
+        program: false,
+    };
+    let boundaries = [1 << 22, 1 << 32, USER_END];
+    let held = Held::new(vec![
+        here(USER_END - 2 * PAGE),
+        here(boundaries[1] - PAGE),
+        here(u64::MAX - PAGE),
+        here(boundaries[0] - PAGE),
+    ]);
+    assert_eq!(held.parts().len(), 3);
+    for (i, at) in boundaries.into_iter().enumerate() {
+        let begin = at - if at == USER_END { 2 * PAGE } else { PAGE };
+        assert_eq!(held.find(begin - 1), None);
+        assert_eq!(held.find(begin), Some((i, 0)));
+        assert_eq!(held.find(begin + 2 * PAGE - 1), Some((i, two.len() - 1)));
+        assert_eq!(held.find(begin + 2 * PAGE), None);
+    }
+    let blocks = held
+        .directories
+        .iter()
+        .flatten()
+        .filter(|b| b.is_some())
+        .count();
+    assert_eq!(blocks, 5);
+    assert_eq!(held.directories.len(), 3);
 }
 
 /// The text at the start of `bytes`, when it is made of what `fits` and ends with a zero.

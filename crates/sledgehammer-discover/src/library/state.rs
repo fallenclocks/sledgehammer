@@ -108,6 +108,8 @@ pub enum Do {
     /// This step can run now.
     #[serde(skip)]
     Run(&'static str),
+    /// Resume the slower steps after a time-sensitive movement observation.
+    Resume,
     /// Start the game and load a save.
     StartGame,
     /// The game runs. Load a save.
@@ -309,6 +311,12 @@ impl Next {
         numbers: &BTreeMap<String, Numbers>,
         walks: &BTreeMap<String, Walk>,
     ) -> Self {
+        // A motion request returns immediately after observing the move. Do
+        // not expose the internal, non-serializable Run variant to the caller.
+        if let Do::Run(step) = self.what {
+            self.what = Do::Resume;
+            self.text = format!("Run again without --walks or --stands to continue with {step}.");
+        }
         if self.what != Do::Answer {
             return self;
         }

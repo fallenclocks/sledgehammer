@@ -39,6 +39,13 @@ Then do what the last lines say, and run it again:
 | `--types <list.json>`, `--world <map.json>` | Take in what [`types`](GAME-TYPES.md) or [`living-world`](LIVING-WORLD.md) wrote elsewhere |
 | `--json` | Print what comes next for a program (`sledgehammer.library-next/1`) |
 
+With `--json`, stdout contains one JSON document. Keep stderr separate for progress and diagnostics, including during `--shown` and `--played`. The `screen_matches` object summarizes each search by wanted ID. It counts distinct readings and candidate descriptions, including mapped fields and paths. Several descriptions can lead to the same field.
+
+- `ambiguous` means multiple candidates remain and the last comparison did not establish that they read the same field in the same format. Compare them in another scene or while the display is closed.
+- `unique_match` means one field matched and changed with the display. A discovered path must also survive a restart. Both flags can be false while evidence is missing. A match alone cannot establish who owns the field or whether it is safe to use.
+- `ids` counts emitted table entries. A single request can need several entries. Check the missing requests and evidence in `report.md` before estimating coverage.
+- If `next.do` is `resume`, repeat the command without `--walks` or `--stands`. The movement observation deferred a slower step.
+
 Everything it writes stays on your PC. `candidates.md` holds names from the game. `report.md` does not, only the framework's own IDs.
 
 ## What it does
@@ -75,7 +82,7 @@ A step that found nothing does not end the work. The command says what it means 
 - **A number that no place has takes nothing away.** The numbers before it stay. If one of those was wrong, begin again with `--forget`.
 - **Money can be kept in cents.** Pass the amount as the screen shows it, `41.25`. If the game has 4125 there, the answer says `"divide": 100`.
 - **Pass a time as the screen shows it, while time runs.** The command then watches the places for 24 seconds, or 48 when nothing runs, and keeps every one that runs on evenly and faster than real time. Pass the time again when half an hour or more is over in the game. A clock that is less than five times as fast as real time can be missed. A clock of 12 hours is fine, and so is one that runs on for up to ten minutes while you type. An hour with its minute behind it is listed first and has `"minutes_behind": true` in its answer.
-- **A game can keep copies of a value.** When a few places always agree, the command offers the first.
+- **A game can keep copies of a value.** A player and the interface may show the same health even after a restart. A tie stays open. The library keeps alternative routes so that a later comparison can reveal if they split. A candidate cannot inherit a tied search's readings as proof.
 - **Some values stand in the program's own data**, often the clock. No thing leads to them, so the answer has a `global` in place of a kind: `"world.time_of_day": { "global": "0x23960", "type": "i32", "why": "..." }`. FableExt can read such a number, but not write it, and an item such as the gold needs a place in an object.
 
 - **A number can be where the map does not lead**, such as in the wallet of a player who is one of many people. So the first number is also looked for in all of the game's memory, and each further one where all before it were. When few places are left, the command looks for the [ways to them](#ways-that-hold-by-chance). The answer then has a `global` with `steps`.

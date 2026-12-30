@@ -660,14 +660,15 @@ impl Maker<'_> {
         };
         let seen = place.kind.and_then(|k| known.seen(k, place.offset));
         let mut on_screen = self.from.on_screen.get(id).cloned().unwrap_or_default();
-        // It was found by its numbers. When no other place had them, or only copies of it, they
-        // speak for this one.
+        // Ranking a short list cannot distinguish a gameplay field from a
+        // synchronised display copy. Only inherit unambiguous observations.
         let spot = self.from.numbers.get(id).filter(|n| {
-            n.best().is_some()
+            n.sure().is_some()
                 && n.places.iter().any(|s| {
                     (s.kind, s.global, s.offset) == (place.kind, place.global, place.offset)
                         && (s.value, s.divide) == (place.value, place.divide)
                         && s.steps == place.steps
+                        && s.minutes_behind == answer.minutes_behind
                 })
         });
         on_screen.extend(spot.into_iter().flat_map(|n| n.shown.clone()));

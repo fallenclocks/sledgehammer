@@ -8,11 +8,14 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use sledgehammer_emu::frozen::{Region, Source};
+
+use super::pages::Pages;
 
 /// Bytes that are kept together, always at a multiple of this.
 pub const CHUNK: usize = 64 << 10;
@@ -52,13 +55,16 @@ pub struct Changed {
     pub words: Vec<(u16, u32, u32)>,
 }
 
-fn put(to: &mut impl Write, piece: &[u8]) -> std::io::Result<()> {
-    let mut packed = ZlibEncoder::new(Vec::new(), Compression::fast());
+fn pack(piece: &[u8]) -> std::io::Result<Vec<u8>> {
+    // Reserve the length prefix in the destination instead of copying each
+    // compressed block into a second buffer.
+    let mut packed = ZlibEncoder::new(vec![0; 8], Compression::fast());
     packed.write_all(piece)?;
-    let packed = packed.finish()?;
-    to.write_all(&(packed.len() as u32).to_le_bytes())?;
-    to.write_all(&(piece.len() as u32).to_le_bytes())?;
-    to.write_all(&packed)
+    let mut packed = packed.finish()?;
+    let size = (packed.len() - 8) as u32;
+    packed[..4].copy_from_slice(&size.to_le_bytes());
+    packed[4..8].copy_from_slice(&(piece.len() as u32).to_le_bytes());
+    Ok(packed)
 }
 
 /// The next piece, or none at the end of the file and where it was cut off.
@@ -128,8 +134,23 @@ impl Writer {
     /// # Errors
     /// When it cannot be written.
     pub fn look(&mut self, all: &[Changed]) -> std::io::Result<()> {
-        for some in all.chunks(4096) {
-            let mut piece = Vec::new();
+        // A count of groups alone doesn't bound the size of a noisy sweep.
+        let mut pending = all;
+        let mut piece = Vec::new();
+        while !pending.is_empty() {
+            let mut size = 0;
+            let count = pending
+                .iter()
+                .take(4096)
+                .take_while(|group| {
+                    size += 20 + group.words.len() * 10;
+                    size <= 1 << 20
+                })
+                .count()
+                .max(1);
+            let (some, rest) = pending.split_at(count);
+            pending = rest;
+            piece.clear();
             for one in some {
                 piece.extend(one.chunk.to_le_bytes());
                 piece.extend(one.before.to_le_bytes());
@@ -140,8 +161,7 @@ impl Writer {
                 piece.extend(one.words.iter().flat_map(|w| w.1.to_le_bytes()));
                 piece.extend(one.words.iter().flat_map(|w| w.2.to_le_bytes()));
             }
-            let mut packed = Vec::new();
-            put(&mut packed, &piece)?;
+            let packed = pack(&piece)?;
             self.file.write_all(&packed)?;
             self.bytes += packed.len() as u64;
         }
@@ -211,6 +231,25 @@ pub fn save(
     images: &[(u64, u64)],
     pieces: &[Piece<'_>],
 ) -> std::io::Result<()> {
+    save_with(path, regions, images, pieces, |one, piece| {
+        piece.extend(one.at.to_le_bytes());
+        piece.extend(one.pages.to_le_bytes());
+        for page in (0..16).filter(|p| one.pages >> p & 1 == 1) {
+            piece.extend(&one.bytes[page * PAGE..(page + 1) * PAGE]);
+        }
+        Ok(())
+    })
+}
+
+/// Only the current batch needs its pages materialized, even when the source
+/// is sparse, on disk, or a mix of read-only and changing data.
+pub(super) fn save_with<T: Sync>(
+    path: &Path,
+    regions: &[Region],
+    images: &[(u64, u64)],
+    pieces: &[T],
+    append: impl Fn(&T, &mut Vec<u8>) -> std::io::Result<()> + Sync,
+) -> std::io::Result<()> {
     let mut file = BufWriter::with_capacity(1 << 20, File::create(path)?);
     file.write_all(MEMORY)?;
     let mut head = Vec::new();
@@ -225,37 +264,45 @@ pub fn save(
         let flags = [r.writable, r.executable, r.private];
         head.push((0..3).map(|i| u8::from(flags[i]) << i).sum());
     }
-    put(&mut file, &head)?;
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
-    // As many at once as are packed at the same time, so that little waits in memory.
-    for some in pieces.chunks(64 * threads) {
-        let packed = std::thread::scope(|scope| {
-            let jobs: Vec<_> = (some.chunks(64))
-                .map(|some| {
-                    scope.spawn(move || {
-                        let mut piece = Vec::with_capacity(some.len() * (CHUNK + 10));
-                        for one in some {
-                            piece.extend(one.at.to_le_bytes());
-                            piece.extend(one.pages.to_le_bytes());
-                            for page in (0..16).filter(|p| one.pages >> p & 1 == 1) {
-                                piece.extend(&one.bytes[page * PAGE..(page + 1) * PAGE]);
-                            }
-                        }
-                        let mut packed = Vec::new();
-                        put(&mut packed, &piece).map(|()| packed)
-                    })
-                })
-                .collect();
-            let done = jobs.into_iter().map(|job| {
-                (job.join()).unwrap_or_else(|_| Err(std::io::Error::other("packing failed")))
+    file.write_all(&pack(&head)?)?;
+    // Each worker stages up to 1 MiB of raw pages plus compressed copies. Leave
+    // processors and memory for the game during periodic background saves.
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4);
+    // One rendezvous per worker keeps output ordered without an unbounded queue
+    // or thousands of short-lived threads on multi-GiB checkpoints.
+    const BATCH: usize = 16;
+    let append = &append;
+    let count = pieces.len().div_ceil(BATCH);
+    let workers = threads.min(count);
+    std::thread::scope(|scope| {
+        let mut queues = Vec::new();
+        for id in 0..workers {
+            let (send, receive) = std::sync::mpsc::sync_channel(0);
+            queues.push(receive);
+            scope.spawn(move || {
+                let mut piece = Vec::with_capacity(BATCH * (CHUNK + 10));
+                for some in pieces.chunks(BATCH).skip(id).step_by(workers) {
+                    piece.clear();
+                    let result = some
+                        .iter()
+                        .try_for_each(|one| append(one, &mut piece))
+                        .and_then(|()| pack(&piece));
+                    if send.send(result).is_err() {
+                        break;
+                    }
+                }
             });
-            done.collect::<std::io::Result<Vec<_>>>()
-        })?;
-        for piece in packed {
+        }
+        for i in 0..count {
+            let piece = queues[i % workers]
+                .recv()
+                .map_err(|_| std::io::Error::other("checkpoint worker stopped"))??;
             file.write_all(&piece)?;
         }
-    }
-    file.flush()
+        file.flush()
+    })
 }
 
 /// The game's memory as it was at the end of a session.
@@ -264,7 +311,27 @@ pub struct Saved {
     modules: Vec<u64>,
     /// Where the program and its libraries begin and end, the program first.
     pub images: Vec<(u64, u64)>,
-    chunks: BTreeMap<u64, (u16, Box<[u8]>)>,
+    chunks: BTreeMap<u64, SavedChunk>,
+}
+
+struct SavedChunk {
+    valid: u16,
+    data: Pages,
+    // Only the public borrowed-slice iterator requires full backing storage.
+    // Normal reads and the learner use the packed representation directly.
+    flat: OnceLock<Box<[u8]>>,
+}
+
+impl SavedChunk {
+    fn bytes(&self) -> &[u8] {
+        if let Some(bytes) = self.flat.get() {
+            return bytes;
+        }
+        match self.data.contiguous() {
+            std::borrow::Cow::Borrowed(bytes) => bytes,
+            std::borrow::Cow::Owned(bytes) => self.flat.get_or_init(|| bytes.into_boxed_slice()),
+        }
+    }
 }
 
 impl Saved {
@@ -298,13 +365,17 @@ impl Saved {
                 let head = piece.get(at..at + 10).ok_or_else(damaged)?;
                 let (chunk, pages) = (le64(head, 0), u16::from_le_bytes([head[8], head[9]]));
                 at += 10;
-                let mut bytes = vec![0; CHUNK].into_boxed_slice();
-                for page in (0..16).filter(|p| pages >> p & 1 == 1) {
-                    let from = piece.get(at..at + PAGE).ok_or_else(damaged)?;
-                    bytes[page * PAGE..(page + 1) * PAGE].copy_from_slice(from);
-                    at += PAGE;
-                }
-                chunks.insert(chunk, (pages, bytes));
+                let end = at + pages.count_ones() as usize * PAGE;
+                let bytes = piece.get(at..end).ok_or_else(damaged)?;
+                chunks.insert(
+                    chunk,
+                    SavedChunk {
+                        valid: pages,
+                        data: Pages::from_checkpoint(pages, bytes),
+                        flat: OnceLock::new(),
+                    },
+                );
+                at = end;
             }
         }
         Ok(Self {
@@ -316,8 +387,22 @@ impl Saved {
     }
 
     /// Every chunk, with a bit for each page of it that the game has.
+    /// Sparse chunks are expanded and retained when visited through this iterator.
     pub fn chunks(&self) -> impl Iterator<Item = (u64, u16, &[u8])> {
-        self.chunks.iter().map(|(at, c)| (*at, c.0, &*c.1))
+        self.chunks.iter().map(|(at, c)| (*at, c.valid, c.bytes()))
+    }
+
+    pub(super) fn compact_chunks(&self) -> impl Iterator<Item = (u64, u16, &Pages)> {
+        self.chunks.iter().map(|(at, c)| (*at, c.valid, &c.data))
+    }
+
+    /// Bytes of page data retained in RAM, excluding index and tracking metadata.
+    #[must_use]
+    pub fn payload_bytes(&self) -> u64 {
+        self.chunks
+            .values()
+            .map(|chunk| chunk.data.len() + chunk.flat.get().map_or(0, |bytes| bytes.len() as u64))
+            .sum()
     }
 }
 
@@ -333,14 +418,17 @@ impl Source for Saved {
                 return false;
             };
             let inside = (at % CHUNK as u64) as usize;
-            let Some((pages, bytes)) = self.chunks.get(&(at - inside as u64)) else {
+            let Some(chunk) = self.chunks.get(&(at - inside as u64)) else {
                 return false;
             };
-            if pages >> (inside / PAGE) & 1 == 0 {
+            let page = inside / PAGE;
+            if chunk.valid >> page & 1 == 0 {
                 return false;
             }
-            let count = (PAGE - inside % PAGE).min(into.len() - done);
-            into[done..done + count].copy_from_slice(&bytes[inside..inside + count]);
+            let offset = inside % PAGE;
+            let count = (PAGE - offset).min(into.len() - done);
+            into[done..done + count]
+                .copy_from_slice(&chunk.data.page(page)[offset..offset + count]);
             done += count;
         }
         true
@@ -353,5 +441,110 @@ impl Source for Saved {
     /// Nothing is run in it.
     fn thread(&self) -> u64 {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_replay_distinguishes_zero_pages_from_holes_and_preserves_flat_views() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.bin");
+        let mut mixed = vec![0; CHUNK];
+        mixed[PAGE * 2..PAGE * 3].fill(77);
+        mixed[PAGE * 15..].fill(33);
+        let full = vec![9; CHUNK];
+        let empty = vec![0; CHUNK];
+        let pieces = [
+            Piece {
+                at: 0,
+                pages: 0x8007,
+                bytes: &mixed,
+            },
+            Piece {
+                at: CHUNK as u64,
+                pages: u16::MAX,
+                bytes: &full,
+            },
+            Piece {
+                at: 2 * CHUNK as u64,
+                pages: u16::MAX,
+                bytes: &empty,
+            },
+        ];
+        save(&path, &[], &[], &pieces).unwrap();
+        let saved = Saved::open(&path).unwrap();
+        let payload = (2 * PAGE + CHUNK) as u64;
+        assert_eq!(saved.payload_bytes(), payload);
+        let mut word = [255; 8];
+        assert!(saved.read((2 * PAGE - 4) as u64, &mut word));
+        assert_eq!(word, [0, 0, 0, 0, 77, 77, 77, 77]);
+        assert!(!saved.read((3 * PAGE - 4) as u64, &mut word));
+        assert!(saved.read((CHUNK - 4) as u64, &mut word));
+        assert_eq!(word, [33, 33, 33, 33, 9, 9, 9, 9]);
+        for ((at, mask, data), piece) in saved.compact_chunks().zip(&pieces) {
+            assert_eq!((at, mask), (piece.at, piece.pages));
+            assert_eq!(data.contiguous().as_ref(), piece.bytes);
+        }
+        assert_eq!(saved.payload_bytes(), payload);
+        for ((at, mask, bytes), piece) in saved.chunks().zip(&pieces) {
+            assert_eq!((at, mask, bytes), (piece.at, piece.pages, piece.bytes));
+        }
+        assert_eq!(saved.payload_bytes(), payload + CHUNK as u64);
+    }
+
+    #[test]
+    fn a_dense_trace_is_bounded_and_round_trips_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("changes.bin");
+        let groups = (0..18)
+            .map(|i| Changed {
+                chunk: i * CHUNK as u64,
+                before: 100,
+                after: 200,
+                words: (0..(CHUNK / 4) as u16)
+                    .map(|w| (w, u32::from(w), i as u32))
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
+        let mut output = Writer::create(&path).unwrap();
+        output.look(&groups).unwrap();
+        assert_eq!(output.bytes, path.metadata().unwrap().len());
+        let mut input = open(&path, CHANGES).unwrap();
+        let mut blocks = 0;
+        while let Some(piece) = get(&mut input).unwrap() {
+            assert!(piece.len() <= 1 << 20);
+            blocks += 1;
+        }
+        assert!(blocks >= 3);
+        let mut index = 0;
+        read(&path, |group| {
+            assert_eq!(*group, groups[index]);
+            index += 1;
+        })
+        .unwrap();
+        assert_eq!(index, groups.len());
+    }
+
+    #[test]
+    fn a_failed_checkpoint_releases_every_waiting_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("failed.bin");
+        let result = save_with(
+            &path,
+            &[],
+            &[],
+            &(0..500).collect::<Vec<_>>(),
+            |i, bytes| {
+                if *i == 31 {
+                    return Err(std::io::Error::other("scratch read failed"));
+                }
+                bytes.push(*i as u8);
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap_err().to_string(), "scratch read failed");
     }
 }

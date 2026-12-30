@@ -16,7 +16,7 @@ use super::fit::{window, Asked, Eight, Form, Line, Score, Sort};
 use super::lists::{lists, List};
 use super::log::{self, Change, Saved, CHUNK};
 use super::together::{Rare, Sieve, REACH};
-use super::values::{anchors, count, Best, Chunk, Fitting, Hunt};
+use super::values::{anchors, count, Best, Fitting, Hunt};
 use super::{Note, Session};
 use crate::library::numbers::{Numbers, Spot};
 use crate::library::traces::{Sizes, Trace};
@@ -255,15 +255,20 @@ pub fn learn(
             if parts > 1 || changes.is_empty() {
                 read_part(changes, part)?;
             }
-            let chunks: Vec<Chunk<'_>> = (saved.chunks())
+            // Keep only references while distributing work. Each worker
+            // expands at most its current sparse chunk for the dense scans.
+            let chunks: Vec<_> = saved
+                .compact_chunks()
                 .filter(|c| c.0 / CHUNK as u64 % parts == part)
                 .map(|(at, pages, bytes)| (at, pages & live(at), bytes, own(changes, at)))
                 .collect();
             // Some chunks tell how common each number is.
             if part == 0 {
                 let far = chunks.len().div_ceil(COUNTED).max(1);
-                let some: Vec<Chunk<'_>> = chunks.iter().copied().step_by(far).collect();
-                let counts = in_parallel(some.len(), |i| count(some[i], asked, &sieve));
+                let counts = in_parallel(chunks.len().div_ceil(far), |i| {
+                    let (at, mask, pages, own) = chunks[i * far];
+                    count((at, mask, &pages.contiguous(), own), asked, &sieve)
+                });
                 counts.iter().for_each(|c| rare.join(c));
             }
             let hunt = Hunt {
@@ -273,7 +278,8 @@ pub fn learn(
                 program: &program,
             };
             in_parallel(chunks.len(), |i| {
-                hunt.search(chunks[i], &found);
+                let (at, mask, pages, own) = chunks[i];
+                hunt.search((at, mask, &pages.contiguous(), own), &found);
             });
         }
         let found = found.into_iter().map(|v| {
@@ -339,8 +345,9 @@ pub fn learn(
             rare: &rare,
             program: &program,
         };
-        for (at, pages, bytes) in saved.chunks().filter(|c| near.contains(&c.0)) {
-            let chunk = (at, pages & live(at), bytes, own(&some, at));
+        for (at, pages, data) in saved.compact_chunks().filter(|c| near.contains(&c.0)) {
+            let bytes = data.contiguous();
+            let chunk = (at, pages & live(at), bytes.as_ref(), own(&some, at));
             hunt.pull(chunk, &anchors, &mut found);
         }
         found.iter_mut().for_each(Best::trim);

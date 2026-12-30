@@ -69,6 +69,38 @@ pub use audio::{
 
 #[cfg(windows)]
 mod capture;
+
+/// Serve one local Story Mode screen observer in a dedicated recorder process.
+///
+/// # Errors
+/// Stops on a gate failure, changed launch, capture failure or disconnected reader.
+#[cfg(windows)]
+pub fn story_screens() -> Result<(), String> {
+    use sledgehammer_emu::process::screen_identity;
+    use std::io::{BufRead, Write};
+    let identity = || screen_identity("RDR2.exe").map_err(|e| e.to_string());
+    let launch = identity()?;
+    capture::follow(launch.0);
+    let mut out = std::io::stdout().lock();
+    let error = |e: std::io::Error| e.to_string();
+    for line in std::io::stdin().lock().lines() {
+        if line.map_err(error)? != "observe" || identity()? != launch {
+            return Err("unexpected request or changed game launch".into());
+        }
+        let response = if let Some(((x, y), (width, height))) = capture::game_client_rect() {
+            let frame = capture::game_window(1920)?;
+            if frame.is_blank() || !capture::game_in_front() {
+                return Err("blank picture or lost game focus".into());
+            }
+            serde_json::json!({"rect":[x,y,width,height],"jpeg":frame::base64(&frame.to_jpeg(90))})
+        } else {
+            serde_json::Value::Null
+        };
+        writeln!(out, "{response}").map_err(error)?;
+        out.flush().map_err(error)?;
+    }
+    Ok(())
+}
 #[cfg(windows)]
 mod guard_hook;
 #[cfg(windows)]

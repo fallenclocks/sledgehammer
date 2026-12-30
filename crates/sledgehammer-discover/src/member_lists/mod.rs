@@ -100,7 +100,7 @@ pub struct Program<'b> {
 
 /// Finds the lists in `held`. With the program, places that only a small function tells
 /// are read from there, as far as it holds the function in the open. `tell` gets a line for every
-/// step, with counts and no names.
+/// step, with counts and no names. Long passes also report progress from their worker threads.
 ///
 /// When there is no list with names, or only one whose end is told by an empty entry, lists that keep hashes in their place are looked for, unless `words`
 /// is `None`: this takes several times as long. `words` are further texts that such a hash can
@@ -111,7 +111,7 @@ pub fn find(
     held: &Held<'_>,
     program: Option<Program<'_>>,
     words: Option<&[String]>,
-    tell: &dyn Fn(String),
+    tell: &(dyn Fn(String) + Sync),
 ) -> Vec<Found> {
     let slots = slots::Slots::new(held);
     tell("names and pointers marked".into());
@@ -136,7 +136,7 @@ pub fn read_file(
     image: &PeImage<'_>,
     words: Option<&[String]>,
     build: &str,
-    tell: &dyn Fn(String),
+    tell: &(dyn Fn(String) + Sync),
 ) -> Option<crate::frozen_types::FrozenTypes> {
     let parts = (image.data_sections())
         .filter(|(s, _)| s.virtual_address.is_multiple_of(4096))
@@ -162,7 +162,7 @@ pub fn read(
     image: &PeImage<'_>,
     words: Option<&[String]>,
     build: &str,
-    tell: &dyn Fn(String),
+    tell: &(dyn Fn(String) + Sync),
 ) -> Option<crate::frozen_types::FrozenTypes> {
     let parts = data.parts.iter().map(|p| Part {
         start: p.start,

@@ -343,12 +343,18 @@ impl Frame {
     /// another one.
     #[must_use]
     pub fn differs(&self, other: &Self) -> usize {
+        self.differences_up_to(other, usize::MAX)
+    }
+
+    /// Stop comparing as soon as the requested number of changed pixels is reached.
+    #[must_use]
+    pub fn differences_up_to(&self, other: &Self, limit: usize) -> usize {
         if (self.width, self.height) != (other.width, other.height) {
-            return self.rgb.len() / 3;
+            return (self.rgb.len() / 3).min(limit);
         }
         let far = |(a, b): &(&[u8; 3], &[u8; 3])| (0..3).any(|i| a[i].abs_diff(b[i]) > 48);
         let (a, b) = (self.rgb.as_chunks::<3>().0, other.rgb.as_chunks::<3>().0);
-        a.iter().zip(b).filter(far).count()
+        a.iter().zip(b).filter(far).take(limit).count()
     }
 
     /// Mean absolute grayscale thumbnail difference (`0.0..=255.0`) against `other`.
@@ -1058,6 +1064,17 @@ mod tests {
         assert!((make_bar(50).bar_fill_ratio() - 0.50).abs() <= 0.02);
         assert!((make_bar(75).bar_fill_ratio() - 0.75).abs() <= 0.02);
         assert_eq!(make_bar(100).bar_fill_ratio(), 1.0);
+    }
+
+    #[test]
+    fn small_hud_changes_survive_the_early_cutoff() {
+        let a = flat(96, 60, [20; 3]);
+        for n in [0, 1, 5, 6, 7, 100] {
+            let mut b = a.clone();
+            b.rgb[..3 * n].fill(230);
+            assert_eq!(a.differences_up_to(&b, 6), n.min(6));
+            assert_eq!(a.differs(&b), n);
+        }
     }
 
     #[test]

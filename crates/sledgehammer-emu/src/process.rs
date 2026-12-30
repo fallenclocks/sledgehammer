@@ -768,9 +768,17 @@ impl GameData {
     }
 }
 
-/// Opens a game for reading its data, once the safety gate allows it. Also gives its program and
-/// libraries, and its memory with [what is data](mark_data) told apart from code.
-fn open_for_data(pid: u32) -> Result<(Owned, Vec<Module>, Vec<Region>), Refusal> {
+fn creation_time(game: &Owned) -> Result<u64, String> {
+    let mut times = [FILETIME::default(); 4];
+    let [made, ended, kernel, user] = &mut times;
+    // SAFETY: `game` is open with the right to be asked, and the four places are writable.
+    if unsafe { GetProcessTimes(game.0, made, ended, kernel, user) } == 0 {
+        return Err(last_error("asking when the game was started"));
+    }
+    Ok(u64::from(made.dwHighDateTime) << 32 | u64::from(made.dwLowDateTime))
+}
+
+fn gated_process(pid: u32) -> Result<(Owned, Vec<Module>), Refusal> {
     // Before the game is opened at all.
     for (_, name) in processes()?.iter().filter(|p| p.0 == pid) {
         refuse_online_game(Path::new(name))?;
@@ -785,8 +793,35 @@ fn open_for_data(pid: u32) -> Result<(Owned, Vec<Module>, Vec<Region>), Refusal>
     if !verdict.is_armed() {
         return Err(Refusal::Gate(Box::new(verdict)));
     }
+    refuse_online_game(&modules[0].path)?;
+    Ok((game, modules))
+}
+
+/// Check the live gate without reading gameplay data. Return the launch identity.
+///
+/// # Errors
+/// Refuses an ambiguous process, changed executable or failed gate.
+pub fn screen_identity(name: &str) -> Result<(u32, u64), Refusal> {
+    let ids = find(name)?;
+    let [pid] = ids.as_slice() else {
+        return Err(format!("expected exactly one running {name}").into());
+    };
+    let (game, modules) = gated_process(*pid)?;
+    if !modules[0]
+        .path
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+    {
+        return Err(String::from("game executable changed").into());
+    }
+    Ok((*pid, creation_time(&game)?))
+}
+
+/// Opens a game for reading its data, once the safety gate allows it. Also gives its program and
+/// libraries, and its memory with [what is data](mark_data) told apart from code.
+fn open_for_data(pid: u32) -> Result<(Owned, Vec<Module>, Vec<Region>), Refusal> {
+    let (game, modules) = gated_process(pid)?;
     let exe = &modules[0].path;
-    refuse_online_game(exe)?;
     let file = std::fs::read(exe).map_err(|e| format!("reading the program file: {e}"))?;
     let image = PeImage::from_file_bytes(&file).map_err(|e| format!("the program file: {e}"))?;
     let sections: Vec<Section> = (image.sections().iter())
@@ -898,13 +933,7 @@ impl RunningData {
     /// # Errors
     /// When Windows does not say.
     pub fn started(&self) -> Result<u64, String> {
-        let mut times = [FILETIME::default(); 4];
-        let [made, ended, kernel, user] = &mut times;
-        // SAFETY: `game` is open with the right to be asked, and the four places are writable.
-        if unsafe { GetProcessTimes(self.game.0, made, ended, kernel, user) } == 0 {
-            return Err(last_error("asking when the game was started"));
-        }
-        Ok(u64::from(made.dwHighDateTime) << 32 | u64::from(made.dwLowDateTime))
+        creation_time(&self.game)
     }
 
     /// Asks again what memory the game has. A game gets more while it runs, and gives some back.

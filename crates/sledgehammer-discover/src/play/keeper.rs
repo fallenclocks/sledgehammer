@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 
 use sledgehammer_emu::frozen::{Region, Source};
 
-use super::log::{Changed, Piece, CHUNK, PAGE};
-use crate::living::memory::{Moment, Place};
+use super::log::{Changed, CHUNK, PAGE};
+use super::pages::{indices, Fixed, Pages};
+use crate::living::memory::Place;
 
 /// Looks at the start that only learn what changes all the time.
 pub const LEARNS: u32 = 6;
@@ -49,16 +50,73 @@ const GLANCE: usize = 100_000;
 /// The largest number that somebody counts.
 const COUNTED: u32 = 1_000_000;
 
-/// For each number of a page: how busy it is, and in which look it changed last.
-type Busy = Box<[(u8, u8); PAGE / 4]>;
+/// Most tracked pages only have a few changing words. Start with a sorted
+/// list, then switch to direct indexing for pages with many active words.
+#[derive(Default)]
+struct Busy {
+    few: Vec<(u16, (u8, u8))>,
+    many: Option<Box<[(u8, u8); PAGE / 4]>>,
+}
+
+impl Busy {
+    /// Retire expired noise before the one-byte sweep clock wraps. An inactive
+    /// word must not look busy again every 256 sweeps.
+    fn prune(&mut self, look: u8) -> bool {
+        let active = |&(level, last): &(u8, u8)| level > 0 && look.wrapping_sub(last) <= level;
+        if let Some(all) = &mut self.many {
+            let mut count = 0;
+            for state in all.iter_mut() {
+                if active(state) {
+                    count += 1;
+                } else {
+                    *state = (0, 0);
+                }
+            }
+            if count > 64 {
+                return true;
+            }
+            self.few = all
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, state)| state.0 != 0)
+                .map(|(i, state)| (i as u16, state))
+                .collect();
+            self.many = None;
+        } else {
+            self.few.retain(|(_, state)| active(state));
+        }
+        !self.few.is_empty()
+    }
+
+    fn word(&mut self, index: u16) -> &mut (u8, u8) {
+        if self.many.is_none() {
+            match self.few.binary_search_by_key(&index, |entry| entry.0) {
+                Ok(i) => return &mut self.few[i].1,
+                Err(i) if self.few.len() < 128 => {
+                    self.few.insert(i, (index, (0, 0)));
+                    return &mut self.few[i].1;
+                }
+                Err(_) => {
+                    let mut all = Box::new([(0, 0); PAGE / 4]);
+                    for (slot, state) in std::mem::take(&mut self.few) {
+                        all[usize::from(slot)] = state;
+                    }
+                    self.many = Some(all);
+                }
+            }
+        }
+        &mut self.many.as_mut().expect("dense page")[usize::from(index)]
+    }
+}
 
 struct Kept {
     /// When it was read last.
     seen: u32,
     /// A bit for each page that the game has.
     pages: u16,
-    bytes: Box<[u8]>,
-    busy: [Option<Busy>; 16],
+    bytes: Pages,
+    busy: [Option<Box<Busy>>; 16],
 }
 
 /// What one look found out.
@@ -81,7 +139,7 @@ pub struct Look {
 pub struct Keeper {
     chunks: BTreeMap<u64, Kept>,
     /// Data of the program that never changes. Read once.
-    fixed: BTreeMap<u64, Kept>,
+    fixed: Fixed,
     regions: Vec<Region>,
     images: Vec<(u64, u64)>,
     looks: u32,
@@ -139,6 +197,27 @@ pub struct Pace<'a> {
 }
 
 impl Keeper {
+    /// Keep read-only program pages in a private temporary file between saves.
+    ///
+    /// # Errors
+    /// If called after the first sweep or the scratch directory is unavailable.
+    pub fn offload_fixed(&mut self, folder: &std::path::Path) -> std::io::Result<()> {
+        self.fixed.offload(folder)
+    }
+
+    /// Page payload bytes in RAM and on disk, excluding working buffers and tracking metadata.
+    #[must_use]
+    pub fn payload_bytes(&self) -> (u64, u64) {
+        let live: u64 = self.chunks.values().map(|chunk| chunk.bytes.len()).sum();
+        (live + self.fixed.resident_bytes(), self.fixed.disk_bytes)
+    }
+
+    /// The scratch file stopped accepting writes, so later pages stayed in RAM.
+    #[must_use]
+    pub fn offload_fallback(&self) -> bool {
+        self.fixed.fallback
+    }
+
     /// Looks since the start.
     #[must_use]
     pub const fn looks(&self) -> u32 {
@@ -159,23 +238,35 @@ impl Keeper {
         images: &[(u64, u64)],
         pace: &Pace<'_>,
     ) -> (Vec<Changed>, Look) {
-        let moment = Moment::with_images(source, images);
-        let now = pages_of(moment.live().iter());
+        // Sweeps visit whole regions in order. Building a Moment here used
+        // a MiB per populated 4 GiB range for an index we never queried.
+        let regions = source.regions();
+        let now = pages_of(regions.iter().filter(|r| Place::of(r, images).is_live()));
         if self.fixed.is_empty() {
-            let fixed = moment.programs().iter();
-            let fixed = pages_of(fixed.filter(|p| p.1 == Place::Fixed).map(|p| &p.0));
-            for (at, pages) in fixed {
-                let mut kept = Kept::new(pages);
-                read(source, at, pages, &mut kept.bytes);
-                self.fixed.insert(at, kept);
+            let fixed = pages_of(
+                regions
+                    .iter()
+                    .filter(|r| Place::of(r, images) == Place::Fixed),
+            );
+            let mut buffer = Vec::new();
+            for (n, (at, pages)) in fixed.into_iter().enumerate() {
+                if n % 256 == 0 && (pace.stop)() {
+                    return (Vec::new(), Look::default());
+                }
+                buffer.resize(CHUNK, 0);
+                let valid = read(source, at, pages, &mut buffer);
+                self.fixed.insert(at, valid, &buffer);
             }
         }
-        self.regions = source.regions().to_vec();
-        self.images = images.to_vec();
+        regions.clone_into(&mut self.regions);
+        images.clone_into(&mut self.images);
         let mut done = Look::default();
         self.chunks.retain(|at, _| now.contains_key(at));
         let room = self.most.map_or(usize::MAX, |most| most as usize / CHUNK);
-        for (at, pages) in &now {
+        for (n, (at, pages)) in now.iter().enumerate() {
+            if n % 256 == 0 && (pace.stop)() {
+                return (Vec::new(), done);
+            }
             if self.chunks.contains_key(at) {
                 continue;
             }
@@ -192,6 +283,14 @@ impl Keeper {
         // What lies side by side is read at once.
         let mut jobs: Vec<Vec<(u64, u16, &mut Kept)>> = Vec::new();
         for (at, kept) in &mut self.chunks {
+            // Stagger cleanup across sweeps, even if the page never changes again.
+            if look % 64 == (at / CHUNK as u64 % 64) as u8 {
+                for history in &mut kept.busy {
+                    if history.as_mut().is_some_and(|busy| !busy.prune(look)) {
+                        *history = None;
+                    }
+                }
+            }
             let goes_on = jobs.last().is_some_and(|job| {
                 job.len() < TOGETHER && job.last().is_some_and(|j| j.0 + CHUNK as u64 == *at)
             });
@@ -203,7 +302,7 @@ impl Keeper {
         }
         let count = jobs.len().max(1);
         let jobs = Mutex::new(jobs.into_iter().enumerate());
-        let found = Mutex::new((Vec::new(), Vec::new()));
+        let found = Mutex::new((Limited::new(MOST), Limited::new(ALONE)));
         let lively = Mutex::new(Vec::new());
         let start = Instant::now();
         let (lane, owned) = (&mut self.lane, &self.owned);
@@ -224,7 +323,13 @@ impl Keeper {
                         let due = pace.over.mul_f64(n as f64 / count as f64);
                         if let Some(early) = due.checked_sub(start.elapsed()) {
                             if early > Duration::from_millis(5) {
-                                std::thread::sleep(early);
+                                // A slow sweep still has to respond to a stop or RAM pressure.
+                                while let Some(left) = due.checked_sub(start.elapsed()) {
+                                    if (pace.stop)() {
+                                        break;
+                                    }
+                                    std::thread::sleep(left.min(Duration::from_millis(100)));
+                                }
                             }
                         }
                         if (pace.stop)() {
@@ -236,15 +341,17 @@ impl Keeper {
                             found.0.extend(some.0);
                             found.1.extend(some.1);
                         }
-                        if let Ok(mut lively) = lively.lock() {
-                            lively.extend(some.2);
+                        if pace.glance.is_some() {
+                            if let Ok(mut lively) = lively.lock() {
+                                lively.extend(some.2);
+                            }
                         }
                     }
                     open.fetch_sub(1, Ordering::Relaxed);
                 });
             }
             if let Some(Ok(some)) = between.map(std::thread::ScopedJoinHandle::join) {
-                (glanced, done.quick.1) = some;
+                (glanced, done.quick.1, done.dropped) = some;
             }
         });
         done.quick.0 = self.lane.len() as u32;
@@ -253,9 +360,13 @@ impl Keeper {
         for (page, numbers) in lively.into_inner().unwrap_or_default() {
             self.lively.insert(page, (self.looks, numbers));
         }
-        let (mut found, mut busy) = found.into_inner().unwrap_or_default();
-        done.dropped = shed(&mut found, MOST);
-        shed(&mut busy, ALONE);
+        let (found, busy) = found
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (mut found, dropped) = found.finish();
+        done.dropped += dropped;
+        let (busy, dropped) = busy.finish();
+        done.dropped += dropped;
         found.extend(busy);
         found.extend(glanced);
         found.sort_by_key(|c| (c.chunk, c.after));
@@ -286,7 +397,7 @@ impl Keeper {
             if kept.pages >> page & 1 == 0 {
                 continue;
             }
-            let bytes = &kept.bytes[page * PAGE..(page + 1) * PAGE];
+            let bytes = kept.bytes.page(page);
             let known = before.remove(&at);
             let mut quick = known.unwrap_or_else(|| Quick {
                 at,
@@ -329,12 +440,21 @@ impl Keeper {
                 self.lively.insert(quick.at, (self.looks + 1, quick.lively));
             }
             let own = &self.owned[&quick.at];
-            let words = kept.bytes[from..from + PAGE].as_chunks_mut::<4>().0;
+            let page = from / PAGE;
+            if kept.pages & (1 << page) == 0 {
+                continue;
+            }
+            let mut merged = [0; PAGE];
+            merged.copy_from_slice(kept.bytes.page(page));
+            let words = merged.as_chunks_mut::<4>().0;
             let seen = quick.bytes.as_chunks::<4>().0;
             for (i, (word, seen)) in words.iter_mut().zip(seen).enumerate() {
                 if has(own, i) {
                     *word = *seen;
                 }
+            }
+            if merged != kept.bytes.page(page) {
+                kept.bytes.update(kept.pages, 1 << page, |_| &merged);
             }
         }
     }
@@ -344,10 +464,28 @@ impl Keeper {
     pub fn word(&self, address: u64) -> Option<u64> {
         let inside = (address % CHUNK as u64) as usize;
         let chunk = address - inside as u64;
-        let kept = self.chunks.get(&chunk).or_else(|| self.fixed.get(&chunk))?;
-        let bytes = kept.bytes.get(inside..inside + 8)?;
-        (kept.pages >> (inside / PAGE) & 1 == 1)
-            .then(|| u64::from_le_bytes(bytes.try_into().expect("eight bytes")))
+        if inside + 8 > CHUNK {
+            return None;
+        }
+        let mut word = [0; 8];
+        let fixed = self.fixed.get(chunk).ok()?;
+        let live = self.chunks.get(&chunk);
+        for page in inside / PAGE..=(inside + 7) / PAGE {
+            let bytes = if let Some((_, data)) =
+                fixed.as_ref().filter(|(mask, _)| mask & (1 << page) != 0)
+            {
+                data.page(page)
+            } else {
+                live.filter(|kept| kept.pages & (1 << page) != 0)?
+                    .bytes
+                    .page(page)
+            };
+            let start = (page * PAGE).max(inside);
+            let end = ((page + 1) * PAGE).min(inside + 8);
+            word[start - inside..end - inside]
+                .copy_from_slice(&bytes[start - page * PAGE..end - page * PAGE]);
+        }
+        Some(u64::from_le_bytes(word))
     }
 
     /// Saves all of it.
@@ -355,34 +493,31 @@ impl Keeper {
     /// # Errors
     /// When the file cannot be written.
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
-        // A chunk can have pages of both sorts where the program's data begins.
-        let mut both: BTreeMap<u64, (u16, Vec<u8>)> = BTreeMap::new();
-        for (at, fixed) in &self.fixed {
-            if let Some(kept) = self.chunks.get(at) {
-                let mut bytes = kept.bytes.to_vec();
-                for page in (0..16).filter(|p| fixed.pages >> p & 1 == 1) {
-                    let page = page * PAGE..(page + 1) * PAGE;
-                    bytes[page.clone()].copy_from_slice(&fixed.bytes[page]);
-                }
-                both.insert(*at, (kept.pages | fixed.pages, bytes));
-            }
-        }
-        let alone = |at: &&u64| !both.contains_key(at);
-        let all = self.chunks.iter().chain(&self.fixed);
-        let mut pieces: Vec<Piece<'_>> = (all.filter(|(at, _)| alone(at)))
-            .map(|(at, kept)| Piece {
-                at: *at,
-                pages: kept.pages,
-                bytes: &kept.bytes,
-            })
+        let mut addresses: Vec<_> = self
+            .chunks
+            .keys()
+            .chain(self.fixed.keys())
+            .copied()
             .collect();
-        pieces.extend(both.iter().map(|(at, (pages, bytes))| Piece {
-            at: *at,
-            pages: *pages,
-            bytes,
-        }));
-        pieces.sort_unstable_by_key(|p| p.at);
-        super::log::save(path, &self.regions, &self.images, &pieces)
+        addresses.sort_unstable();
+        addresses.dedup();
+        super::log::save_with(path, &self.regions, &self.images, &addresses, |at, out| {
+            let live = self.chunks.get(at);
+            let fixed = self.fixed.get(*at)?;
+            let fixed_mask = fixed.as_ref().map_or(0, |(mask, _)| *mask);
+            let mask = fixed_mask | live.map_or(0, |c| c.pages);
+            out.extend(at.to_le_bytes());
+            out.extend(mask.to_le_bytes());
+            for page in indices(mask) {
+                let bytes = if fixed_mask & (1 << page) != 0 {
+                    fixed.as_ref().expect("fixed page").1.page(page)
+                } else {
+                    live.expect("live page").bytes.page(page)
+                };
+                out.extend_from_slice(bytes);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -391,7 +526,7 @@ impl Kept {
         Self {
             seen: 0,
             pages,
-            bytes: vec![0; CHUNK].into_boxed_slice(),
+            bytes: Pages::default(),
             busy: [const { None }; 16],
         }
     }
@@ -456,12 +591,16 @@ fn one_job(
         let new = &buffer[n * CHUNK..(n + 1) * CHUNK];
         let mut words = Vec::new();
         let before = std::mem::replace(&mut kept.seen, from);
-        for page in (0..16).filter(|p| good[n] >> p & 1 == 1) {
+        if good[n] == u16::MAX && kept.bytes.matches_dense(new) {
+            continue;
+        }
+        let mut dirty = 0;
+        for page in indices(good[n]) {
             let place = page * PAGE..(page + 1) * PAGE;
-            let (old, new) = (&mut kept.bytes[place.clone()], &new[place]);
+            let (old, new) = (kept.bytes.page(page), &new[place]);
             if kept.pages >> page & 1 == 0 {
                 // The game has it only now.
-                old.copy_from_slice(new);
+                dirty |= 1 << page;
                 kept.busy[page] = None;
                 continue;
             }
@@ -469,19 +608,19 @@ fn one_job(
                 continue;
             }
             let first = words.len();
+            dirty |= 1 << page;
             compare(old, new, page, &mut words);
-            old.copy_from_slice(new);
             if words.len() - first > REPLACED {
                 words.truncate(first);
                 kept.busy[page] = None;
                 continue;
             }
-            let busy = kept.busy[page].get_or_insert_with(|| Box::new([(0, look); PAGE / 4]));
+            let busy = kept.busy[page].get_or_insert_with(Box::default);
             let mut left = first;
             let mut alone = Vec::new();
             for i in first..words.len() {
                 let word = words[i];
-                let (level, last) = &mut busy[usize::from(word.0) % (PAGE / 4)];
+                let (level, last) = busy.word(word.0 % (PAGE / 4) as u16);
                 let quiet = look.wrapping_sub(*last).saturating_sub(1);
                 let more = if learning { LEARNING } else { BUSIER };
                 *level = (level.saturating_sub(quiet) + more).min(BUSIEST);
@@ -522,7 +661,13 @@ fn one_job(
         }
         // What cannot be read right now stays as it was: the game may just be ending.
         kept.pages = kept.pages & pages | good[n];
+        kept.bytes
+            .update(kept.pages, dirty, |p| &new[p * PAGE..(p + 1) * PAGE]);
         if !words.is_empty() {
+            // Replaced pages may have left a large, mostly empty allocation behind.
+            if words.capacity() > words.len() * 2 + 64 {
+                words.shrink_to_fit();
+            }
             out.push(Changed {
                 chunk: at,
                 before,
@@ -542,18 +687,22 @@ fn glances(
     every: Duration,
     pace: &Pace<'_>,
     open: &AtomicUsize,
-) -> (Vec<Changed>, u32) {
-    let (mut out, mut count) = (Vec::new(), 0);
+) -> (Vec<Changed>, u32, u64) {
+    // Cap the whole sweep as well as each glance, even with --every 600.
+    let (mut out, mut count, mut lost) = (Limited::new(MOST), 0, 0);
     let mut buffer = vec![0; TOGETHER * PAGE];
     let mut due = Instant::now();
     while open.load(Ordering::Relaxed) > 0 {
+        if (pace.stop)() {
+            break;
+        }
         if let Some(early) = due.checked_duration_since(Instant::now()) {
             std::thread::sleep(early.min(Duration::from_millis(20)));
             continue;
         }
         due = Instant::now() + every;
         count += 1;
-        let mut found = Vec::new();
+        let mut found = Limited::new(GLANCE);
         let mut from = 0;
         while from < lane.len() {
             let mut to = from + 1;
@@ -575,10 +724,12 @@ fn glances(
             }
             from = to;
         }
-        shed(&mut found, GLANCE);
-        out.extend(found);
+        let (some, dropped) = found.finish();
+        lost += dropped;
+        out.extend(some);
     }
-    (out, count)
+    let (out, dropped) = out.finish();
+    (out, count, lost + dropped)
 }
 
 impl Quick {
@@ -626,12 +777,60 @@ impl Quick {
 }
 
 fn compare(old: &[u8], new: &[u8], page: usize, words: &mut Vec<(u16, u32, u32)>) {
-    let (old, new) = (old.as_chunks::<4>().0, new.as_chunks::<4>().0);
-    for (i, (old, new)) in old.iter().zip(new).enumerate() {
-        if old != new {
-            let place = (page * PAGE / 4 + i) as u16;
-            words.push((place, u32::from_le_bytes(*old), u32::from_le_bytes(*new)));
+    let first = words.len();
+    let (old, new) = (old.as_chunks::<64>().0, new.as_chunks::<64>().0);
+    for (block, (old, new)) in old.iter().zip(new).enumerate() {
+        if old == new {
+            continue;
         }
+        let (old, new) = (old.as_chunks::<4>().0, new.as_chunks::<4>().0);
+        for (i, (old, new)) in old.iter().zip(new).enumerate() {
+            if old != new {
+                let place = (page * PAGE / 4 + block * 16 + i) as u16;
+                words.push((place, u32::from_le_bytes(*old), u32::from_le_bytes(*new)));
+                // The caller discards a page that has been replaced wholesale.
+                if words.len() - first > REPLACED {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Bound the backlog while workers are still scanning. The retained prefix
+/// can only shrink when more groups enter the same priority ordering.
+struct Limited {
+    groups: Vec<Changed>,
+    words: usize,
+    limit: usize,
+    dropped: u64,
+}
+
+impl Limited {
+    fn new(limit: usize) -> Self {
+        Self {
+            groups: Vec::new(),
+            words: 0,
+            limit,
+            dropped: 0,
+        }
+    }
+
+    fn extend(&mut self, changes: impl IntoIterator<Item = Changed>) {
+        for c in changes {
+            self.words += c.words.len();
+            self.groups.push(c);
+            if self.words > self.limit * 2 {
+                let excess = shed(&mut self.groups, self.limit);
+                self.words -= excess as usize;
+                self.dropped += excess;
+            }
+        }
+    }
+
+    fn finish(mut self) -> (Vec<Changed>, u64) {
+        self.dropped += shed(&mut self.groups, self.limit);
+        (self.groups, self.dropped)
     }
 }
 
@@ -648,4 +847,85 @@ fn shed(found: &mut Vec<Changed>, most: usize) -> u64 {
         kept <= most
     });
     (all - found.iter().map(|c| c.words.len()).sum::<usize>()) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_comparison_preserves_word_offsets_and_stops_at_replacement() {
+        let old = [0; PAGE];
+        let mut new = old;
+        let mut words = vec![(7, 5, 4)];
+        let mut expected = words.clone();
+        for i in [0, 15, 16, 17, 511, 512, 1023] {
+            let value = i as u32 + 1;
+            new[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+            expected.push(((15 * PAGE / 4 + i) as u16, 0, value));
+        }
+        compare(&old, &new, 15, &mut words);
+        assert_eq!(words, expected);
+        compare(&old, &[255; PAGE], 0, &mut words);
+        assert_eq!(words.len(), expected.len() + REPLACED + 1);
+    }
+
+    #[test]
+    fn retire_noise_across_sweep_wraps_and_compact_dense_history() {
+        let mut history = Busy::default();
+        for i in 0..200 {
+            *history.word(i) = (BUSIEST, 171);
+        }
+        *history.word(53) = (10, 253);
+        assert!(history.many.is_some());
+        assert!(history.prune(2));
+        assert!(history.many.is_none());
+        assert_eq!(history.few, [(53, (10, 253))]);
+        assert!(!history.prune(66));
+        assert_eq!(*history.word(53), (0, 0));
+    }
+
+    #[test]
+    fn sparse_pages_preserve_history_when_they_fill() {
+        let mut page = Busy::default();
+        for i in (0..128u16).rev() {
+            *page.word(i * 7) = (i as u8, 250);
+        }
+        assert!(page.many.is_none());
+        assert_eq!(*page.word(14), (2, 250));
+        assert_eq!(*page.word(1023), (0, 0));
+        assert!(page.many.is_some());
+        assert_eq!(page.few.capacity(), 0);
+        for i in 0..128u16 {
+            assert_eq!(*page.word(i * 7), (i as u8, 250));
+        }
+        let mut quiet = Busy::default();
+        *quiet.word(5) = (3, 2);
+        assert!(std::mem::size_of::<Busy>() + quiet.few.capacity() * 4 < 128);
+    }
+
+    #[test]
+    fn incremental_trimming_matches_a_single_full_sort() {
+        for limit in [0, 1, 13, 80, 1000, 5000] {
+            let mut groups: Vec<_> = (0..500u64)
+                .rev()
+                .map(|chunk| Changed {
+                    chunk,
+                    words: vec![(1, 2, 3); (chunk * 31 % 17 + 1) as usize],
+                    ..Changed::default()
+                })
+                .collect();
+            let mut kept = Limited::new(limit);
+            for group in &groups {
+                kept.extend([group.clone()]);
+                assert!(kept.words <= 2 * limit);
+            }
+            let dropped = shed(&mut groups, limit);
+            let (mut result, lost) = kept.finish();
+            groups.sort_by_key(|c| c.chunk);
+            result.sort_by_key(|c| c.chunk);
+            assert_eq!(result, groups);
+            assert_eq!(lost, dropped);
+        }
+    }
 }
