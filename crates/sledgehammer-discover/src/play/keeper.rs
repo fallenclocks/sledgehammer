@@ -4,8 +4,13 @@
 //! place that changes in nearly every look is left out until it is quiet again, unless few places
 //! around it do that, and so is a page that was filled with something else as a whole. What is
 //! left is little enough to write down for hours.
+//!
+//! A look over all of it takes seconds, and much happens in between: a gun is empty and loaded
+//! again. So the pages in which numbers changed lately are looked at in between, about once a
+//! second. Those are few, as most of what a game changes are no numbers that somebody could count.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -35,6 +40,14 @@ const MOST: usize = 2_000_000;
 const ALONE: usize = 50_000;
 /// Chunks that are read at once.
 const TOGETHER: usize = 16;
+/// Looks for which a page stays among those that are looked at in between.
+const STAYS: u32 = 30;
+/// Pages that are looked at in between. Those with the fewest numbers that change go first.
+const QUICK: usize = 25_000;
+/// Changes of one glance that are kept.
+const GLANCE: usize = 100_000;
+/// The largest number that somebody counts.
+const COUNTED: u32 = 1_000_000;
 
 /// For each number of a page: how busy it is, and in which look it changed last.
 type Busy = Box<[(u8, u8); PAGE / 4]>;
@@ -59,6 +72,8 @@ pub struct Look {
     pub dropped: u64,
     /// Bytes that did not fit.
     pub left_out: u64,
+    /// Pages that were looked at in between, and how often.
+    pub quick: (u32, u32),
 }
 
 /// The last known state of a game's memory.
@@ -70,8 +85,42 @@ pub struct Keeper {
     regions: Vec<Region>,
     images: Vec<(u64, u64)>,
     looks: u32,
+    /// Pages that are looked at in between.
+    lane: Vec<Quick>,
+    /// For each of them the numbers whose changes come from there.
+    owned: HashMap<u64, Numbers>,
+    /// For each page in which a number changed lately: the look, and how many did.
+    lively: HashMap<u64, (u32, u16)>,
     /// Most bytes to keep.
     pub most: Option<u64>,
+}
+
+/// A bit for each number of a page.
+type Numbers = [u64; PAGE / 4 / 64];
+
+/// A page that is looked at in between.
+struct Quick {
+    at: u64,
+    seen: u32,
+    bytes: Box<[u8; PAGE]>,
+    /// Numbers that are new here, and when they were seen before.
+    fresh: (u32, Numbers),
+    /// How busy each number is from glance to glance. The rounds in a gun can change in every
+    /// second one, so a change adds no more than a glance without one takes away.
+    level: Box<[u8; PAGE / 4]>,
+    /// The most numbers that changed at once.
+    lively: u16,
+}
+
+/// Whether this is a number that somebody can count, and no address, no angle and no text.
+fn is_counted(v: u32) -> bool {
+    let decimal = f32::from_bits(v);
+    (v as i32).unsigned_abs() < COUNTED
+        || (decimal.fract() == 0.0 && (1.0..COUNTED as f32).contains(&decimal.abs()))
+}
+
+fn has(numbers: &Numbers, i: usize) -> bool {
+    numbers[i / 64] >> (i % 64) & 1 == 1
 }
 
 /// How to go about a look.
@@ -82,6 +131,9 @@ pub struct Pace<'a> {
     pub over: Duration,
     /// Threads that read.
     pub threads: usize,
+    /// Time from one glance to the next at the pages in which numbers changed lately. None to do
+    /// without.
+    pub glance: Option<Duration>,
     /// Ends the look early when it says so.
     pub stop: &'a (dyn Fn() -> bool + Sync),
 }
@@ -134,6 +186,7 @@ impl Keeper {
             }
         }
         done.bytes = self.chunks.len() as u64 * CHUNK as u64;
+        self.choose(pace.glance.is_some());
         let look = self.looks as u8;
         let learning = !self.has_learned();
         // What lies side by side is read at once.
@@ -151,8 +204,17 @@ impl Keeper {
         let count = jobs.len().max(1);
         let jobs = Mutex::new(jobs.into_iter().enumerate());
         let found = Mutex::new((Vec::new(), Vec::new()));
+        let lively = Mutex::new(Vec::new());
         let start = Instant::now();
+        let (lane, owned) = (&mut self.lane, &self.owned);
+        let open = AtomicUsize::new(pace.threads.max(1));
+        let mut glanced = Vec::new();
         std::thread::scope(|scope| {
+            let between = pace.glance.filter(|_| !lane.is_empty());
+            let between = between.map(|every| {
+                let open = &open;
+                scope.spawn(move || glances(source, lane, owned, every, pace, open))
+            });
             for _ in 0..pace.threads.max(1) {
                 scope.spawn(|| {
                     let mut buffer = Vec::new();
@@ -168,23 +230,113 @@ impl Keeper {
                         if (pace.stop)() {
                             break;
                         }
-                        let some = one_job(source, job, look, learning, pace.now, &mut buffer);
+                        let some =
+                            one_job(source, job, look, learning, pace.now, owned, &mut buffer);
                         if let Ok(mut found) = found.lock() {
                             found.0.extend(some.0);
                             found.1.extend(some.1);
                         }
+                        if let Ok(mut lively) = lively.lock() {
+                            lively.extend(some.2);
+                        }
                     }
+                    open.fetch_sub(1, Ordering::Relaxed);
                 });
             }
+            if let Some(Ok(some)) = between.map(std::thread::ScopedJoinHandle::join) {
+                (glanced, done.quick.1) = some;
+            }
         });
+        done.quick.0 = self.lane.len() as u32;
+        self.settle();
         self.looks += 1;
+        for (page, numbers) in lively.into_inner().unwrap_or_default() {
+            self.lively.insert(page, (self.looks, numbers));
+        }
         let (mut found, mut busy) = found.into_inner().unwrap_or_default();
         done.dropped = shed(&mut found, MOST);
         shed(&mut busy, ALONE);
         found.extend(busy);
-        found.sort_unstable_by_key(|c| c.chunk);
+        found.extend(glanced);
+        found.sort_by_key(|c| (c.chunk, c.after));
         done.changes = found.iter().map(|c| c.words.len() as u64).sum();
         (found, done)
+    }
+
+    /// Chooses the pages to look at in between, and which numbers of them.
+    fn choose(&mut self, any: bool) {
+        let mut before: HashMap<u64, Quick> =
+            (self.lane.drain(..).map(|quick| (quick.at, quick))).collect();
+        self.owned.clear();
+        let looks = self.looks;
+        self.lively.retain(|_, l| looks - l.0 < STAYS);
+        if !any || !self.has_learned() {
+            return;
+        }
+        let mut pages: Vec<(u16, u64)> = self.lively.iter().map(|(at, l)| (l.1, *at)).collect();
+        pages.sort_unstable();
+        pages.truncate(QUICK);
+        pages.sort_unstable_by_key(|p| p.1);
+        for (_, at) in pages {
+            let chunk = at - at % CHUNK as u64;
+            let page = (at - chunk) as usize / PAGE;
+            let Some(kept) = self.chunks.get(&chunk) else {
+                continue;
+            };
+            if kept.pages >> page & 1 == 0 {
+                continue;
+            }
+            let bytes = &kept.bytes[page * PAGE..(page + 1) * PAGE];
+            let known = before.remove(&at);
+            let mut quick = known.unwrap_or_else(|| Quick {
+                at,
+                seen: kept.seen,
+                bytes: Box::new([0; PAGE]),
+                fresh: (0, Numbers::default()),
+                level: Box::new([0; PAGE / 4]),
+                lively: 0,
+            });
+            quick.lively = 0;
+            quick.fresh = (kept.seen, Numbers::default());
+            let mut own = Numbers::default();
+            let words = bytes.as_chunks::<4>().0.iter();
+            for (i, (word, had)) in words.zip(quick.bytes.as_chunks_mut::<4>().0).enumerate() {
+                // Rounds in a gun change between any two looks, and still are quiet from one glance
+                // to the next.
+                if quick.level[i] <= BUSY && is_counted(u32::from_le_bytes(*word)) {
+                    own[i / 64] |= 1 << (i % 64);
+                    // Whatever it did since the look is told by the next glance.
+                    if had != word {
+                        *had = *word;
+                        quick.fresh.1[i / 64] |= 1 << (i % 64);
+                    }
+                }
+            }
+            self.owned.insert(at, own);
+            self.lane.push(quick);
+        }
+    }
+
+    /// What was seen in between counts as seen by the look too.
+    fn settle(&mut self) {
+        for quick in &self.lane {
+            let chunk = quick.at - quick.at % CHUNK as u64;
+            let from = (quick.at - chunk) as usize;
+            let Some(kept) = self.chunks.get_mut(&chunk) else {
+                continue;
+            };
+            if quick.lively > 0 {
+                self.lively.insert(quick.at, (self.looks + 1, quick.lively));
+            }
+            let own = &self.owned[&quick.at];
+            let words = kept.bytes[from..from + PAGE].as_chunks_mut::<4>().0;
+            let seen = quick.bytes.as_chunks::<4>().0;
+            for (i, (word, seen)) in words.iter_mut().zip(seen).enumerate() {
+                if has(own, i) {
+                    *word = *seen;
+                }
+            }
+        }
     }
 
     /// The number at an address, as the last look saw it.
@@ -285,8 +437,9 @@ fn one_job(
     look: u8,
     learning: bool,
     now: &(dyn Fn() -> u32 + Sync),
+    owned: &HashMap<u64, Numbers>,
     buffer: &mut Vec<u8>,
-) -> (Vec<Changed>, Vec<Changed>) {
+) -> (Vec<Changed>, Vec<Changed>, Vec<(u64, u16)>) {
     buffer.resize(job.len() * CHUNK, 0);
     let from = now();
     let whole = job.iter().all(|j| j.1 == u16::MAX)
@@ -298,7 +451,7 @@ fn one_job(
         })
         .collect();
     let to = now();
-    let (mut out, mut all_busy) = (Vec::new(), Vec::new());
+    let (mut out, mut all_busy, mut lively) = (Vec::new(), Vec::new(), Vec::new());
     for (n, (at, pages, kept)) in job.into_iter().enumerate() {
         let new = &buffer[n * CHUNK..(n + 1) * CHUNK];
         let mut words = Vec::new();
@@ -344,6 +497,20 @@ fn one_job(
                 }
             }
             words.truncate(left);
+            let page_at = at + (page * PAGE) as u64;
+            let counted = |w: &&(u16, u32, u32)| is_counted(w.1) && is_counted(w.2);
+            let numbers = words[first..].iter().filter(counted).count();
+            if numbers > 0 && !learning {
+                lively.push((page_at, numbers as u16));
+            }
+            // What was seen in between is not told twice.
+            if let Some(own) = owned.get(&page_at) {
+                let new = |w: &(u16, u32, u32)| !has(own, usize::from(w.0) % (PAGE / 4));
+                let mut rest = words.split_off(first);
+                rest.retain(new);
+                words.append(&mut rest);
+                alone.retain(new);
+            }
             if !alone.is_empty() {
                 all_busy.push(Changed {
                     chunk: at,
@@ -364,7 +531,98 @@ fn one_job(
             });
         }
     }
-    (out, all_busy)
+    (out, all_busy, lively)
+}
+
+/// Looks at a few pages again and again until the look that goes on meanwhile is over.
+fn glances(
+    source: &dyn Source,
+    lane: &mut [Quick],
+    owned: &HashMap<u64, Numbers>,
+    every: Duration,
+    pace: &Pace<'_>,
+    open: &AtomicUsize,
+) -> (Vec<Changed>, u32) {
+    let (mut out, mut count) = (Vec::new(), 0);
+    let mut buffer = vec![0; TOGETHER * PAGE];
+    let mut due = Instant::now();
+    while open.load(Ordering::Relaxed) > 0 {
+        if let Some(early) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(early.min(Duration::from_millis(20)));
+            continue;
+        }
+        due = Instant::now() + every;
+        count += 1;
+        let mut found = Vec::new();
+        let mut from = 0;
+        while from < lane.len() {
+            let mut to = from + 1;
+            while to < lane.len()
+                && to - from < TOGETHER
+                && lane[to].at == lane[to - 1].at + PAGE as u64
+            {
+                to += 1;
+            }
+            let bytes = &mut buffer[..(to - from) * PAGE];
+            let when = (pace.now)();
+            let good = source.read(lane[from].at, bytes);
+            let after = (pace.now)();
+            for (quick, new) in lane[from..to].iter_mut().zip(bytes.chunks(PAGE)) {
+                let own = &owned[&quick.at];
+                if good {
+                    found.extend(quick.glance(new, own, when, after));
+                }
+            }
+            from = to;
+        }
+        shed(&mut found, GLANCE);
+        out.extend(found);
+    }
+    (out, count)
+}
+
+impl Quick {
+    /// What changed since the last glance.
+    fn glance(
+        &mut self,
+        new: &[u8],
+        own: &Numbers,
+        when: u32,
+        after: u32,
+    ) -> impl Iterator<Item = Changed> {
+        let before = std::mem::replace(&mut self.seen, when);
+        let chunk = self.at - self.at % CHUNK as u64;
+        let first = ((self.at - chunk) / 4) as usize;
+        let (mut words, mut fresh) = (Vec::new(), Vec::new());
+        let old = self.bytes.as_chunks_mut::<4>().0;
+        for (i, (old, new)) in old.iter_mut().zip(new.as_chunks::<4>().0).enumerate() {
+            let level = &mut self.level[i];
+            if old == new {
+                *level = level.saturating_sub(1);
+                continue;
+            }
+            *level = (*level + 1).min(BUSIEST);
+            if has(own, i) {
+                let both = [*old, *new].map(u32::from_le_bytes);
+                let to = match has(&self.fresh.1, i) {
+                    true => &mut fresh,
+                    false => &mut words,
+                };
+                to.push(((first + i) as u16, both[0], both[1]));
+            }
+            *old = *new;
+        }
+        self.lively = self.lively.max((words.len() + fresh.len()) as u16);
+        self.fresh.1 = Numbers::default();
+        let both = [(before, words), (self.fresh.0, fresh)];
+        let some = both.into_iter().filter(|(_, words)| !words.is_empty());
+        some.map(move |(before, words)| Changed {
+            chunk,
+            before,
+            after,
+            words,
+        })
+    }
 }
 
 fn compare(old: &[u8], new: &[u8], page: usize, words: &mut Vec<(u16, u32, u32)>) {

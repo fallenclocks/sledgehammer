@@ -185,7 +185,7 @@ impl<'s> Moment<'s> {
     }
 
     /// Where the program or library that was loaded at `base` ends.
-    pub(super) fn end_of(&self, base: u64) -> Option<u64> {
+    pub(crate) fn end_of(&self, base: u64) -> Option<u64> {
         self.images.iter().find(|i| i.0 == base).map(|i| i.1)
     }
 

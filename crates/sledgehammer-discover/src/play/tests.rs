@@ -113,6 +113,7 @@ fn play(folder: &std::path::Path, start: u64, wallet: u64) -> Session {
         now: &now,
         over: Duration::ZERO,
         threads: 2,
+        glance: None,
         stop: &|| false,
     };
     let mut keeper = Keeper::default();
@@ -304,7 +305,7 @@ fn notes_say_one_thing() {
         r#"{"t_ms": 1, "id": "player.gold"}"#,
         r#"{"t_ms": 1, "shows": "4"}"#,
         r#"{"t_ms": 1, "id": "a", "shows": "4", "by": 1}"#,
-        r#"{"t_ms": 1, "id": "a", "shows": "12:30"}"#,
+        r#"{"t_ms": 1, "id": "a", "shows": "12:75"}"#,
         r#"{"t_ms": 1, "id": "a", "what": "b"}"#,
         r#"{"t_ms": 9, "until_ms": 2, "what": "b"}"#,
         r#"{"t_ms": 9, "id": "a", "by": 0}"#,
@@ -405,4 +406,334 @@ fn a_common_number_alone_proves_no_way() {
     let gold = &out.unwrap().values["player.gold"];
     assert_eq!((gold.held, gold.fits_again), (false, true));
     assert!(gold.numbers().best().is_none());
+}
+
+/// Milliseconds between two looks at the shooter.
+const SLOW: u32 = 2000;
+/// Where the program keeps the hour, and the minute behind it.
+const CLOCK: u64 = BASE + 2 * PAGE as u64 + 0x208;
+const THINGS: u64 = 12;
+
+/// Something that the player has: a table and how many there are.
+fn thing(n: u64) -> u64 {
+    HEAP + 0xA000 + n * 0x60
+}
+
+/// A shooter with a clock, a gun, a list of everything that the player has and attributes that
+/// never change. The game keeps the rounds that are loaded, and all rounds together, but not
+/// those in reserve.
+fn shoot(folder: &std::path::Path) -> (Session, Vec<Note>) {
+    let game = Game::new();
+    let table = BASE + PAGE as u64 + 0x40;
+    let list = HEAP + 0x9000;
+    let gun = HEAP + 0x7000;
+    game.put(BASE + 2 * PAGE as u64 + 0x18, &list.to_le_bytes());
+    game.put(BASE + 2 * PAGE as u64 + 0x20, &gun.to_le_bytes());
+    for n in 0..THINGS {
+        game.put(list + n * 8, &thing(n).to_le_bytes());
+        game.put(thing(n), &table.to_le_bytes());
+        game.put(thing(n) + 0x18, &(n as i32 * 3 + 1).to_le_bytes());
+    }
+    // Strength, wits and speed, one byte each. The numbers are elsewhere too.
+    game.put(gun + 0x41, &[18, 7, 13]);
+    for (i, n) in [7, 13, 18, 13, 7, 18].into_iter().enumerate() {
+        game.put(HEAP + 0x1000 + i as u64 * 0x900, &[n]);
+    }
+    // A table that counts up has all numbers.
+    for n in 0..64_i32 {
+        game.put(HEAP + 0x4000 + n as u64 * 4, &n.to_le_bytes());
+    }
+    // So does a curve, in decimals.
+    for n in 0..64 {
+        let step = 2_f64.powf(f64::from(n) / 12.0);
+        game.put(HEAP + 0x4800 + n as u64 * 8, &step.to_le_bytes());
+    }
+    let time = AtomicU32::new(0);
+    let now = || time.load(Ordering::Relaxed);
+    let pace = Pace {
+        now: &now,
+        over: Duration::ZERO,
+        threads: 1,
+        glance: None,
+        stop: &|| false,
+    };
+    let mut keeper = Keeper::default();
+    let mut changes = Writer::create(&folder.join(files::CHANGES)).unwrap();
+    let images = [(BASE, BASE + 3 * PAGE as u64)];
+    let mut session = Session {
+        schema: PLAY_SCHEMA.into(),
+        build: "b".into(),
+        base: BASE,
+        start: 1,
+        from_ms: LEARNS * SLOW,
+        every_ms: SLOW,
+        ..Session::default()
+    };
+    let (mut loaded, mut total, mut shots) = (6_i32, 40_i32, 100_i32);
+    let mut notes = Vec::new();
+    for look in 0..150_u32 {
+        let t = look * SLOW;
+        time.store(t, Ordering::Relaxed);
+        if look > LEARNS && look % 7 == 3 {
+            loaded -= 1;
+            total -= 1;
+            shots += 1;
+        } else if loaded == 0 || look == 70 {
+            loaded = total.min(6);
+        }
+        // It is 12:50 at the start, and every look is a minute.
+        let minutes = 12 * 60 + 50 + look as i32;
+        game.put(CLOCK, &(minutes / 60).to_le_bytes());
+        game.put(CLOCK + 4, &(minutes % 60).to_le_bytes());
+        game.put(gun + 0x10, &loaded.to_le_bytes());
+        game.put(gun + 0x30, &shots.to_le_bytes());
+        game.put(thing(5) + 0x18, &total.to_le_bytes());
+        // What the screen is drawn from has all of its numbers side by side, but not for long.
+        let drawn = [loaded, total - loaded, 18, 7, 13, minutes % 60];
+        for (i, n) in drawn.into_iter().enumerate() {
+            let n = if look % 40 > 25 { 900 + look as i32 } else { n };
+            game.put(HEAP + 0x5000 + i as u64 * 4, &n.to_le_bytes());
+        }
+        let learned = keeper.has_learned();
+        let (found, look_is) = keeper.look(&game, &images, &pace);
+        if learned {
+            changes.look(&found).unwrap();
+        }
+        session.changes += look_is.changes;
+        session.ms = t;
+        if look > LEARNS && look % 11 == 1 {
+            let mut told = |id: &str, shows: String| {
+                notes.push(Note {
+                    t_ms: t,
+                    id: Some(id.into()),
+                    shows: Some(shows),
+                    ..Note::default()
+                });
+            };
+            told("gun.loaded", loaded.to_string());
+            told("gun.reserve", (total - loaded).to_string());
+            if look % 3 == 0 {
+                // Twelve hours, as on many screens.
+                let hour = (minutes / 60 + 11) % 12 + 1;
+                told("world.clock", format!("{hour}:{:02}", minutes % 60));
+            }
+        }
+    }
+    for (id, shows) in [("wits", "7"), ("speed", "13"), ("strength", "18")] {
+        notes.push(Note {
+            t_ms: 200_000,
+            id: Some(format!("hero.{id}")),
+            shows: Some(shows.into()),
+            ..Note::default()
+        });
+    }
+    keeper.save(&folder.join(files::MEMORY)).unwrap();
+    session.memory_ms = Some(session.ms);
+    (session, notes)
+}
+
+#[test]
+fn what_a_screen_shows_together_is_found_together() {
+    let folder = tempfile::tempdir().unwrap();
+    let (session, notes) = shoot(folder.path());
+    let sizes = Default::default();
+    let found = learn(folder.path(), &session, &notes, None, &sizes, &|_| {}).unwrap();
+    let first = |id: &str| {
+        let spot = &found.values[id].spots[0];
+        let steps = spot.steps.clone().unwrap_or_default();
+        (spot.global.unwrap(), steps, spot.offset)
+    };
+    let data = 2 * PAGE as u64;
+    assert_eq!(first("gun.loaded"), (data + 0x20, vec![], 0x10));
+    // Three numbers that never changed, and that are in other places too.
+    for (i, id) in ["hero.strength", "hero.wits", "hero.speed"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(first(id), (data + 0x20, vec![], 0x41 + i as u32), "{id}");
+    }
+
+    // The hour, and the minute behind it.
+    let clock = &found.values["world.clock"].spots[0];
+    assert_eq!(clock.global, Some(CLOCK - BASE));
+    assert!(clock.minutes_behind);
+
+    // The rounds in reserve are nowhere, but all of them together are, in a list.
+    let total = "gun.loaded + gun.reserve";
+    assert_eq!(first(total), (data + 0x18, vec![5 * 8], 0x18));
+    let lists = &found.values[total].lists;
+    assert_eq!((lists.len(), lists[0].which), (1, 0));
+    let entries = &lists[0].entries;
+    assert_eq!(entries.len() as u64, THINGS);
+    assert_eq!((entries[2].step, entries[2].number), (16, Some(7.0)));
+    assert!(!found.values.contains_key("gun.loaded - gun.reserve"));
+
+    // Nobody noted a shot, and still the count of shots goes along with the rounds.
+    let shot = (found.happened.iter()).find(|h| h.what == "gun.loaded goes down");
+    let shot = shot.unwrap();
+    assert_eq!(shot.by.as_deref(), Some("gun.loaded"));
+    let counts = shot.places.iter().find(|p| p.at == HEAP + 0x7030).unwrap();
+    assert_eq!((counts.along, counts.other), (shot.times, 0));
+}
+
+/// Somebody opens the character, waits for half a minute, and is hurt and well again while no
+/// picture is taken. All pictures show the same, and still the health is what it was.
+#[test]
+fn a_page_that_is_noted_several_times_is_found_together() {
+    const PAGE_SHOWS: [(&str, i32); 6] = [
+        ("health", 27),
+        ("magic", 11),
+        ("strength", 20),
+        ("wits", 15),
+        ("speed", 9),
+        ("gold", 43),
+    ];
+    let folder = tempfile::tempdir().unwrap();
+    let game = Game::new();
+    // The character, and a copy of it for the screen that nothing ever changes.
+    let (hero, copy) = (HEAP + 0x7000, HEAP + 0x9000);
+    game.put(BASE + 2 * PAGE as u64 + 0x18, &hero.to_le_bytes());
+    game.put(BASE + 2 * PAGE as u64 + 0x20, &copy.to_le_bytes());
+    for (i, (_, n)) in PAGE_SHOWS.iter().enumerate() {
+        for at in [hero, copy] {
+            game.put(at + 0x10 + i as u64 * 4, &n.to_le_bytes());
+        }
+        // Each number is in other places too.
+        for k in 0..8 {
+            let alone = HEAP + 0x1000 + (k * 6 + i as u64) * 0x204;
+            game.put(alone, &n.to_le_bytes());
+        }
+    }
+    let time = AtomicU32::new(0);
+    let pace = Pace {
+        now: &|| time.load(Ordering::Relaxed),
+        over: Duration::ZERO,
+        threads: 1,
+        glance: None,
+        stop: &|| false,
+    };
+    let mut keeper = Keeper::default();
+    let mut changes = Writer::create(&folder.path().join(files::CHANGES)).unwrap();
+    let images = [(BASE, BASE + 3 * PAGE as u64)];
+    let mut session = Session {
+        schema: PLAY_SCHEMA.into(),
+        build: "b".into(),
+        base: BASE,
+        start: 1,
+        from_ms: LEARNS * SLOW,
+        every_ms: SLOW,
+        ..Session::default()
+    };
+    let mut notes = Vec::new();
+    for look in 0..LEARNS + 20 {
+        let t = look * SLOW;
+        time.store(t, Ordering::Relaxed);
+        let health = match look - look.min(LEARNS) {
+            6 => 20_i32,
+            7 => 22,
+            _ => 27,
+        };
+        game.put(hero + 0x10, &health.to_le_bytes());
+        let learned = keeper.has_learned();
+        let (found, look_is) = keeper.look(&game, &images, &pace);
+        if learned {
+            changes.look(&found).unwrap();
+        }
+        session.changes += look_is.changes;
+        session.ms = t;
+        if [3, 10, 13, 18].contains(&(look - look.min(LEARNS))) {
+            notes.extend(PAGE_SHOWS.iter().map(|(id, n)| Note {
+                t_ms: t,
+                id: Some(format!("hero.{id}")),
+                shows: Some(n.to_string()),
+                ..Note::default()
+            }));
+        }
+    }
+    keeper.save(&folder.path().join(files::MEMORY)).unwrap();
+    session.memory_ms = Some(session.ms);
+    let sizes = Default::default();
+    let found = learn(folder.path(), &session, &notes, None, &sizes, &|_| {}).unwrap();
+    for (i, (id, _)) in PAGE_SHOWS.iter().enumerate() {
+        let value = &found.values[&format!("hero.{id}")];
+        let first = value.spots.iter().take(2);
+        let first: Vec<_> = first.map(|s| (s.global.unwrap(), s.offset)).collect();
+        for global in [0x18, 0x20] {
+            let right = (2 * PAGE as u64 + global, 0x10 + i as u32 * 4);
+            assert!(first.contains(&right), "{id}: {first:x?}");
+        }
+    }
+}
+
+/// A game whose rounds change while a look goes on.
+struct Fast {
+    game: Game,
+    reads: AtomicU32,
+}
+
+const ROUNDS: u64 = HEAP + 0x7010;
+
+impl Source for Fast {
+    fn regions(&self) -> &[Region] {
+        self.game.regions()
+    }
+
+    fn read(&self, address: u64, into: &mut [u8]) -> bool {
+        if (address..address + into.len() as u64).contains(&ROUNDS) {
+            let n = self.reads.fetch_add(1, Ordering::Relaxed);
+            // Most of the time nobody shoots.
+            let rounds = if n % 8 < 5 { 6 } else { 14 - n % 8 };
+            self.game.put(ROUNDS, &rounds.to_le_bytes());
+        }
+        self.game.read(address, into)
+    }
+
+    fn modules(&self) -> &[u64] {
+        self.game.modules()
+    }
+
+    fn thread(&self) -> u64 {
+        0
+    }
+}
+
+#[test]
+fn numbers_that_change_are_looked_at_in_between() {
+    let fast = Fast {
+        game: Game::new(),
+        reads: AtomicU32::new(0),
+    };
+    let start = std::time::Instant::now();
+    let now = || start.elapsed().as_millis() as u32;
+    let images = [(BASE, BASE + 3 * PAGE as u64)];
+    let mut keeper = Keeper::default();
+    let mut seen: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut looks = Vec::new();
+    for look in 0..LEARNS + 14 {
+        let learning = !keeper.has_learned();
+        let pace = Pace {
+            now: &now,
+            over: Duration::from_millis(if learning { 0 } else { 60 }),
+            threads: 1,
+            glance: Some(Duration::from_millis(5)),
+            stop: &|| false,
+        };
+        if look < LEARNS {
+            // The first looks shall not think that it changes all the time.
+            fast.reads.store(0, Ordering::Relaxed);
+        }
+        let (found, told) = keeper.look(&fast, &images, &pace);
+        looks.push(told);
+        for c in found {
+            let word = |w: &&(u16, u32, u32)| c.chunk + u64::from(w.0) * 4 == ROUNDS;
+            seen.extend((c.words.iter().find(word)).map(|w| (c.before, c.after, w.1, w.2)));
+        }
+    }
+    let quick = looks.iter().filter(|l| l.quick.1 > 2 && l.quick.0 == 1);
+    assert!(quick.count() > 5, "{looks:?}");
+    assert!(seen.len() > looks.len(), "{seen:?}");
+    // Each change goes on from the one before, and none is told twice.
+    for two in seen.windows(2) {
+        assert!(two[0].3 == two[1].2 && two[0].1 <= two[1].1, "{two:?}");
+    }
 }

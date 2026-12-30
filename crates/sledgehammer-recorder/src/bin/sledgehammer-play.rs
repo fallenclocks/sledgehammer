@@ -15,6 +15,8 @@ while the game's world is still loaded. It also ends with the game.
   --voice            Record the microphone too, so that you can say what you do
   --key <F1..F24>    The marker key (default F8)
   --every <seconds>  From one look over the memory to the next (default 10)
+  --quick <seconds>  From one glance to the next at the places where numbers changed lately
+                     (default 1, 0 for none)
   --pictures <seconds>  From one picture to the next (default 3, 0 for none)
   --minutes <N>      End by itself (default 240)
   --save <minutes>   From one copy of the memory to the next (default 20)
@@ -58,6 +60,7 @@ fn run(args: &[String]) -> Result<(), String> {
         folder: std::path::PathBuf::new(),
         voice: false,
         every: Duration::from_secs(10),
+        quick: Some(Duration::from_secs(1)),
         pictures: Some(Duration::from_secs(3)),
         key: 0x77,
         longest: Duration::from_secs(240 * 60),
@@ -93,6 +96,10 @@ fn run(args: &[String]) -> Result<(), String> {
                 options.key = 0x6F + n;
             }
             "--every" => options.every = Duration::from_secs(above(number(value()?, 600)?)?),
+            "--quick" => {
+                let seconds = number(value()?, 600)?;
+                options.quick = (seconds > 0).then(|| Duration::from_secs(seconds));
+            }
             "--pictures" => {
                 let seconds = number(value()?, 600)?;
                 options.pictures = (seconds > 0).then(|| Duration::from_secs(seconds));

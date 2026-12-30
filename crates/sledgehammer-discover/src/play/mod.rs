@@ -16,11 +16,16 @@
 
 use serde::{Deserialize, Serialize};
 
+mod events;
+mod fit;
 pub mod keeper;
 pub mod learn;
+pub mod lists;
 pub mod log;
 #[cfg(test)]
 mod tests;
+mod together;
+mod values;
 
 pub use keeper::Keeper;
 
@@ -118,7 +123,8 @@ pub struct Note {
     /// Which value this is about, such as `player.gold`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    /// What the screen showed for it: a number, or an amount such as `41.25`.
+    /// What the screen showed for it: a number such as `450` or `138,451`, an amount such as `41.25`
+    /// or a time such as `12:16`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shows: Option<String>,
     /// By how much it changed, such as -50 when something for 50 was bought.
@@ -149,10 +155,8 @@ impl Note {
             return Err("`by` is a number other than 0".into());
         }
         use crate::library::numbers::Shown;
-        let number =
-            |s: &String| matches!(Shown::parse(s), Some(Shown::Number(_) | Shown::Cents(_)));
-        if self.shows.as_ref().is_some_and(|s| !number(s)) {
-            return Err("`shows` is a number such as 450 or 41.25".into());
+        if (self.shows.as_ref()).is_some_and(|s| Shown::parse(s).is_none()) {
+            return Err("`shows` is a number such as 450 or 41.25, or a time such as 12:16".into());
         }
         Ok(())
     }

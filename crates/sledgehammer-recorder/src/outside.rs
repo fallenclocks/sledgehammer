@@ -63,6 +63,9 @@ pub struct Options {
     pub voice: bool,
     /// Time from one look over the memory to the next.
     pub every: Duration,
+    /// Time from one glance to the next at the places where numbers changed lately. None to do
+    /// without.
+    pub quick: Option<Duration>,
     /// Time from one picture to the next. None for no pictures.
     pub pictures: Option<Duration>,
     /// Key that marks a moment, as Windows numbers them.
@@ -231,8 +234,10 @@ fn looks(
         let source: &RunningData = game;
         let pace = Pace {
             now: &now,
-            over: options.every.mul_f64(0.9),
+            // The glances go on for as long as the look does, so there is no rest after it.
+            over: (options.every).mul_f64(if options.quick.is_some() { 1.0 } else { 0.9 }),
             threads: options.threads,
+            glance: options.quick,
             stop: &|| is_over() || !source.is_running(),
         };
         let learned = keeper.has_learned();
@@ -257,10 +262,13 @@ fn looks(
         if told.elapsed() >= Duration::from_secs(60) || (session.looks == 1) {
             told = Instant::now();
             say(&format!(
-                "{} min: {} MB of the game, a look takes {:.1} s, {} changes kept ({} MB)",
+                "{} min: {} MB of the game, a look takes {:.1} s, {} MB of it {} times in \
+                 between, {} changes kept ({} MB)",
                 session.ms / 60_000,
                 look.bytes >> 20,
                 take.as_secs_f32(),
+                look.quick.0 / 256,
+                look.quick.1,
                 all.changes,
                 changes.bytes >> 20
             ));

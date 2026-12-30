@@ -409,6 +409,7 @@ fn what_a_screen_shows_is_compared_with_how_a_game_keeps_it() {
     // Money in cents.
     assert!(fits("41.25", 4125.0, 100, false) && fits("41.25", 41.25, 1, false));
     assert!(!fits("41.25", 4126.0, 100, false) && !fits("41.25", 41.0, 1, false));
+    assert!(fits("138,451", 138_451.0, 1, false) && fits("1,417.25", 141_725.0, 100, false));
     // A clock runs on while somebody types, and may show 12 hours.
     for (has, divide) in [(12.3, 1), (736.0, 60), (44_200.0, 3600), (0.3, 1)] {
         assert!(fits("12:16", has, divide, false), "{has}");
@@ -416,7 +417,7 @@ fn what_a_screen_shows_is_compared_with_how_a_game_keeps_it() {
     assert!(fits("3:59", 16.0, 1, true) && fits("3:59", 3.0, 1, true));
     assert!(!fits("15:20", 3.4, 1, false), "that one shows 24 hours");
     assert!(!fits("12:16", 12.2, 1, false) && !fits("12:16", 12.5, 1, false));
-    for bad in ["24:00", "3:60", "soon", "NaN", ""] {
+    for bad in ["24:00", "3:60", "soon", "NaN", "", "41,25", "1417,250", ","] {
         assert!(Shown::parse(bad).is_none(), "{bad}");
     }
 }
