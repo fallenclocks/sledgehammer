@@ -314,6 +314,11 @@ impl Saved {
             chunks,
         })
     }
+
+    /// Every chunk, with a bit for each page of it that the game has.
+    pub fn chunks(&self) -> impl Iterator<Item = (u64, u16, &[u8])> {
+        self.chunks.iter().map(|(at, c)| (*at, c.0, &*c.1))
+    }
 }
 
 impl Source for Saved {

@@ -50,14 +50,26 @@ pub enum Shown {
     Time(u32),
 }
 
+/// Takes out the commas of `138,451`. A comma at another place can be a point, so that is no
+/// number.
+fn without_thousands(text: &str) -> Option<String> {
+    let whole = text.split_once('.').map_or(text, |(whole, _)| whole);
+    let mut groups = whole.trim_start_matches('-').split(',');
+    let first = groups.next()?.len();
+    let mut rest = groups.peekable();
+    let good = rest.peek().is_none() || (1..=3).contains(&first) && rest.all(|g| g.len() == 3);
+    (good && !text[whole.len()..].contains(',')).then(|| text.replace(',', ""))
+}
+
 impl Shown {
-    /// Reads `417`, `41.25` or `12:16`.
+    /// Reads `417`, `1,417`, `41.25` or `12:16`.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         if let Some((hours, minutes)) = text.split_once(':') {
             let (h, m): (u32, u32) = (hours.parse().ok()?, minutes.parse().ok()?);
             return (h < 24 && m < 60).then_some(Self::Time(h * 60 + m));
         }
+        let text = &without_thousands(text)?;
         let number: f64 = text.parse().ok().filter(|n: &f64| n.is_finite())?;
         let cents = text.split_once('.').is_some_and(|(_, c)| c.len() == 2);
         Some(if cents {

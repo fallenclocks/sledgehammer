@@ -11,6 +11,7 @@ use sledgehammer_discover::naming::file_sha256;
 use sledgehammer_discover::play::learn::{
     learn, Happened, Learned, Spotted, Value, LEARNED_SCHEMA,
 };
+use sledgehammer_discover::play::lists::{Entry, List};
 use sledgehammer_discover::play::{files, Mark, MarkedBy, Note, Session, PLAY_SCHEMA};
 use sledgehammer_index::classes::Classes;
 use sledgehammer_index::type_list;
@@ -287,6 +288,13 @@ fn page(
         let _ = writeln!(out, "\n## {id}\n");
         let told = value.shown.len() + value.steps;
         match value.places {
+            0 if value.shown.iter().all(|s| s == "0") && value.steps == 0 => {
+                let _ = writeln!(
+                    out,
+                    "The screen only ever showed 0, and nearly all of the memory is 0. One other \
+                     number is needed."
+                );
+            }
             0 => {
                 let _ = writeln!(
                     out,
@@ -296,7 +304,13 @@ fn page(
                 );
             }
             n => {
-                let _ = writeln!(out, "{n} places in memory fit its {} notes.", value.notes);
+                let _ = writeln!(
+                    out,
+                    "{n} places in memory fit its {} notes best. How sure it is that one of them is \
+                     right: {:.0} of 100.",
+                    value.notes,
+                    value.sure * 100.0
+                );
             }
         }
         if value.passed > 0 {
@@ -327,6 +341,9 @@ fn page(
         for spot in value.spots.iter().take(8) {
             let _ = writeln!(out, "- `{}`", spot.answer());
         }
+        for list in &value.lists {
+            entries(&mut out, list, names);
+        }
         if value.places > 0 && value.spots.is_empty() && told >= 2 {
             out.push_str("\nNo way from the program leads to the first of them.\n");
         }
@@ -346,8 +363,68 @@ fn page(
     out
 }
 
+/// The other things in a list that a value is in.
+fn entries(out: &mut String, list: &List, names: &HashMap<u64, String>) {
+    /// Entries of each sort that are told. All are in the other file.
+    const TOLD: usize = 40;
+    let mut sorts: Vec<(Option<u64>, Vec<&Entry>)> = Vec::new();
+    for entry in &list.entries {
+        match sorts.iter_mut().find(|s| s.0 == entry.table) {
+            Some(sort) => sort.1.push(entry),
+            None => sorts.push((entry.table, vec![entry])),
+        }
+    }
+    let _ = writeln!(
+        out,
+        "\nA way to it, `\"global\": \"{:#x}\", \"steps\": {:?}`, goes over a list with {} entries. \
+         Step {} chooses the entry. The others may be things of the same sort, such as all that \
+         the player has. The number at the same place in each, by that step:\n",
+        list.global,
+        list.steps,
+        list.entries.len(),
+        list.which + 1
+    );
+    for (table, some) in sorts {
+        let name = table.map(|t| {
+            let name = names.get(&t).cloned();
+            name.unwrap_or_else(|| format!("table {t:#x}"))
+        });
+        let numbers = some.iter().take(TOLD).map(|e| match e.number {
+            Some(n) => format!("{}: {n}", e.step),
+            None => format!("{}: none", e.step),
+        });
+        let numbers: Vec<String> = numbers.collect();
+        let more = if some.len() > TOLD { ", ..." } else { "" };
+        let _ = writeln!(
+            out,
+            "- {}, {} entries: {}{more}",
+            name.unwrap_or_else(|| "no table".into()),
+            some.len(),
+            numbers.join(", ")
+        );
+    }
+}
+
 fn happened(out: &mut String, one: &Happened, session: &Session, names: &HashMap<u64, String>) {
-    let _ = writeln!(out, "Notes on it: {}.", one.times);
+    match &one.by {
+        Some(by) if one.what.starts_with(by.as_str()) => {
+            let _ = writeln!(
+                out,
+                "That was seen {} times in the value itself, so the times are exact.",
+                one.times
+            );
+        }
+        Some(by) => {
+            let _ = writeln!(
+                out,
+                "Notes on it: {}. Nearly each time {by}, so that says exactly when.",
+                one.times
+            );
+        }
+        None => {
+            let _ = writeln!(out, "Notes on it: {}.", one.times);
+        }
+    }
     let good = one.members.iter().filter(|m| m.score >= 3.0);
     let mut rows = String::new();
     for m in good.take(12) {
