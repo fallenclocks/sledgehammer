@@ -576,6 +576,95 @@ fn what_a_screen_shows_together_is_found_together() {
     assert_eq!((counts.along, counts.other), (shot.times, 0));
 }
 
+/// Somebody opens the character, waits for half a minute, and is hurt and well again while no
+/// picture is taken. All pictures show the same, and still the health is what it was.
+#[test]
+fn a_page_that_is_noted_several_times_is_found_together() {
+    const PAGE_SHOWS: [(&str, i32); 6] = [
+        ("health", 27),
+        ("magic", 11),
+        ("strength", 20),
+        ("wits", 15),
+        ("speed", 9),
+        ("gold", 43),
+    ];
+    let folder = tempfile::tempdir().unwrap();
+    let game = Game::new();
+    // The character, and a copy of it for the screen that nothing ever changes.
+    let (hero, copy) = (HEAP + 0x7000, HEAP + 0x9000);
+    game.put(BASE + 2 * PAGE as u64 + 0x18, &hero.to_le_bytes());
+    game.put(BASE + 2 * PAGE as u64 + 0x20, &copy.to_le_bytes());
+    for (i, (_, n)) in PAGE_SHOWS.iter().enumerate() {
+        for at in [hero, copy] {
+            game.put(at + 0x10 + i as u64 * 4, &n.to_le_bytes());
+        }
+        // Each number is in other places too.
+        for k in 0..8 {
+            let alone = HEAP + 0x1000 + (k * 6 + i as u64) * 0x204;
+            game.put(alone, &n.to_le_bytes());
+        }
+    }
+    let time = AtomicU32::new(0);
+    let pace = Pace {
+        now: &|| time.load(Ordering::Relaxed),
+        over: Duration::ZERO,
+        threads: 1,
+        glance: None,
+        stop: &|| false,
+    };
+    let mut keeper = Keeper::default();
+    let mut changes = Writer::create(&folder.path().join(files::CHANGES)).unwrap();
+    let images = [(BASE, BASE + 3 * PAGE as u64)];
+    let mut session = Session {
+        schema: PLAY_SCHEMA.into(),
+        build: "b".into(),
+        base: BASE,
+        start: 1,
+        from_ms: LEARNS * SLOW,
+        every_ms: SLOW,
+        ..Session::default()
+    };
+    let mut notes = Vec::new();
+    for look in 0..LEARNS + 20 {
+        let t = look * SLOW;
+        time.store(t, Ordering::Relaxed);
+        let health = match look - look.min(LEARNS) {
+            6 => 20_i32,
+            7 => 22,
+            _ => 27,
+        };
+        game.put(hero + 0x10, &health.to_le_bytes());
+        let learned = keeper.has_learned();
+        let (found, look_is) = keeper.look(&game, &images, &pace);
+        if learned {
+            changes.look(&found).unwrap();
+        }
+        session.changes += look_is.changes;
+        session.ms = t;
+        if [3, 10, 13, 18].contains(&(look - look.min(LEARNS))) {
+            notes.extend(PAGE_SHOWS.iter().map(|(id, n)| Note {
+                t_ms: t,
+                id: Some(format!("hero.{id}")),
+                shows: Some(n.to_string()),
+                ..Note::default()
+            }));
+        }
+    }
+    keeper.save(&folder.path().join(files::MEMORY)).unwrap();
+    session.memory_ms = Some(session.ms);
+    let sizes = Default::default();
+    let found = learn(folder.path(), &session, &notes, None, &sizes, &|_| {}).unwrap();
+    for (i, (id, _)) in PAGE_SHOWS.iter().enumerate() {
+        let value = &found.values[&format!("hero.{id}")];
+        let first = value.spots.iter().take(2);
+        let first: Vec<_> = first.map(|s| (s.global.unwrap(), s.offset)).collect();
+        for global in [0x18, 0x20] {
+            let right = (2 * PAGE as u64 + global, 0x10 + i as u32 * 4);
+            assert!(first.contains(&right), "{id}: {first:x?}");
+        }
+    }
+}
+
 /// A game whose rounds change while a look goes on.
 struct Fast {
     game: Game,

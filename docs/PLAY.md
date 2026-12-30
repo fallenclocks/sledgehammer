@@ -79,7 +79,7 @@ With notes, `play` writes `learned.md` for you and `learned.json` for other comm
 A page full of numbers, such as the character, the statistics or the bags, is worth more than an hour of play. Load a save, open such a page, and record for one minute:
 
 1. Start `sledgehammer-play`, wait until it says that the game's own noise is known, and open the page.
-2. End with F8, and write down all numbers of the page with one time.
+2. End with F8, and write down all numbers of the page for a few pictures of that minute.
 3. Run `play`. It lists the places for each number, the best first, and says when it is not sure.
 
 One copy of the memory gives a short list and seldom proof. When a few of the numbers become others during the recording, such as after one fight or one purchase, the rest of the page is found with them, also what never changed.
@@ -111,7 +111,7 @@ It takes in the numbers. What went along with something that happened is for you
 3. A game changes thousands of numbers in every picture. A number that changes in nearly every look is left out, unless few others in its page do that. A page of which a third changed at once holds something else now, and is left out for that look.
 4. A number from the screen has to stand at the place at that time, as a whole number of one, two or four bytes, a decimal, or in tenths or hundredths. When the value moved on between two looks, it is enough that it went past the number, but at least three notes, or half of them, have to fit exactly. Notes in a row with the same number count as one, and one such number in five may be wrong. A time can be an hour with the minute behind it, or one number of hours, minutes or seconds.
 5. Places that fit get more weight when other numbers of the same screen fit close by. How much depends on how many numbers there are around the place and how common each one is, so a table with all numbers from 1 to 99 says nothing. Places that fit badly get none of it: what a screen is drawn from has all of its numbers side by side for a moment.
-6. When several numbers are sure of one part of the memory, the others are looked for there once more.
+6. When several numbers are sure of one part of the memory, the others are looked for there once more. Many games keep a copy for the screen, so up to four parts that are about as good are all looked at.
 7. For things that happened, each member gets a score: how much more likely its changes are if it belongs to that than if it changes at random as often as it does at other times. Below 3 is no more than chance and is not listed.
 
 ## Measured
@@ -154,6 +154,8 @@ This was the version before the glances, and before numbers of one screen helped
 | Luanti, a building game | 2 minutes | The counts of three things in the bag were all among the first three, which are copies of each other. Its clock counts thousandths of an hour and was not found |
 
 **How blind that was.** The rules were tuned on the first two. The other four were each tried first without any change to the rules. FreedroidRPG then put health and stamina first and the rest of the page third to sixth, Red Eclipse was as in the table with health second behind a copy, Endless Sky had the money first and the cargo far down, and Luanti was as in the table. FreedroidRPG and Endless Sky each showed a mistake that was then corrected, and the table is from after that, so for those two it is not blind.
+
+**Only the last minute of the same recordings.** FreedroidRPG, where the health changed and the page was noted ten times: all ten numbers first or tied with their twin. Dungeon Crawl, where nothing on the page changed but the count of turns: seven of ten first, two second, the turns fourth. Red Eclipse: health and two guns first. Luanti: the same as with all of it. Endless Sky, where nothing changed: only the money. One rule was corrected on Dungeon Crawl for this.
 
 **One copy of the memory and one page of numbers**, without any play: in Dungeon Crawl seven of ten numbers came first, two second and one seventh. In FreedroidRPG the right places came 7th to 35th, among 370 MB. The rules were tuned on both.
 

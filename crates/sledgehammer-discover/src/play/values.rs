@@ -21,6 +21,8 @@ const GOOD: usize = 2000;
 const TOGETHER: f64 = 1.2;
 /// How much more they have to say than those of any other part.
 const TWICE: f64 = 2.0;
+/// So many parts of the memory that are about as good leave it open where the numbers are.
+const RIVALS: usize = 4;
 /// Bytes within which it says nothing which of two places is closer to them.
 const NEXT: u64 = 32;
 /// What speaks for a place in the program's own data, as a logarithm. That is a small part of the
@@ -335,10 +337,13 @@ pub(super) fn anchors(found: &[Best], asked: &[Asked]) -> Vec<u64> {
             break;
         }
         let of: Vec<usize> = group.iter().map(|s| s.0).collect();
-        // Another part that is as good for the same numbers leaves it open.
+        // Other parts that are about as good can be the right one too, as many games keep a copy
+        // for the screen. When there are many, none of them says anything.
         let others = parts.keys().filter(|p| p.abs_diff(part) > 1);
-        let next = others.map(|p| sum(&both(*p, &of))).fold(0.0, f64::max);
-        if says >= TWICE * next {
+        let others = others.map(|p| both(*p, &of));
+        let others: Vec<_> = others.filter(|o| TWICE * sum(o) > says).collect();
+        if others.len() < RIVALS {
+            at.extend(others.iter().flatten().map(|s| s.2));
             out.extend(at);
         }
         left.retain(|n| !of.contains(n));

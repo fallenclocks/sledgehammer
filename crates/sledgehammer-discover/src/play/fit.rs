@@ -20,8 +20,6 @@ const LATE: f64 = 0.3;
 /// Milliseconds by which a screen can be that late. Without the number for longer than that, a
 /// place is another one that had it by chance.
 const LATER: u32 = 10_000;
-/// What speaks against a place that changed, although the screen showed the same all the time.
-const STIRRED: f64 = 0.5;
 /// What speaks against a place that only went past a number: a little when it was close to it, and
 /// more the further it went at once.
 const PAST: [f64; 2] = [0.25, 0.25];
@@ -664,9 +662,6 @@ impl Asked {
         let divide = self.scale(form);
         if form.1 == SCALED && !self.cents {
             out.against = HUNDREDTHS;
-        }
-        if self.runs.len() == 1 && self.told.len() > 1 && !line.is_still() {
-            out.against += STIRRED;
         }
         let (mut met, mut missed) = (0, 0);
         for run in &self.runs {
