@@ -8,7 +8,9 @@ use std::process::ExitCode;
 use sledgehammer_discover::library::traces::Sizes;
 use sledgehammer_discover::living::code::FromFile;
 use sledgehammer_discover::naming::file_sha256;
-use sledgehammer_discover::play::learn::{learn, Happened, Learned, Spotted, LEARNED_SCHEMA};
+use sledgehammer_discover::play::learn::{
+    learn, Happened, Learned, Spotted, Value, LEARNED_SCHEMA,
+};
 use sledgehammer_discover::play::{files, Mark, MarkedBy, Note, Session, PLAY_SCHEMA};
 use sledgehammer_index::classes::Classes;
 use sledgehammer_index::type_list;
@@ -153,6 +155,14 @@ fn run(request: &Request) -> Result<ExitCode, String> {
     let page = page(&learned, &session, &names, &pictures(&request.folder)?);
     std::fs::write(file("learned.md"), &page).map_err(|e| e.to_string())?;
     println!("{page}");
+    let open = |v: &Value| !v.held && !v.fits_again && !v.spots.is_empty();
+    if earlier.is_some() && learned.values.values().any(open) {
+        println!(
+            "Some ways are new. To try them in the earlier start as well, run `play` on that \
+             session with --earlier {}",
+            file("learned.json").display()
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 

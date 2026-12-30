@@ -505,12 +505,15 @@ impl Asked {
         (enough && out.wrong.len() * 2 <= self.told.len()).then_some(out)
     }
 
+    /// Whether so little speaks against a way that it can be the right one. It is not picked from
+    /// millions of places, so it has to fit better than the best of those.
+    fn is_good(&self, score: &Score) -> bool {
+        score.against <= PROVEN * self.runs.len() as f64
+    }
+
     /// Whether a place that fits proves something, when so many were tried: it had two different
     /// numbers, or one that is much rarer than that.
     fn proves(&self, tried: usize, score: &Score, divide: u32) -> bool {
-        if score.against > PROVEN * self.runs.len() as f64 {
-            return false;
-        }
         // To go past a number proves nothing.
         let bad = |t: u32| score.wrong.contains(&t) || score.passed.contains(&t);
         let good = self.told.iter().filter(|t| !bad(t.t_ms));
@@ -829,7 +832,7 @@ pub fn learn(
                 let (low, high) = own.split_at(own.partition_point(|c| c.at % 8 == 0));
                 let pair = Pair::new(low, high, end);
                 let score = asked.judge(&pair, spot.value, spot.divide, at % 8 != 0)?;
-                Some((spot, score))
+                asked.is_good(&score).then_some((spot, score))
             })
             .collect();
         let least = (still.iter().map(|s| s.1.against)).fold(f64::MAX, f64::min);

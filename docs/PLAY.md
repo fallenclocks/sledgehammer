@@ -34,7 +34,7 @@ Wait for "the game's own noise is known", about a minute. Then play.
 | `--threads <N>` | Threads that read the memory (default 2) |
 | `--follow <learned.json>` | Watch the values that an earlier session found, and mark and picture each jump |
 
-**What it needs:** free memory of a quarter more than the game uses, besides 3 GB, because it keeps a copy to compare with. It says so at the start when that is missing.
+**What it needs:** free memory of a quarter more than the game uses, besides 3 GB, because it keeps a copy to compare with. It says so at the start when that is missing. It does not watch the memory afterwards, so close what else needs much, such as a compiler or a game engine. A file named `stop` in the session's folder ends it cleanly too.
 
 **Pictures are only taken while the game is in front.** It says "pictures of the game arrive" when the first is there, and tells when none could be taken for 20 seconds.
 
@@ -75,7 +75,11 @@ One start of the game cannot tell a real way from one that holds by chance. Play
 .\target\release\sledgehammer-discover.exe play .sledgehammer-local\play\evening-2 --earlier .sledgehammer-local\play\evening-1\learned.json
 ```
 
-The ways that are right in both are kept and marked so. Then hand them to the [address library](LIBRARY.md), which takes them like numbers that somebody passed by hand:
+The ways that are right in both are kept and marked so, also when the value did not change in the second session. One number is enough for that only when it is a rare one, such as an amount of money. For things that happened, the scores of both sessions are added for the members that went along in both.
+
+It goes the other way round too. When the second session finds a way that the first one had not listed, run `play` on the first with `--earlier` and the second's `learned.json`. That tries it there. Each run writes over the `learned.json` of its folder, so keep a copy of the one before.
+
+Then hand them to the [address library](LIBRARY.md), which takes them like numbers that somebody passed by hand:
 
 ```powershell
 .\target\release\sledgehammer-discover.exe library "D:\Games\Example" --want wanted.json --played .sledgehammer-local\play\evening-2\learned.json
@@ -87,12 +91,31 @@ It takes in the numbers. What went along with something that happened is for you
 
 1. Every few seconds the recorder reads all memory that the game can change, spread over that time so that the game never waits for it, and compares it with its own copy. Each 32-bit number that changed is written down with the times of the looks before and after.
 2. A game changes thousands of numbers in every picture. A number that changes in nearly every look is left out, unless few others in its page do that. A page of which a third changed at once holds something else now, and is left out for that look.
-3. A number from the screen has to stand at the place at that time, as a whole number, a decimal or in hundredths. When the value moved on between two looks, it is enough that it went past the number, but at least three notes, or half of them, have to fit exactly. One note in five may be wrong.
+3. A number from the screen has to stand at the place at that time, as a whole number, a decimal or in hundredths. When the value moved on between two looks, it is enough that it went past the number, but at least three notes, or half of them, have to fit exactly. Notes in a row with the same number count as one, and one such number in five may be wrong. The places that had the numbers exactly come first, then those that went past them closely.
 4. For things that happened, each member gets a score: how much more likely its changes are if it belongs to that than if it changes at random as often as it does at other times. Below 3 is no more than chance and is not listed.
 
 ## Measured
 
-All of this ran under Wine, on games whose source is known, so that every answer could be checked. **No commercial game yet.**
+**A large commercial game**, Red Dead Redemption 2 in Story Mode, on a PC with 32 GB: somebody played for 11 minutes, started the game again and played for 6 more. They bought, fought, robbed and greeted people, and spoke into the microphone. An AI model read the pictures and the voice and wrote 351 notes before it saw any result.
+
+| What | Notes, first and second session | Result |
+| --- | --- | --- |
+| Money | 34 and 1 | The right way came first. Two ways held after the restart, both right |
+| Bounty | 34 and 2 | The right way came first. Five held, all with the right amount |
+| Rounds for the revolver, in all | 59 and 16 | The second session found it and it held in the first one, tried [the other way round](#again-after-a-restart). Two ways, both right |
+| Rounds loaded, and in reserve | 55 and 14 each | Not found |
+| Time of day | 3 and 1 | Not found, it was on the screen too rarely |
+| 13 things that happened, such as shooting or greeting | 41 and 14 | None proven. Most happened one to five times |
+
+The money and the bounty did not change in the second session, so each was tested with one amount there. What was right was judged with the amount on the screen at the end, and for the money with what was known from before. The first version of the analysis put the money seventh, missed the bounty and stopped for lack of memory. **The rules were then changed on these two recordings**, so another game can turn out worse.
+
+- The game did not crash and the player noticed no stutter. The frame rate was not measured.
+- A look read 4.6 to 4.9 GB and took 9.5 seconds. The recorder needed 5.5 to 5.7 GB of memory.
+- 105 million changes in 11 minutes took 0.5 GB, and 16 in 100 were left out as too many. The copy of the memory took 2 GB.
+- `play` took four minutes and 7.6 GB for the first session, and one minute and 6.1 GB for the second.
+- A compiler that started in between used up the memory, and the first session had to be ended early.
+
+The rest ran under Wine, on games whose source is known, so that every answer could be checked.
 
 **A free role-playing game** (Flare 1.14, built from source, 105 MB in memory), played by hand for three to five minutes at a time. Five gold readings from the first session led to the player's object and the inventory, the places that the source names. After a restart, `--follow` read the right gold at each of three purchases, and all the ways held. Health fills up all the time there, so it is another number in every look. Five readings from a fight led to the player's health, eight more agreed, and after another restart `--follow` had the number of the screen in nine of ten pictures. The tenth was taken in the moment of a blow.
 
@@ -117,12 +140,12 @@ All of this ran under Wine, on games whose source is known, so that every answer
 
 The changes took 2 MB for five minutes. The copy of the memory is written once at the end and every 20 minutes, up to the size of the game's data. Pictures took 4 MB for three minutes at 640 by 480, and larger windows take more.
 
-The rules were tuned on these two games, so another one can turn out worse. A first version left out what changes in every look, and missed the health in both.
+A first version left out what changes in every look, and missed the health in both. The rules were tuned on these two games as well.
 
 ## Limits
 
-- **It has not run on a large commercial game yet.** Reading several gigabytes takes longer, and such a game has far more that changes. Try it for a few minutes first and look at the frame rate.
-- **What happened only once tells nothing.** Thousands of other numbers changed at that moment too.
+- **It has run on one large commercial game**, for 17 minutes in all. Try it for a few minutes first and look at the frame rate and the free memory.
+- **What happened only a few times tells nothing.** Thousands of other numbers changed at those moments too. In a large game even eleven times were not enough.
 - **What always happens together cannot be told apart.** If the reputation falls each time that a villager gets angry, both are listed.
 - **A value that the game keeps scrambled**, or only works out for the screen, is not found.
 - **Two changes between two looks are one.** `--every 5` sees more and costs more.
