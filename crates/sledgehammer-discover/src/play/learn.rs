@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path as File;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -23,7 +24,7 @@ use crate::living::trace::Path;
 pub const LEARNED_SCHEMA: &str = "sledgehammer.learned/1";
 
 /// Changes that are in memory at once.
-const AT_ONCE: u64 = 40_000_000;
+const AT_ONCE: u64 = 20_000_000;
 /// Milliseconds that a screen may be behind the memory, or ahead of it.
 const LAG: u32 = 1500;
 /// Milliseconds before and after a note in which what it tells happened.
@@ -32,14 +33,29 @@ const AROUND: [u32; 2] = [10_000, 15_000];
 const WRONG: usize = 5;
 /// Notes that a place has to meet and not only go past, when there are many.
 const ENOUGH: usize = 3;
-/// Places whose history is kept to ask for more.
+/// Places that are kept for a value, the best ones.
+const KEPT: usize = 20_000;
+/// Places whose history is looked at to ask for more.
 const FOLLOWED: usize = 2000;
+/// What speaks against a place that had a number, for the notes on it that do not fit. The screen
+/// is behind when a number begins and ends.
+const LATE: f64 = 0.3;
+/// What speaks against a place that only went past a number: a little when it was close to it, and
+/// more the further it went at once.
+const PAST: [f64; 2] = [0.25, 0.25];
+/// Places that do this much worse than the best one still count as fitting.
+const NEAR: f64 = 0.5;
+/// So much rarer than the places that are tried has to be a number that is seen again, if it is
+/// the only one.
+const RARER: f64 = 20.0;
+/// The least number that proves something when it is the only one.
+const RARE: f64 = 100.0;
 /// Places that ways are looked for.
 const FEW: usize = 40;
 /// Places and fields that are told for something that happened.
 const TOLD: usize = 25;
 /// Single places that are kept for something that happened.
-const MOST_ALIKE: usize = 200_000;
+const MOST_ALIKE: usize = 50_000;
 /// Bytes of an object that are looked at.
 const LARGEST: u64 = 0x4000;
 /// The least chance that something goes along by luck. So much changes in a game that a place
@@ -95,6 +111,10 @@ pub struct Value {
     pub spots: Vec<Spot>,
     /// The ways are from another start of the game, and lead to the right place in this one too.
     pub held: bool,
+    /// The ways are from another start of the game and fit in this one, but the notes are too few
+    /// to prove them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fits_again: bool,
     /// Milliseconds from the start at which one more number would help the most.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub look_at: Vec<u32>,
@@ -167,6 +187,8 @@ struct Told {
     from: u32,
     to: u32,
     says: Says,
+    /// From the smallest number that was shown to the largest.
+    span: f64,
 }
 
 enum Says {
@@ -222,12 +244,13 @@ impl Track<'_> {
 }
 
 /// How well a place goes with a note.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Fit {
     /// It had what was shown.
     Exact,
-    /// It went past it between two looks, or nobody knows what it was then.
-    Passed,
+    /// It went past it between two looks, or nobody knows what it was then. With how far it went,
+    /// from 0 to 1.
+    Passed(f64),
     No,
 }
 
@@ -237,7 +260,15 @@ struct Pair<'a> {
     high: Track<'a>,
 }
 
-impl Pair<'_> {
+impl<'a> Pair<'a> {
+    fn new(low: &'a [Change], high: &'a [Change], end: u64) -> Self {
+        let track = |changes, end| Track { changes, end };
+        Self {
+            low: track(low, end as u32),
+            high: track(high, (end >> 32) as u32),
+        }
+    }
+
     /// Everything that it can have been in this time, as a number of this sort.
     fn between(&self, form: ValueType, odd: bool, from: u32, to: u32) -> Vec<f64> {
         let (mut low, mut high) = (Vec::new(), Vec::new());
@@ -277,7 +308,16 @@ impl Told {
             from,
             to,
             says,
+            span: 1.0,
         })
+    }
+
+    /// The number that the screen showed.
+    fn number(&self) -> Option<f64> {
+        match self.says {
+            Says::Shown(Shown::Number(n) | Shown::Cents(n)) => Some(n),
+            _ => None,
+        }
     }
 
     fn fits(&self, pair: &Pair<'_>, form: ValueType, divide: u32, odd: bool) -> Fit {
@@ -296,8 +336,11 @@ impl Told {
                 let unknown = tracks
                     .filter(|(i, _)| form.size() == 8 || (*i == 1) == odd)
                     .any(|(_, t)| t.unknown(self.from, self.to));
-                return if past || unknown {
-                    Fit::Passed
+                let far = |v: &&f64| (**v - n).abs() / f64::from(divide) / self.span;
+                return if unknown {
+                    Fit::Passed(1.0)
+                } else if past {
+                    Fit::Passed(all.iter().map(|v| far(&v)).fold(0.0, f64::max).min(1.0))
                 } else {
                     Fit::No
                 };
@@ -336,12 +379,129 @@ fn window(note: &Note) -> (u32, u32) {
 #[derive(Clone)]
 struct Left {
     here: Here,
+    /// How well it fits.
+    score: Score,
+    /// How often it changed.
+    changes: usize,
+}
+
+/// How well a place goes with all notes on a value.
+#[derive(Clone, Default)]
+struct Score {
     /// Which notes it does not fit.
     wrong: Vec<u32>,
     /// How many notes it only went past.
     passed: usize,
-    /// How often it changed.
-    changes: usize,
+    /// What speaks against it. Nothing for a place that had each number when it was shown.
+    against: f64,
+}
+
+/// All notes on one value, by time.
+struct Asked {
+    told: Vec<Told>,
+    /// Where each run of notes with the same number begins and ends. Ten pictures of the same
+    /// number say hardly more than one.
+    runs: Vec<(usize, usize)>,
+}
+
+impl Asked {
+    fn of(notes: &[&Note]) -> Self {
+        let mut told: Vec<Told> = notes.iter().filter_map(|n| Told::of(n)).collect();
+        told.sort_by_key(|t| t.t_ms);
+        let shown = told.iter().filter_map(Told::number);
+        let (low, high) = shown.fold((f64::MAX, f64::MIN), |(l, h), n| (l.min(n), h.max(n)));
+        let span = if high > low {
+            high - low
+        } else {
+            high.abs().max(1.0)
+        };
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for i in 0..told.len() {
+            told[i].span = span;
+            let same = i > 0
+                && match (&told[i - 1].says, &told[i].says) {
+                    (Says::Shown(a), Says::Shown(b)) => a == b,
+                    _ => false,
+                };
+            match runs.last_mut() {
+                Some(run) if same => run.1 = i + 1,
+                _ => runs.push((i, i + 1)),
+            }
+        }
+        Self { told, runs }
+    }
+
+    /// Whether a place can have had one of the numbers at all. Most did not, and this is quick.
+    fn can(&self, pair: &Pair<'_>, form: ValueType, divide: u32, odd: bool) -> bool {
+        if self.told.iter().any(|t| matches!(t.says, Says::By(_))) {
+            return true;
+        }
+        let own = if odd || form.size() == 8 {
+            &pair.high
+        } else {
+            &pair.low
+        };
+        let first = own.changes.first().map_or(own.end, |c| c.old);
+        let mut all = std::iter::once(first).chain(own.changes.iter().map(|c| c.new));
+        all.any(|v| {
+            self.runs.iter().any(|run| match self.told[run.0].says {
+                Says::Shown(shown) if form.size() == 4 => {
+                    shown.fits(as_number(v, 0, form), divide, false)
+                }
+                // Half of the number is enough to know about where it is.
+                _ => self.told[run.0].number().is_none_or(|n| {
+                    let n = n * f64::from(divide);
+                    (as_number(0, v, form) - n).abs() <= 1.0 + n.abs() * 1e-5
+                }),
+            })
+        })
+    }
+
+    /// How well a place fits. None when too much speaks against it.
+    fn judge(&self, pair: &Pair<'_>, form: ValueType, divide: u32, odd: bool) -> Option<Score> {
+        let mut out = Score::default();
+        let (mut met, mut missed) = (0, 0);
+        for run in &self.runs {
+            let (mut exact, mut wrong, mut past) = (0, 0, 0.0);
+            let told = &self.told[run.0..run.1];
+            for one in told {
+                match one.fits(pair, form, divide, odd) {
+                    Fit::Exact => exact += 1,
+                    Fit::Passed(far) => {
+                        out.passed += 1;
+                        past += PAST[0] + PAST[1] * far;
+                    }
+                    Fit::No => {
+                        wrong += 1;
+                        out.wrong.push(one.t_ms);
+                    }
+                }
+            }
+            met += exact;
+            let all = told.len() as f64;
+            let against = (f64::from(wrong) + past) / all;
+            out.against += if exact > 0 { LATE * against } else { against };
+            missed += usize::from(exact == 0 && wrong > 0);
+            if missed > self.runs.len() / WRONG {
+                return None;
+            }
+        }
+        // To go past a number is easy, so some have to be met.
+        let enough = met >= ENOUGH || met * 2 >= self.told.len();
+        (enough && out.wrong.len() * 2 <= self.told.len()).then_some(out)
+    }
+
+    /// Whether a place that fits proves something, when so many were tried: it had two different
+    /// numbers, or one that is much rarer than that.
+    fn proves(&self, tried: usize, score: &Score, divide: u32) -> bool {
+        let good = self.told.iter().filter(|t| !score.wrong.contains(&t.t_ms));
+        let mut numbers: Vec<f64> = good.clone().filter_map(Told::number).collect();
+        numbers.sort_by(f64::total_cmp);
+        numbers.dedup();
+        let steps = good.filter(|t| matches!(t.says, Says::By(_))).count();
+        let rare = |n: &f64| n.abs() * f64::from(divide) >= RARE.max(RARER * tried as f64);
+        numbers.len() + steps >= 2 || numbers.first().is_some_and(rare)
+    }
 }
 
 /// What happened, with every time.
@@ -351,31 +511,32 @@ struct Case<'n> {
 }
 
 /// How often something went along, and how often it changed besides.
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
 struct Along {
-    hit: Vec<bool>,
+    /// A bit for each time that it happened.
+    hit: u128,
     other: usize,
     /// The first that went along: its address, and the number before and after.
     first: Option<(u64, u32, u32)>,
 }
 
 impl Along {
-    fn new(windows: usize) -> Self {
-        Self {
-            hit: vec![false; windows],
-            ..Self::default()
-        }
+    fn join(&mut self, more: &Self) {
+        self.hit |= more.hit;
+        self.other += more.other;
+        // The lowest address, so that it does not matter which part is done first.
+        self.first = match (self.first, more.first) {
+            (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+            (a, b) => a.or(b),
+        };
     }
 
     fn add(&mut self, c: &Change, windows: &[(u32, u32)]) {
-        let mut some = false;
-        for (hit, w) in self.hit.iter_mut().zip(windows) {
-            if c.before <= w.1 && c.after >= w.0 {
-                *hit = true;
-                some = true;
-            }
-        }
-        if !some {
+        let in_it = |w: &(u32, u32)| c.before <= w.1 && c.after >= w.0;
+        let bits = windows.iter().enumerate().filter(|(_, w)| in_it(w));
+        let some = bits.fold(0, |all, (i, _)| all | 1_u128 << i);
+        self.hit |= some;
+        if some == 0 {
             self.other += 1;
         } else if self.first.is_none() {
             self.first = Some((c.at, c.old, c.new));
@@ -383,7 +544,7 @@ impl Along {
     }
 
     fn count(&self) -> usize {
-        self.hit.iter().filter(|h| **h).count()
+        self.hit.count_ones() as usize
     }
 
     /// How much more likely this is when it belongs together than when it does not, as a
@@ -393,16 +554,16 @@ impl Along {
         let inside: f64 = windows.iter().map(|w| f64::from(w.1 - w.0) + every).sum();
         let outside = (f64::from(session.ms - session.from_ms.min(session.ms)) - inside).max(every);
         let rate = (self.other as f64 + 0.5) / outside;
-        let one = |(hit, w): (&bool, &(u32, u32))| {
+        let one = |(i, w): (usize, &(u32, u32))| {
             let chance = 1.0 - (-rate * (f64::from(w.1 - w.0) + every)).exp();
             let chance = chance.clamp(LUCK, 1.0 - LUCK);
-            if *hit {
+            if self.hit >> i & 1 == 1 {
                 (ALONG / chance).ln()
             } else {
                 ((1.0 - ALONG) / (1.0 - chance)).ln()
             }
         };
-        self.hit.iter().zip(windows).map(one).sum()
+        windows.iter().enumerate().map(one).sum()
     }
 }
 
@@ -469,11 +630,37 @@ impl Things {
     }
 }
 
-/// What one part of the memory says.
-struct Part {
-    values: Vec<Vec<(Left, Vec<Change>)>>,
-    places: Vec<Vec<(f64, u64, Along)>>,
-    members: Vec<HashMap<(u64, u32), Along>>,
+/// A place that fits a value, with what it did.
+type Fitting = (Left, Vec<Change>);
+/// A place that went along with something, with how much speaks for it.
+type Going = (f64, u64, Along);
+
+/// What all parts of the memory say.
+struct Found {
+    values: Vec<Mutex<Vec<Fitting>>>,
+    places: Vec<Mutex<Vec<Going>>>,
+    members: Vec<Mutex<HashMap<(u64, u32), Along>>>,
+}
+
+fn better(a: &Left, b: &Left) -> std::cmp::Ordering {
+    let rest = |l: &Left| (l.here.divide, l.changes, l.here.at);
+    (a.score.against.total_cmp(&b.score.against)).then(rest(a).cmp(&rest(b)))
+}
+
+/// Leaves only the best, so that there are never very many in memory.
+fn trim_values(all: &mut Vec<Fitting>) {
+    all.sort_by(|a, b| better(&a.0, &b.0));
+    all.truncate(KEPT);
+}
+
+fn trim_places(all: &mut Vec<Going>) {
+    all.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    all.truncate(MOST_ALIKE);
+}
+
+fn lock<T>(what: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    what.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Puts the changes of a session beside the notes. `earlier` is what an earlier start of the
@@ -506,12 +693,13 @@ pub fn learn(
                 what,
                 windows: Vec::new(),
             });
-            case.windows.push(window(note));
+            // A bit for each. Nobody notes the same thing more often.
+            if case.windows.len() < 128 {
+                case.windows.push(window(note));
+            }
         }
     }
-    let told: Vec<Vec<Told>> = (values.values())
-        .map(|notes| notes.iter().filter_map(|n| Told::of(n)).collect())
-        .collect();
+    let asked: Vec<Asked> = values.values().map(|notes| Asked::of(notes)).collect();
     let cases: Vec<Case<'_>> = cases.into_values().collect();
 
     say("reading the game's memory");
@@ -520,17 +708,36 @@ pub fn learn(
     let things = Things::find(&moment, session.base);
     let word = |at: u64| Some(moment.words_at(&[at])[0]);
 
+    // Where the ways of an earlier start lead in this one. What is there is looked at also when
+    // it never changed.
+    let known = earlier.filter(|e| e.start != session.start);
+    let leads: Vec<Vec<(Spot, u64)>> = (values.keys())
+        .map(|id| {
+            let spots = known.and_then(|e| e.values.get(*id)).map(|v| &v.spots);
+            let to = |s: &Spot| Some((s.clone(), address(s, session.base, &word)?));
+            let to = spots.into_iter().flatten().filter_map(to);
+            to.filter(|(s, a)| a.is_multiple_of(s.value.size().into()) && moment.is_live(*a))
+                .collect()
+        })
+        .collect();
+    let mut led: HashMap<u64, Vec<Change>> = (leads.iter().flatten())
+        .map(|(_, a)| (a & !7, Vec::new()))
+        .collect();
+
     let parts = session.changes / AT_ONCE + 1;
-    let mut left: Vec<Vec<(Left, Vec<Change>)>> = told.iter().map(|_| Vec::new()).collect();
-    let mut places: Vec<Vec<(f64, u64, Along)>> = cases.iter().map(|_| Vec::new()).collect();
-    let mut members: Vec<HashMap<(u64, u32), Along>> =
-        cases.iter().map(|_| HashMap::new()).collect();
+    let found = Found {
+        values: asked.iter().map(|_| Mutex::default()).collect(),
+        places: cases.iter().map(|_| Mutex::default()).collect(),
+        members: cases.iter().map(|_| Mutex::default()).collect(),
+    };
     for part in 0..parts {
         say(&format!(
             "reading the changes, part {} of {parts}",
             part + 1
         ));
-        let mut changes: Vec<Change> = Vec::new();
+        // Some more than its share, as growing takes twice the memory for a moment.
+        let mut changes: Vec<Change> =
+            Vec::with_capacity((session.changes / parts * 5 / 4) as usize);
         log::read(&folder.join(super::files::CHANGES), |c| {
             if c.chunk / CHUNK as u64 % parts == part {
                 changes.extend(c.words.iter().map(|&(place, old, new)| Change {
@@ -543,6 +750,11 @@ pub fn learn(
             }
         })?;
         changes.sort_unstable_by_key(|c| (c.at, c.after));
+        for (at, own) in &mut led {
+            let from = changes.partition_point(|c| c.at < *at);
+            let some = changes[from..].iter().take_while(|c| c.at < at + 8);
+            own.extend(some);
+        }
         // Eight bytes at a time, cut where the next eight begin.
         let mut cuts = vec![0];
         let step = changes.len() / 64 + 1;
@@ -553,45 +765,10 @@ pub fn learn(
         }
         cuts.push(changes.len());
         cuts.dedup();
-        let some = in_parallel(cuts.len() - 1, |i| {
-            one_part(
-                &changes[cuts[i]..cuts[i + 1]],
-                &moment,
-                &things,
-                &told,
-                &cases,
-                session,
-            )
+        in_parallel(cuts.len() - 1, |i| {
+            let some = &changes[cuts[i]..cuts[i + 1]];
+            one_part(some, &moment, &things, &asked, &cases, session, &found);
         });
-        for one in some {
-            for (to, from) in left.iter_mut().zip(one.values) {
-                to.extend(from);
-            }
-            for (to, from) in places.iter_mut().zip(one.places) {
-                to.extend(from);
-            }
-            for (to, from) in members.iter_mut().zip(one.members) {
-                for (key, along) in from {
-                    match to.entry(key) {
-                        std::collections::hash_map::Entry::Vacant(v) => {
-                            v.insert(along);
-                        }
-                        std::collections::hash_map::Entry::Occupied(mut o) => {
-                            let all = o.get_mut();
-                            for (a, b) in all.hit.iter_mut().zip(along.hit) {
-                                *a |= b;
-                            }
-                            all.other += along.other;
-                            all.first = all.first.or(along.first);
-                        }
-                    }
-                }
-            }
-        }
-        for all in &mut places {
-            all.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            all.truncate(MOST_ALIKE);
-        }
     }
 
     let mut out = Learned {
@@ -600,19 +777,24 @@ pub fn learn(
         start: session.start,
         ..Learned::default()
     };
-    for ((id, notes), mut left) in values.into_iter().zip(left) {
+    let left = found.values.into_iter().map(inner);
+    for (((id, notes), left), (asked, leads)) in
+        values.into_iter().zip(left).zip(asked.iter().zip(leads))
+    {
         say(&format!("the ways to {id}"));
-        let fewest = left.iter().map(|l| l.0.wrong.len()).min();
-        left.retain(|l| Some(l.0.wrong.len()) == fewest);
-        left.sort_by_key(|(l, _)| (l.here.divide, l.passed, l.changes, l.here.at));
+        let least = left.first().map_or(0.0, |l| l.0.score.against);
+        let near = left.partition_point(|l| l.0.score.against <= least + NEAR);
         // The low half of an eight-byte number is told as a number of its own too.
         let mut value = Value {
             shown: Vec::new(),
             steps: notes.iter().filter(|n| n.by.is_some()).count(),
-            places: left.len(),
-            wrong: left.first().map(|l| l.0.wrong.clone()).unwrap_or_default(),
+            places: near,
+            wrong: left
+                .first()
+                .map(|l| l.0.score.wrong.clone())
+                .unwrap_or_default(),
             notes: notes.len(),
-            passed: left.first().map_or(0, |l| l.0.passed),
+            passed: left.first().map_or(0, |l| l.0.score.passed),
             ..Value::default()
         };
         for shown in notes.iter().filter_map(|n| n.shows.as_ref()) {
@@ -620,21 +802,30 @@ pub fn learn(
                 value.shown.push(shown.clone());
             }
         }
-        let known = earlier.and_then(|e| e.values.get(id));
-        let was = known.filter(|_| earlier.is_some_and(|e| e.start != session.start));
-        let good: HashSet<(u64, u32)> = left
-            .iter()
-            .map(|l| (l.0.here.at, l.0.here.divide))
-            .collect();
-        let held: Vec<Spot> = (was.iter().flat_map(|v| &v.spots))
-            .filter(|s| {
-                address(s, session.base, &word).is_some_and(|a| good.contains(&(a, s.divide)))
+        let tried: HashSet<u64> = leads.iter().map(|l| l.1).collect();
+        let still: Vec<(Spot, Score)> = (leads.into_iter())
+            .filter_map(|(spot, at)| {
+                let end = word(at & !7)?;
+                let own = &led[&(at & !7)];
+                let (low, high) = own.split_at(own.partition_point(|c| c.at % 8 == 0));
+                let pair = Pair::new(low, high, end);
+                let score = asked.judge(&pair, spot.value, spot.divide, at % 8 != 0)?;
+                Some((spot, score))
             })
-            .cloned()
             .collect();
-        value.held = !held.is_empty();
-        value.spots = if value.held {
-            held
+        let least = (still.iter().map(|s| s.1.against)).fold(f64::MAX, f64::min);
+        let still: Vec<(Spot, Score)> = (still.into_iter())
+            .filter(|s| s.1.against <= least + NEAR)
+            .collect();
+        value.held = (still.iter()).any(|(s, score)| asked.proves(tried.len(), score, s.divide));
+        value.fits_again = !still.is_empty() && !value.held;
+        if let Some((_, score)) = still.first() {
+            value.passed = score.passed;
+            value.wrong.clone_from(&score.wrong);
+            value.places = value.places.max(1);
+        }
+        value.spots = if !still.is_empty() {
+            still.into_iter().map(|s| s.0).collect()
         } else if value.shown.len() + value.steps >= 2 {
             let trace = Trace {
                 shown: value.shown.clone(),
@@ -644,10 +835,13 @@ pub fn learn(
         } else {
             Vec::new()
         };
-        value.look_at = look_at(&left, &notes, session);
+        value.look_at = look_at(&left[..near.min(FOLLOWED)], &notes, session);
         out.values.insert(id.to_owned(), value);
     }
-    for ((case, places), members) in cases.iter().zip(places).zip(members) {
+    for ((case, places), members) in (cases.iter())
+        .zip(found.places.into_iter().map(inner))
+        .zip(found.members.into_iter().map(inner))
+    {
         say(&format!(
             "the ways to what went along with \"{}\"",
             case.what
@@ -662,6 +856,10 @@ pub fn learn(
         ));
     }
     Ok(out)
+}
+
+fn inner<T>(what: Mutex<T>) -> T {
+    (what.into_inner()).unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Whether a followed value changed at once by so much that something happened. Health that fills
@@ -692,18 +890,18 @@ fn one_part(
     changes: &[Change],
     moment: &Moment<'_>,
     things: &Things,
-    told: &[Vec<Told>],
+    asked: &[Asked],
     cases: &[Case<'_>],
     session: &Session,
-) -> Part {
-    let mut out = Part {
-        values: told.iter().map(|_| Vec::new()).collect(),
-        places: cases.iter().map(|_| Vec::new()).collect(),
-        members: cases.iter().map(|_| HashMap::new()).collect(),
-    };
+    found: &Found,
+) {
+    let mut values: Vec<Vec<Fitting>> = asked.iter().map(|_| Vec::new()).collect();
+    let mut places: Vec<Vec<Going>> = cases.iter().map(|_| Vec::new()).collect();
+    let mut members: Vec<HashMap<(u64, u32), Along>> =
+        cases.iter().map(|_| HashMap::new()).collect();
     let eights: Vec<&[Change]> = changes.chunk_by(|a, b| a.at / 8 == b.at / 8).collect();
     // Without notes on values nobody asks for the end.
-    let ends = match told.is_empty() {
+    let ends = match asked.is_empty() {
         true => vec![0; eights.len()],
         false => {
             let places: Vec<u64> = eights.iter().map(|e| e[0].at & !7).collect();
@@ -714,17 +912,8 @@ fn one_part(
         let at = eight[0].at & !7;
         let half = eight.partition_point(|c| c.at == at);
         let (low, high) = eight.split_at(half);
-        for (n, told) in told.iter().enumerate() {
-            let pair = Pair {
-                low: Track {
-                    changes: low,
-                    end: end as u32,
-                },
-                high: Track {
-                    changes: high,
-                    end: (end >> 32) as u32,
-                },
-            };
+        let pair = Pair::new(low, high, end);
+        for (asked, values) in asked.iter().zip(&mut values) {
             for (value, divide) in FORMS {
                 for odd in [false, true] {
                     let own = if odd { high } else { low };
@@ -732,42 +921,39 @@ fn one_part(
                     if (eight_bytes && odd) || (!eight_bytes && own.is_empty()) {
                         continue;
                     }
-                    if let Some((wrong, passed)) = check(told, &pair, value, divide, odd) {
-                        let here = Here {
-                            at: at + u64::from(odd) * 4,
-                            value,
-                            divide,
-                            moved: true,
-                        };
-                        let own = if eight_bytes { eight } else { own };
-                        let left = Left {
-                            here,
-                            wrong,
-                            passed,
-                            changes: own.len(),
-                        };
-                        let keep = out.values[n].len() < FOLLOWED;
-                        let history = if keep { own.to_vec() } else { Vec::new() };
-                        out.values[n].push((left, history));
+                    if !asked.can(&pair, value, divide, odd) {
+                        continue;
+                    }
+                    let Some(score) = asked.judge(&pair, value, divide, odd) else {
+                        continue;
+                    };
+                    let here = Here {
+                        at: at + u64::from(odd) * 4,
+                        value,
+                        divide,
+                        moved: true,
+                    };
+                    let own = if eight_bytes { eight } else { own };
+                    let left = Left {
+                        here,
+                        score,
+                        changes: own.len(),
+                    };
+                    values.push((left, own.to_vec()));
+                    if values.len() >= 2 * KEPT {
+                        trim_values(values);
                     }
                 }
             }
         }
         for own in [low, high].into_iter().filter(|o| !o.is_empty()) {
+            let thing = things.of(own[0].at);
             for (n, case) in cases.iter().enumerate() {
-                let mut along = Along::new(case.windows.len());
+                let mut along = Along::default();
                 own.iter().for_each(|c| along.add(c, &case.windows));
-                if let Some((start, table)) = things.of(own[0].at) {
+                if let Some((start, table)) = thing {
                     let key = (table, (own[0].at - start) as u32);
-                    let all = out.members[n]
-                        .entry(key)
-                        .or_insert_with(|| Along::new(case.windows.len()));
-                    all.hit
-                        .iter_mut()
-                        .zip(&along.hit)
-                        .for_each(|(a, b)| *a |= b);
-                    all.other += along.other;
-                    all.first = all.first.or(along.first);
+                    members[n].entry(key).or_default().join(&along);
                 }
                 let Some((_, old, new)) = along.first else {
                     continue;
@@ -776,49 +962,43 @@ fn one_part(
                 if !sort_of(old, new).1 {
                     score -= 3.0;
                 }
-                out.places[n].push((score, own[0].at, along));
+                // What is more likely by chance is of no use.
+                if score > 0.0 {
+                    places[n].push((score, own[0].at, along));
+                    if places[n].len() >= 2 * MOST_ALIKE {
+                        trim_places(&mut places[n]);
+                    }
+                }
             }
         }
     }
-    for all in &mut out.places {
-        all.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    // Each part goes in as soon as it is done, so that they do not wait for each other in memory.
+    for (all, some) in found.values.iter().zip(values) {
+        let mut all = lock(all);
+        all.extend(some);
+        trim_values(&mut all);
     }
-    out
-}
-
-/// The notes that a place does not fit, and how many it only went past. None when they are too
-/// many.
-fn check(
-    told: &[Told],
-    pair: &Pair<'_>,
-    value: ValueType,
-    divide: u32,
-    odd: bool,
-) -> Option<(Vec<u32>, usize)> {
-    let (mut wrong, mut passed) = (Vec::new(), 0);
-    for one in told {
-        match one.fits(pair, value, divide, odd) {
-            Fit::Exact => {}
-            Fit::Passed => passed += 1,
-            Fit::No => wrong.push(one.t_ms),
-        }
-        if wrong.len() > told.len() / WRONG {
-            return None;
+    for (all, some) in found.places.iter().zip(places) {
+        let mut all = lock(all);
+        all.extend(some);
+        trim_places(&mut all);
+    }
+    for (all, some) in found.members.iter().zip(members) {
+        let mut all = lock(all);
+        for (key, along) in some {
+            all.entry(key).or_default().join(&along);
         }
     }
-    // To go past a number is easy, so some have to be met.
-    let met = told.len() - wrong.len() - passed;
-    (met >= ENOUGH || met * 2 >= told.len()).then_some((wrong, passed))
 }
 
 /// The times at which the places that are left differ the most, so that one more number tells
 /// the most of them apart.
-fn look_at(left: &[(Left, Vec<Change>)], notes: &[&Note], session: &Session) -> Vec<u32> {
+fn look_at(left: &[Fitting], notes: &[&Note], session: &Session) -> Vec<u32> {
     const TIMES: u32 = 400;
     const ASKED: usize = 3;
     let from = session.from_ms;
     let times = (0..TIMES).map(|i| from + (session.ms - from.min(session.ms)) / TIMES * i);
-    let left: Vec<&(Left, Vec<Change>)> = left.iter().filter(|l| !l.1.is_empty()).collect();
+    let left: Vec<&Fitting> = left.iter().filter(|l| !l.1.is_empty()).collect();
     if left.is_empty() || notes.is_empty() {
         return Vec::new();
     }
@@ -858,7 +1038,7 @@ fn look_at(left: &[(Left, Vec<Change>)], notes: &[&Note], session: &Session) -> 
 
 fn happened(
     case: &Case<'_>,
-    mut places: Vec<(f64, u64, Along)>,
+    mut places: Vec<Going>,
     members: HashMap<(u64, u32), Along>,
     (moment, things): (&Moment<'_>, &Things),
     session: &Session,

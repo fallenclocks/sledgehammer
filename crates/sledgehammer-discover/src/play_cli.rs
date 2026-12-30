@@ -306,6 +306,11 @@ fn page(
         }
         if value.held {
             out.push_str("\n**These ways are right in two starts of the game:**\n");
+        } else if value.fits_again {
+            out.push_str(
+                "\nThese ways fit in two starts of the game, but the notes on this one are too few \
+                 to prove it. Another number would:\n",
+            );
         } else if !value.spots.is_empty() {
             out.push_str("\nWays, not yet tried in another start of the game:\n");
         }

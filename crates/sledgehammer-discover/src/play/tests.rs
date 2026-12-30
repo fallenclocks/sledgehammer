@@ -347,3 +347,58 @@ fn a_number_that_moved_on_between_two_looks_still_counts() {
     // What it cannot have been is another matter.
     assert_eq!(learned(Some(told(230_000, "390"))), (1, 1, 1));
 }
+
+#[test]
+fn a_number_that_did_not_change_after_the_restart_is_tried_too() {
+    let first = tempfile::tempdir().unwrap();
+    let session = play(first.path(), 1, HEAP + 0x5000);
+    let found = learned(first.path(), &session, None);
+    let told = |t_ms: u32, id: &str, shows: &str| Note {
+        t_ms,
+        id: Some(id.into()),
+        shows: Some(shows.into()),
+        ..Note::default()
+    };
+    let second = tempfile::tempdir().unwrap();
+    let session = play(second.path(), 2, HEAP + 0x6200);
+    // It stayed the same from here to the end, so nothing was written down after this.
+    let again = |shows: &str| {
+        let notes = [told(200_000, "player.gold", shows)];
+        let sizes = Default::default();
+        let out = learn(
+            second.path(),
+            &session,
+            &notes,
+            Some(&found),
+            &sizes,
+            &|_| {},
+        );
+        let gold = out.unwrap().values["player.gold"].clone();
+        (gold.held, gold.fits_again, gold.spots.len())
+    };
+    // One number that is rare is enough for the few ways there are, another number is not.
+    assert_eq!(again("402"), (true, false, 1));
+    assert_eq!(again("403"), (false, false, 0));
+}
+
+#[test]
+fn a_common_number_alone_proves_no_way() {
+    let game = tempfile::tempdir().unwrap();
+    let session = play(game.path(), 1, HEAP + 0x5000);
+    let mut found = learned(game.path(), &session, None);
+    found.start = 7;
+    // The way leads to the table of another start's object, where a small number stands.
+    let spot = &mut found.values.get_mut("player.gold").unwrap().spots[0];
+    spot.offset = 0x10;
+    let notes = [Note {
+        t_ms: 200_000,
+        id: Some("player.gold".into()),
+        shows: Some("0".into()),
+        ..Note::default()
+    }];
+    let sizes = Default::default();
+    let out = learn(game.path(), &session, &notes, Some(&found), &sizes, &|_| {});
+    let gold = &out.unwrap().values["player.gold"];
+    assert_eq!((gold.held, gold.fits_again), (false, true));
+    assert!(gold.numbers().best().is_none());
+}
