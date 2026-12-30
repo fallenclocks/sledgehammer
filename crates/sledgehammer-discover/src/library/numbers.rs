@@ -184,6 +184,12 @@ impl Spot {
         shown.fits(number(bytes, self.value), self.divide, false)
     }
 
+    /// What the screen shows when these bytes are there.
+    #[must_use]
+    pub fn shows(&self, bytes: [u8; 8]) -> f64 {
+        number(bytes, self.value) / f64::from(self.divide.max(1))
+    }
+
     /// Whether it changes only when a minute is over.
     fn whole_minutes(&self) -> bool {
         self.minutes_behind || (self.value == ValueType::I32 && self.divide == 60)

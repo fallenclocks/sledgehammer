@@ -38,9 +38,9 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, GetProcessTimes, GetThreadPriority, GetThreadTimes,
-    OpenProcess, OpenThread, SetThreadPriority, PROCESS_CREATE_PROCESS, PROCESS_QUERY_INFORMATION,
-    PROCESS_SUSPEND_RESUME, PROCESS_VM_READ, THREAD_QUERY_INFORMATION,
+    GetCurrentProcess, GetCurrentThread, GetExitCodeProcess, GetProcessTimes, GetThreadPriority,
+    GetThreadTimes, OpenProcess, OpenThread, SetThreadPriority, PROCESS_CREATE_PROCESS,
+    PROCESS_QUERY_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_VM_READ, THREAD_QUERY_INFORMATION,
 };
 
 use crate::frozen::{Region, Source};
@@ -516,7 +516,9 @@ impl Drop for Suspended {
 type Copied = Vec<(u64, Vec<u8>)>;
 
 /// Free memory of the PC, when Windows tells it.
-fn free_memory() -> Option<u64> {
+/// Bytes of memory that are free on this PC.
+#[must_use]
+pub fn free_memory() -> Option<u64> {
     let mut status = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
@@ -903,6 +905,28 @@ impl RunningData {
             return Err(last_error("asking when the game was started"));
         }
         Ok(u64::from(made.dwHighDateTime) << 32 | u64::from(made.dwLowDateTime))
+    }
+
+    /// Asks again what memory the game has. A game gets more while it runs, and gives some back.
+    pub fn look_again(&mut self) {
+        let program = self.images[0];
+        let now = regions(&self.game);
+        // The program itself stays where it is, and what is data in it is known.
+        let inside = |r: &Region| r.start >= program.0 && r.start < program.1;
+        let own = self.regions.iter().filter(|r| inside(r)).copied();
+        let mut all: Vec<Region> = own.collect();
+        all.extend(now.into_iter().filter(|r| !inside(r)));
+        all.sort_unstable_by_key(|r| r.start);
+        self.regions = all;
+    }
+
+    /// Whether the game still runs.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        const STILL_ACTIVE: u32 = 259;
+        let mut code = 0;
+        // SAFETY: `game` is open with the right to be asked, and `code` is writable.
+        unsafe { GetExitCodeProcess(self.game.0, &mut code) != 0 && code == STILL_ACTIVE }
     }
 
     /// The program as it is in memory, with zeros where its code is. Its header comes from

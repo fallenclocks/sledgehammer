@@ -1,0 +1,153 @@
+# Learning a game from normal play
+
+You play as you like. `sledgehammer-play` records what changes in the game's memory, takes pictures of its window and, if you want, records your voice. Afterwards `sledgehammer-discover play` puts the two side by side and says where the gold is, and what changed whenever a villager got angry.
+
+Nobody has to walk, stop and buy on command. It fits a first playthrough: every shop, fight and quarrel on the way teaches something.
+
+Windows, 64-bit and single player only. Nothing is loaded into the game, and nothing in it is changed or paused. The [safety gate](ARCHITECTURE.md#2-hard-rules) checks the game first, and its refusal is final. Developer only: nothing here ships to players.
+
+## Record
+
+Start the game, load a save, and set the game to **borderless window**. Then:
+
+```powershell
+cargo build --release -p sledgehammer-recorder -p sledgehammer-discover
+.\target\release\sledgehammer-play.exe Example.exe --out .sledgehammer-local\play\evening-1 --voice
+```
+
+Wait for "the game's own noise is known", about a minute. Then play.
+
+- **Press F8** when something happens that matters. That marks the moment and takes a picture. You can forget it: a picture is taken every few seconds anyway.
+- **Say what you do**, with `--voice`: "buying armor now", "he did not like that". Without it, the pictures tell.
+- **Hold F8 for two seconds to end it**, while the game's world is still loaded. It beeps. When the game ends first, a copy of its memory from up to 20 minutes earlier is used.
+
+| Option | Meaning |
+| --- | --- |
+| `--out <folder>` | A new folder for this session |
+| `--pid <N>` | The process, when several have the name |
+| `--voice` | Record the microphone too |
+| `--key <F1..F24>` | The marker key (default F8) |
+| `--every <seconds>` | From one look over the memory to the next (default 10) |
+| `--pictures <seconds>` | From one picture to the next (default 3, 0 for none) |
+| `--save <minutes>` | From one copy of the memory to the next (default 20) |
+| `--minutes <N>` | End by itself (default 240) |
+| `--threads <N>` | Threads that read the memory (default 2) |
+| `--follow <learned.json>` | Watch the values that an earlier session found, and mark and picture each jump |
+
+**What it needs:** free memory of a quarter more than the game uses, besides 3 GB, because it keeps a copy to compare with. It says so at the start when that is missing. It does not watch the memory afterwards, so close what else needs much, such as a compiler or a game engine. A file named `stop` in the session's folder ends it cleanly too.
+
+**Pictures are only taken while the game is in front.** It says "pictures of the game arrive" when the first is there, and tells when none could be taken for 20 seconds.
+
+**What it leaves out:** a picture that is the same as the one before. Pictures end at 9,000 or 2 GB. An overlay on top of the game is in the pictures too.
+
+**Everything stays in that folder on your PC.** It holds pictures of the game, your voice and the game's data, though not its code. Never put it anywhere shared.
+
+## Learn
+
+```powershell
+.\target\release\sledgehammer-discover.exe play .sledgehammer-local\play\evening-1
+```
+
+The first run writes `moments.md`: what was marked and said, with the pictures around it. The contact sheets in `sheets/` show 20 pictures at once, each with its time. An AI model can go through them, and so can a person. What they show goes into `notes.jsonl`, one line for each thing:
+
+```json
+{"t_ms": 81200, "id": "player.gold", "shows": "450"}
+{"t_ms": 95000, "until_ms": 101000, "id": "player.gold", "by": -50}
+{"t_ms": 95000, "until_ms": 101000, "what": "villager gets angry"}
+```
+
+- `shows`: the screen showed this number at this time. This is the strongest note. Two different numbers are the least, four are good.
+- `by`: it changed by so much in this time. For when only "-50 gold" pops up.
+- `what`: something happened that has no number. Use the same words each time. It takes several times, best five or more, spread over the session. Without `until_ms` it counts from 10 seconds before to 15 seconds after.
+
+A voice becomes text on your PC with `scripts/selftest/transcribe.py`. Save it as `voice.srt` in the folder and run `play` again.
+
+With notes, `play` writes `learned.md` for you and `learned.json` for other commands:
+
+- **For each number** the places in memory that went along, and the ways to them from the program. When places are left that differ, it says which picture would tell them apart. A note that does not fit is named, because pictures are misread.
+- **For each thing that happened** the members that changed then and hardly ever at another time. Members are counted over all things of a sort, so it does not matter that another villager was angry each time.
+
+## Again after a restart
+
+One start of the game cannot tell a real way from one that holds by chance. Play another evening, and pass what the first one left:
+
+```powershell
+.\target\release\sledgehammer-discover.exe play .sledgehammer-local\play\evening-2 --earlier .sledgehammer-local\play\evening-1\learned.json
+```
+
+The ways that are right in both are kept and marked so, also when the value did not change in the second session. One number is enough for that only when it is a rare one, such as an amount of money. For things that happened, the scores of both sessions are added for the members that went along in both.
+
+It goes the other way round too. When the second session finds a way that the first one had not listed, run `play` on the first with `--earlier` and the second's `learned.json`. That tries it there. Each run writes over the `learned.json` of its folder, so keep a copy of the one before.
+
+Then hand them to the [address library](LIBRARY.md), which takes them like numbers that somebody passed by hand:
+
+```powershell
+.\target\release\sledgehammer-discover.exe library "D:\Games\Example" --want wanted.json --played .sledgehammer-local\play\evening-2\learned.json
+```
+
+It takes in the numbers. What went along with something that happened is for you to judge, and goes into `answers.json` by hand.
+
+## How it works
+
+1. Every few seconds the recorder reads all memory that the game can change, spread over that time so that the game never waits for it, and compares it with its own copy. Each 32-bit number that changed is written down with the times of the looks before and after.
+2. A game changes thousands of numbers in every picture. A number that changes in nearly every look is left out, unless few others in its page do that. A page of which a third changed at once holds something else now, and is left out for that look.
+3. A number from the screen has to stand at the place at that time, as a whole number, a decimal or in hundredths. When the value moved on between two looks, it is enough that it went past the number, but at least three notes, or half of them, have to fit exactly. Notes in a row with the same number count as one, and one such number in five may be wrong. The places that had the numbers exactly come first, then those that went past them closely.
+4. For things that happened, each member gets a score: how much more likely its changes are if it belongs to that than if it changes at random as often as it does at other times. Below 3 is no more than chance and is not listed.
+
+## Measured
+
+**A large commercial game**, Red Dead Redemption 2 in Story Mode, on a PC with 32 GB: somebody played for 11 minutes, started the game again and played for 6 more. They bought, fought, robbed and greeted people, and spoke into the microphone. An AI model read the pictures and the voice and wrote 351 notes before it saw any result.
+
+| What | Notes, first and second session | Result |
+| --- | --- | --- |
+| Money | 34 and 1 | The right way came first. Two ways held after the restart, both right |
+| Bounty | 34 and 2 | The right way came first. Five held, all with the right amount |
+| Rounds for the revolver, in all | 59 and 16 | The second session found it and it held in the first one, tried [the other way round](#again-after-a-restart). Two ways, both right |
+| Rounds loaded, and in reserve | 55 and 14 each | Not found |
+| Time of day | 3 and 1 | Not found, it was on the screen too rarely |
+| 13 things that happened, such as shooting or greeting | 41 and 14 | None proven. Most happened one to five times |
+
+The money and the bounty did not change in the second session, so each was tested with one amount there. What was right was judged with the amount on the screen at the end, and for the money with what was known from before. The first version of the analysis put the money seventh, missed the bounty and stopped for lack of memory. **The rules were then changed on these two recordings**, so another game can turn out worse.
+
+- The game did not crash and the player noticed no stutter. The frame rate was not measured.
+- A look read 4.6 to 4.9 GB and took 9.5 seconds. The recorder needed 5.5 to 5.7 GB of memory.
+- 105 million changes in 11 minutes took 0.5 GB, and 16 in 100 were left out as too many. The copy of the memory took 2 GB.
+- `play` took four minutes and 7.6 GB for the first session, and one minute and 6.1 GB for the second.
+- A compiler that started in between used up the memory, and the first session had to be ended early.
+
+The rest ran under Wine, on games whose source is known, so that every answer could be checked.
+
+**A free role-playing game** (Flare 1.14, built from source, 105 MB in memory), played by hand for three to five minutes at a time. Five gold readings from the first session led to the player's object and the inventory, the places that the source names. After a restart, `--follow` read the right gold at each of three purchases, and all the ways held. Health fills up all the time there, so it is another number in every look. Five readings from a fight led to the player's health, eight more agreed, and after another restart `--follow` had the number of the screen in nine of ten pictures. The tenth was taken in the moment of a blow.
+
+**A made-up town** with 600 villagers, six million numbers that change all the time besides, and an event about every 12 seconds. Five and a half minutes gave 22 notes:
+
+| What | Notes | Result |
+| --- | --- | --- |
+| Gold | 11 readings | The right way, and the only one |
+| Health | 2 readings | The right way, and the only one |
+| Reputation goes up | 4 times | The right member came first of all |
+| A villager gets angry, another one each time | 5 times | The villagers' opinion of the player came first of all |
+
+**An hour of the same town**, with an event about every 25 seconds, ran without a break. Gold after 52 readings, reputation after 33 times and the villagers' opinion after 28 came first again. The changes took 5 MB. This ran with the first version, which missed the health (see below).
+
+**Cost.** The recorder spreads its reading over the time between two looks:
+
+| | Town, 34 MB | Town with 3 GB more |
+| --- | --- | --- |
+| Time for a frame, without and with the recorder | 15.2 and 15.1 ms | 14.6 and 16.5 ms |
+| Memory of the recorder | not measured | 3.4 GB |
+| `play` afterwards | 2 seconds | 17 seconds |
+
+The changes took 2 MB for five minutes. The copy of the memory is written once at the end and every 20 minutes, up to the size of the game's data. Pictures took 4 MB for three minutes at 640 by 480, and larger windows take more.
+
+A first version left out what changes in every look, and missed the health in both. The rules were tuned on these two games as well.
+
+## Limits
+
+- **It has run on one large commercial game**, for 17 minutes in all. Try it for a few minutes first and look at the frame rate and the free memory.
+- **What happened only a few times tells nothing.** Thousands of other numbers changed at those moments too. In a large game even eleven times were not enough.
+- **What always happens together cannot be told apart.** If the reputation falls each time that a villager gets angry, both are listed.
+- **A value that the game keeps scrambled**, or only works out for the screen, is not found.
+- **Two changes between two looks are one.** `--every 5` sees more and costs more.
+- **Class names and the sizes of things** come from the program file and only when Microsoft's compiler built it. Without them a sort of thing is told by the address of its table.
+- **It says where a value is, not which code changes it.** [`goals watch`](MARKED-SAVES.md) and [`frozen`](FROZEN.md) do that.

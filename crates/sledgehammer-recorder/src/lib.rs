@@ -52,8 +52,11 @@ pub mod input_guard;
 pub mod marked_save;
 pub mod memscan;
 pub mod os_events;
+#[cfg(windows)]
+pub mod outside;
 pub mod pointer_path;
 pub mod protocol;
+pub mod sheets;
 pub mod shots;
 pub use sledgehammer_trace::script;
 

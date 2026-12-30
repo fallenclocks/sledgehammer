@@ -1035,6 +1035,7 @@ pub struct AudioRecorder {
     actual_trace_start_ms: u64,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     event: std::sync::Arc<winmm::EventHandle>,
+    loudness: std::sync::Arc<std::sync::atomic::AtomicU32>,
     thread: Option<std::thread::JoinHandle<AudioSyncMetadata>>,
 }
 
@@ -1094,6 +1095,8 @@ impl AudioRecorder {
         let stop_flag = std::sync::Arc::clone(&stop);
         let event_ref = std::sync::Arc::clone(&event);
         let worker_cfg = cfg.clone();
+        let loudness = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let louder = std::sync::Arc::clone(&loudness);
 
         let thread = match std::thread::Builder::new()
             .name("sledgehammer-audio".into())
@@ -1105,6 +1108,7 @@ impl AudioRecorder {
                     actual_trace_start_ms,
                     stop_flag,
                     event_ref,
+                    &louder,
                 )
             }) {
             Ok(handle) => handle,
@@ -1120,6 +1124,7 @@ impl AudioRecorder {
             actual_trace_start_ms,
             stop,
             event,
+            loudness,
             thread: Some(thread),
         })
     }
@@ -1128,6 +1133,12 @@ impl AudioRecorder {
     #[must_use]
     pub fn is_running(&self) -> bool {
         self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
+    /// How loud the last tenth of a second was, from 0 to 32767.
+    #[must_use]
+    pub fn loudness(&self) -> u32 {
+        self.loudness.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Exact monotonic trace timestamp (ms) recorded when `waveInStart` succeeded.
@@ -1184,6 +1195,17 @@ impl Drop for AudioRecorder {
     }
 }
 
+/// The effective loudness of 16-bit sound.
+#[cfg(windows)]
+fn rms(pcm: &[u8]) -> u32 {
+    let samples = pcm.as_chunks::<2>().0;
+    let sum: f64 = samples
+        .iter()
+        .map(|s| f64::from(i16::from_le_bytes(*s)).powi(2))
+        .sum();
+    (sum / samples.len().max(1) as f64).sqrt() as u32
+}
+
 #[cfg(windows)]
 fn capture_worker(
     mut session: winmm::WaveInSession,
@@ -1192,6 +1214,7 @@ fn capture_worker(
     actual_trace_start_ms: u64,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     event: std::sync::Arc<winmm::EventHandle>,
+    loudness: &std::sync::atomic::AtomicU32,
 ) -> AudioSyncMetadata {
     let mut last_checkpoint = std::time::Instant::now();
     let mut next_idx = 0usize;
@@ -1200,12 +1223,14 @@ fn capture_worker(
     while !stop.load(std::sync::atomic::Ordering::Acquire) {
         event.wait_ms(100);
         let mut write_dropped = 0u64;
-        let queue_dropped =
-            session.drain_ready(&mut next_idx, |data| match wav.write_pcm_bytes(data) {
+        let queue_dropped = session.drain_ready(&mut next_idx, |data| {
+            loudness.store(rms(data), std::sync::atomic::Ordering::Relaxed);
+            match wav.write_pcm_bytes(data) {
                 Ok(n) if n < data.len() => write_dropped = write_dropped.saturating_add(1),
                 Err(_) => write_dropped = write_dropped.saturating_add(1),
                 Ok(_) => {}
-            });
+            }
+        });
         dropped_buffers = dropped_buffers
             .saturating_add(queue_dropped)
             .saturating_add(write_dropped);

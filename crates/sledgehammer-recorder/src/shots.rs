@@ -82,6 +82,8 @@ pub struct Shooter {
     dir: PathBuf,
     session: String,
     started: Instant,
+    /// Most pictures, and most bytes of them.
+    room: (u32, u64),
     inner: Mutex<Inner>,
 }
 
@@ -94,6 +96,7 @@ impl Shooter {
             dir,
             session: session.to_owned(),
             started,
+            room: (MAX_SHOTS, MAX_SHOT_BYTES),
             inner: Mutex::new(Inner {
                 count: 0,
                 bytes: 0,
@@ -101,6 +104,13 @@ impl Shooter {
                 budget_noted: false,
             }),
         }
+    }
+
+    /// Keeps so many pictures, and so many bytes of them, instead of the usual.
+    #[must_use]
+    pub const fn with_room(mut self, room: (u32, u64)) -> Self {
+        self.room = room;
+        self
     }
 
     /// Now, in milliseconds on the trace clock.
@@ -154,7 +164,7 @@ impl Shooter {
             .inner
             .lock()
             .map_err(|_| "the screenshot state is poisoned".to_owned())?;
-        if inner.count >= MAX_SHOTS || inner.bytes >= MAX_SHOT_BYTES {
+        if inner.count >= self.room.0 || inner.bytes >= self.room.1 {
             if !inner.budget_noted {
                 inner.budget_noted = true;
                 let now = self.now_ms();
@@ -166,8 +176,9 @@ impl Shooter {
                 });
             }
             return Err(format!(
-                "this recording has its {MAX_SHOTS} screenshots or {} MiB of them: no more are taken",
-                MAX_SHOT_BYTES >> 20
+                "this recording has its {} screenshots or {} MiB of them: no more are taken",
+                self.room.0,
+                self.room.1 >> 20
             ));
         }
         let jpeg = frame.to_jpeg(quality);
