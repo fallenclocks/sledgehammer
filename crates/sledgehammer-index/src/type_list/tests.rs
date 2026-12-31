@@ -1372,3 +1372,98 @@ fn names_right_behind_their_table_are_no_chain() {
         assert!(read.functions.iter().all(|f| f.code == code_of[&f.name]));
     }
 }
+
+/// How the tables of a library lead to the record of a member's type.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Tie {
+    Direct,
+    Function,
+    Jump,
+}
+
+/// Adds tables as OpenSSL compiles them, one type for each of `classes`.
+fn certificates(p: &mut Program, classes: &[Class], tie: Tie) {
+    let number = p.tables.text("ASN1_INTEGER");
+    let mut plain = vec![0; 48];
+    set(&mut plain, 4, &2_u32.to_le_bytes());
+    set(&mut plain, 32, &0x7FFF_FFFF_u32.to_le_bytes());
+    set(&mut plain, 40, &pointer(number));
+    let mut before = p.tables.put(16, &plain);
+    for class in classes {
+        let given = match tie {
+            Tie::Direct => before,
+            Tie::Function | Tie::Jump => {
+                let at = p.code.next(16);
+                let mut code = vec![0x48, 0x8D, 0x05];
+                code.extend(before.wrapping_sub(at + 7).to_le_bytes());
+                code.push(0xC3);
+                let to = p.code.put(16, &code);
+                if tie == Tie::Jump {
+                    let at = p.code.next(16);
+                    let mut jump = vec![0xE9];
+                    jump.extend(to.wrapping_sub(at + 5).to_le_bytes());
+                    p.code.put(16, &jump)
+                } else {
+                    to
+                }
+            }
+        };
+        let mut rows = Vec::new();
+        for f in &class.fields {
+            let name = p.tables.text(&f.name);
+            let mut row = vec![0; 32];
+            set(&mut row, 8, &f.offset.to_le_bytes());
+            set(&mut row, 16, &pointer(name));
+            set(&mut row, 24, &pointer(given));
+            rows.extend(row);
+        }
+        let first = p.tables.put(16, &rows);
+        let name = p.tables.text(&class.name);
+        let mut item = vec![0; 48];
+        set(&mut item, 0, &1_u32.to_le_bytes());
+        set(&mut item, 4, &16_u32.to_le_bytes());
+        set(&mut item, 8, &pointer(first));
+        set(&mut item, 16, &(class.fields.len() as u32).to_le_bytes());
+        set(&mut item, 32, &class.size.to_le_bytes());
+        set(&mut item, 40, &pointer(name));
+        before = p.tables.put(16, &item);
+    }
+}
+
+fn names(types: &[ProgramType]) -> Vec<&str> {
+    let mut names: Vec<_> = types.iter().filter_map(|t| t.name.as_deref()).collect();
+    names.sort_unstable();
+    names
+}
+
+#[test]
+fn types_of_a_library_are_set_apart() {
+    for (seed, tie) in [(1, Tie::Direct), (2, Tie::Function), (3, Tie::Jump)] {
+        let dice = &mut Dice(seed);
+        let mut theirs = classes(dice, 60);
+        for (n, class) in theirs.iter_mut().enumerate() {
+            class.name = format!("CMS_Part{n}");
+        }
+        // Alone, everything that is found is the library's.
+        let mut p = Program::new();
+        certificates(&mut p, &theirs, tie);
+        let alone = p.read();
+        assert!(alone.types.is_empty(), "{tie:?} {:?}", names(&alone.types));
+        let [library] = &alone.libraries[..] else {
+            panic!("{tie:?}: no library");
+        };
+        assert_eq!(library.library, "OpenSSL");
+        assert!(library.types.len() >= 50, "{tie:?} {}", library.types.len());
+
+        // Beside a game's own list, the game's types stay what they were.
+        let own = classes(dice, 60);
+        let game = records(seed, &own, Without::default()).0.read();
+        let (mut p, _) = records(seed, &own, Without::default());
+        certificates(&mut p, &theirs, tie);
+        let both = p.read();
+        assert!(game.libraries.is_empty() && !game.types.is_empty());
+        assert_eq!(names(&both.types), names(&game.types), "{tie:?}");
+        assert_eq!(right(&own, &both), right(&own, &game), "{tie:?}");
+        assert!(both.libraries[0].types.len() >= 50, "{tie:?}");
+    }
+}

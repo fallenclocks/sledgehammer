@@ -19,7 +19,7 @@ try { cargo build --release --locked -p fablex-cli --bin fablex } finally { Pop-
 python scripts/discovery/prepare.py $game --framework $fx --watch
 ```
 
-With the companion script installed in FableExt, `pwsh -NoProfile -File scripts/addrlib/prepare.ps1 $game -Watch` from that checkout builds both tools and runs the same procedure. The script expects a sibling Sledgehammer checkout unless you give it `-Sledgehammer`.
+With the companion script installed in FableExt, `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/addrlib/prepare.ps1 $game -Watch` from that checkout builds both tools and runs the same procedure. It needs only the Windows PowerShell that comes with Windows. The script expects a sibling Sledgehammer checkout unless you give it `-Sledgehammer`.
 
 The first run selects a supported executable, inventories the installation and checks FableExt's wanted IDs and engine pack. It runs `library --offline`, then `fablex addrlib validate` and `readiness` against that exact executable. It never starts or attaches to a game, records, sends input, contacts a model, approves an ID or changes the consumer's shipped table. If the selection is ambiguous, pass `--exe` with the intended executable inside the installation.
 
@@ -124,6 +124,7 @@ A step that found nothing does not end the work. The command says what it means 
 | What happened | What it means |
 | --- | --- |
 | No types in the program file | Usual. The list in the running game's memory comes later and often has more |
+| Types were left out, of a library | The program carries a public library with a list of its own, such as OpenSSL. Its types say nothing about the game, so they are no candidates and speak for no system |
 | Names such as `#1A2B3C4D` | The game keeps only a hash of each name. Judge those by the type and by what the value did. The hash stays the same after an update |
 | No list of names in the running game | Things have no names. Look at them with `living-world show`, and find the player's values by `--shown` |
 | A step failed twice | The command goes on without it. The log with its name says why. When the cause is gone, use `--again` |
