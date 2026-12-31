@@ -381,7 +381,9 @@ impl Explained {
     fn by(lists: &ProgramTypes) -> Self {
         let mut tables = Vec::new();
         let mut calls = HashSet::new();
-        for t in &lists.types {
+        // What a library brought is read, too, and is no find of the scan either.
+        let theirs = lists.libraries.iter().flat_map(|l| &l.types);
+        for t in lists.types.iter().chain(theirs) {
             let entries = t.members.iter().map(|m| m.at);
             if matches!(t.source, Source::Code(_)) {
                 calls.extend(entries);

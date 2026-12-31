@@ -149,6 +149,8 @@ The functions that tables name also go into the names that `catalog`, `bind` and
 
 ### Limits of reading a file
 
+- **Other libraries** are not told apart by their tables. A type is also left out of `library` when its outermost namespace is that of a well-known library, such as `physx::`.
+
 - **No size, no sure place.** Lists whose types have no size anywhere give leads only.
 - **Short tables.** Tables of one to three rows, one behind the other, can pass for one table of longer rows, or be missed. They are leads.
 - **Switches** that share a byte are the likeliest sure places to be wrong. Of the 9 wrong ones in [the measurements](GAME-TYPES-DETAILS.md), 5 have the right byte and lack the bit.

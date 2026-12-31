@@ -41,6 +41,25 @@ pub struct FrozenTypes {
     /// Names with numbers that are no places, such as the choices of a setting.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub values: Vec<ValuesSeen>,
+    /// Public libraries that the program carries and that have a list of types, too. Their
+    /// types are not among `types`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub libraries: Vec<LibrarySeen>,
+}
+
+/// A public library in the program, and what was left out because of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LibrarySeen {
+    /// What it is called.
+    pub name: String,
+    /// The names of its types.
+    pub types: Vec<String>,
+    /// How many of its types have no name.
+    #[serde(default)]
+    pub unnamed: usize,
+    /// How many fields its types have.
+    pub fields: usize,
 }
 
 /// Where in the program file something was read.
@@ -378,6 +397,7 @@ pub fn report(
             .collect(),
         functions: Vec::new(),
         values: Vec::new(),
+        libraries: Vec::new(),
     }
 }
 
