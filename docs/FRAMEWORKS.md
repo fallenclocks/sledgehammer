@@ -110,7 +110,7 @@ contract_after_clean_runs = 5
 | `consent_ceiling` | `"standing"` | The most live consent a mission may set: `"never"`, `"ask"` or `"standing"` |
 | `confirm_own_trials` | `false` | `true` lets an action hunt apply its held-out result from the run's own session journal, without the owner reviewing the labels |
 
-A mission's `[policy]` table can only make these stricter. The policy, model approvals and clean runs are described in `docs/AUTOPILOT.md` in the repository.
+A mission's `[policy]` table can only make these stricter. The policy, model approvals and clean runs are described in [the approvals guide](AUTOPILOT-APPROVALS.md).
 
 ## Reopen a saved project
 

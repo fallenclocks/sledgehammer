@@ -30,7 +30,7 @@
 //!      function lead without Ghidra evidence, and the fence allows.
 //!   5. the tool-run replications ([`tool_run_replications`]): the struct slice, the
 //!      orthogonal-signature check and the rival elimination, each only when the judge
-//!      suggests it, each a step of its own (see `docs/AUTOPILOT.md`).
+//!      suggests it, each a step of its own (see `docs/AUTOPILOT-REFERENCE.md`).
 //!   6. `judge`: the deterministic readiness judge.
 //!
 //! Every step is journaled `started` and then `done`, `failed` or `refused`, with the
