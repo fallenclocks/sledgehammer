@@ -506,7 +506,7 @@ jobs:
           $out = Join-Path $env:RUNNER_TEMP "selftest-record"
           # Markers and waits only: a hosted runner's window may not have focus, and
           # input steps wait for it. The wait at the end is part of the script (the
-          # recording goes on through it) and ends about 3 s before the host does.
+          # recording goes on through it) and ends well before the host does.
           $play = Join-Path $env:RUNNER_TEMP "play.json"
           '{"name":"ci","steps":[{"marker":"a"},{"wait_ms":1000},{"repeat":3,"steps":[{"marker":"b"},{"wait_ms":300}]},{"wait_ms":2000}]}' | Set-Content $play
           # Harvest 1 s after the first frame; the script starts 3 s after it.
