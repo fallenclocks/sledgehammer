@@ -142,6 +142,34 @@ The two builds (`v1` and `v2`) exercise clean accesses, same-offset and equal-wi
 
 ## Two-build C++ RTTI and reflection benchmark
 
+### Repeat the static analysis with and without names
+
+On Windows with Python 3.11+ and MSVC x64, run from the repository root.
+
+```powershell
+cargo build --release --locked -p sledgehammer-discover --bin sledgehammer-discover
+python scripts/benchmark/replay_fixture.py --seed 270
+```
+
+The script generates two versions of a program for each of six compiler and type-name conditions.
+It never starts either version. It runs the matcher and reflection reader twice on the same files,
+then scores the raw reports with different Python hash seeds. Each run gets a fresh directory under
+`.sledgehammer-local`. The linker maps and generated answers go only to the scorer. Compiler
+timestamps can change the executable digests on a later build. Compare the two runs on each frozen
+pair. To compare another trusted discovery executable on those same files, pass `--compare-tool PATH`.
+For a shorter check, pass `--variant plain --variant scrambled-rtti --variant no-rtti`.
+
+Open the printed `score.json` and compare `functions`, `exact`, `wrong_by_reason` and `reflection`.
+Each listed address with a generated function counts once. The coverage table in
+`first/matches-scored.json` also counts symbols at addresses the matcher missed. Folded symbols can
+share an address, so any disputed kind, edit or frame attribute is labeled `mixed`. Generated
+identities stay fixed across builds. A removed function paired with a similarly named addition is
+wrong. The command fails on changed reports, inconsistent inputs or incorrect exact matches.
+Non-exact mistakes and reflection decoys remain visible even on a successful run. Repeating the same
+mistake gives no additional evidence for an address.
+
+### Other static benchmarks
+
 `scripts/benchmark/rtti_benchmark.py` drives a two-build MSVC C++ RTTI and reflection benchmark built from `scripts/benchmark/rtti_fixture.cpp` and `scripts/benchmark/rtti_oracle.cpp`, tested by `scripts/tests/test_rtti_benchmark.py`. Both builds compile with MSVC `/O2 /GR` to emit real RTTI for an `Entity` -> `Player`/`Horse` hierarchy and a `World` singleton alongside clean-room `reflection.jsonl` metadata, while keeping `rtti_oracle.cpp` compiled separately with zero leaked layout tokens in the analyzed binaries.
 
 **Function oracle (N8 stage A).** `prepare` also asks the linker for a map file per build (`private/<v>/rtti_fixture.map`), and `prepare --ltcg` builds the pair the way games ship (`/GL /LTCG /OPT:ICF`). `scripts/benchmark/score_map.py REPORT OLD.map NEW.map` scores a `match-builds` report against them: per match reason it counts correct, wrong, missed, rightly unmatched and unscored functions. Names that share an address in a map are the functions the linker folded, so a match onto any of them counts as correct. It exits 1 when an `exact_*` match is wrong, and with no wrong matches it states the 95% bound (about 3 divided by the scored count) instead of a rate of zero. The CI job "Match oracle (Windows, MSVC)" runs both variants on every pull request. The map files are oracle material: they stay in `private/`, and no tool under test reads them. Tested by `scripts/tests/test_score_map.py` with hand-written maps.
