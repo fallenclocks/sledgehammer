@@ -1,5 +1,7 @@
 # HUD lab
 
+*An experiment, for people who work on Sledgehammer.* Can a program that only sees the screen play a small game, work out what each button does, and help find the values in memory? The lab tries it on invented games and scores the answers. You do not need it to use Sledgehammer.
+
 This developer experiment connects a screen player, a local screen reader, [play](PLAY.md) and an optional analyst. It runs on Windows with Python 3.10+, Windows PowerShell 5.1, an English Windows OCR language and the repository Rust toolchain. The visible toy also uses Tk. No model account is required.
 
 ## Run the experiment

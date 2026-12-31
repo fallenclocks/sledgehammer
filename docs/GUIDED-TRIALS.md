@@ -1,46 +1,67 @@
-# Guided recording and validation
+# Guided trials
 
-Use this development workflow to measure which sampled locations appear after an action that a player independently confirms. The guide runs beside the existing Windows self-test recorder. It uses Windows speech and a beep. It never records a microphone, sends game inputs or changes the game's controls. The recorder still captures its normal in-game input and activity data. Keep the setup, traces, harvests and reports private.
+A voice tells you what to do in the game and when, and you confirm whether it worked. Out comes a labelled recording, a ranking of the functions that ran after each action, and a fair test of the best ones on a second session.
 
-## Before launching
+It runs beside the usual Windows recorder. It never records your microphone, sends no input to the game and changes none of its controls. The recorder does save your normal game input and activity, so keep the results private.
 
-Use a previously checked single-player profile, an installed trusted self-test bundle with a v2 recorder, a supported closed game, Windows PowerShell with System.Speech, Python 3.11+ and a current release build of `sledgehammer-discover`. Use a fresh private experiment directory. The recorder's standard preflight, temporary installation, launch, collection and cleanup are unchanged. No play script or preflight override is used. Let the recorder finish after closing the game. The 45-minute recording cap starts during startup. Quit normally before the cap to avoid a forced close.
+## What you need
 
-Keep a private `plan.json` in the experiment directory. Its fields are:
+- A single-player game with a profile that was checked before, and the game closed.
+- The self-test bundle with a v2 recorder, installed and trusted.
+- Windows PowerShell with speech, Python 3.11 or newer, and a release build of `sledgehammer-discover`.
+- A new, private folder for the experiment, with a `plan.json` in it.
 
-* `exe`, `tool`, `bundle`, `profile` are absolute game executable, discovery tool, bundle directory and profile ID respectively. `build` is the lowercase SHA-256 of the game executable.
-* `bundle_files` maps the trusted bundle's relative filenames to lowercase SHA-256 digests. Include the recorder binaries, self-test scripts and game profile. A digest checks for changes after review.
-* `setup` is a short spoken instruction for establishing the starting state. `actions` maps short action IDs to spoken prompts. Include the idle trial and every competing action. Start every trial in the same state.
-* Each entry in `cases` is an object with distinct `action`, `negative` and `confounder` IDs. A successful action can be a competing action in another case when their starting states match.
-* `seed` controls randomized order within each round. Validation uses a different seed. Set `repetitions` to 6 or more for a spare trial. Use the [differential criteria](DIFFERENTIAL.md), including a pre-action interval, a post-cue interval, minimum trial count and thresholds. Decide these before discovery.
+| In `plan.json` | What it is |
+| --- | --- |
+| `exe`, `tool`, `bundle`, `profile` | Full paths of the game's program, the discovery tool and the bundle's folder, and the profile's ID |
+| `build` | Lowercase SHA-256 of the game's program |
+| `bundle_files` | Each trusted file of the bundle (recorder, self-test scripts, game profile) with its lowercase SHA-256 |
+| `setup` | A short spoken text on how to get to the starting state |
+| `actions` | A short ID and a spoken text for each action, with standing still and every similar action among them |
+| `cases` | What to compare: a different `action`, `negative` and `confounder` in each |
+| `seed` | Any number. It sets the mixed order, and the test session gets another order |
+| `repetitions` | 6 or more, so that one try can fail |
+| `criteria` | Times and thresholds, as in [labelled trials](DIFFERENTIAL.md). Decide them now, not after the first result |
 
-From the checkout, with `$plan` set to the private plan path:
+Every try must start from the same state. An action may be the similar one in another case when their starting states match.
+
+## How to run it
+
+From the checkout, with `$plan` set to the path of the plan:
 
 ```powershell
 python scripts/guided/session.py $plan check
 python scripts/guided/session.py $plan train
 ```
 
-The check reads the build and bundle digests and plays a voice prompt and beep. The training command launches the recording scenario. Only run the next session when ready to play again.
+`check` tests the files, the voice and the beep. `train` starts the game and the recording, so run it when you are ready to play.
 
-## What the player does
+1. Get to the starting state. When the recorder says that it is ready, tap **Pause/Break** once to hear the first task.
+2. After each task, go back to the starting state, stand still for a moment and tap **Pause**. Act at once on the beep. If the task is to stand still, do nothing.
+3. Wait for **Confirm**. Tap **Pause** once, only if it worked. If it did not, press nothing: the guide asks again, and skips the task after two failures.
+4. After **Saved**, undo what you did before the next task.
+5. When the guide says it is complete, quit the game normally, and let the recorder finish.
 
-1. Get to the agreed starting state. Once the recorder announces that it is ready, tap **Pause/Break** once to hear the first task. This key marks the trace. Use the game's normal controls for all actions.
-2. After each complete prompt, restore the starting state, stand still for a moment and tap **Pause** when ready. Act immediately on the beep. For an idle trial remain still.
-3. Wait for **Confirm**. Tap **Pause** once only if the prompted outcome occurred as intended. If it failed, leave the marker key alone. The guide retries after a timeout. Two failed attempts skip that occurrence.
-4. After **Saved**, undo the action and reset before the next trial. Keep the game focused. Quit normally to desktop when the guide announces completion.
+A recording ends after 45 minutes, counted from the start of the game. Quit before that, or the game is closed for you.
 
-The trigger is the recorder's ready marker just before the beep. It is not the time the visible state changed. The second marker is a manual observation. Beep latency and human reaction remain within the measured interval. The guide rejects interruptions, missing windows and ambiguous markers. The scorer independently checks window coverage, session digests and controls. A missed outcome or delayed response can still affect the result.
-
-## Review and validation
-
-Training writes `train.json`, a progress journal, `frozen.json` with checksums and a searchable `report.html`. Each case selects the strongest qualifying training association and a distinct rival. A tie is preserved. If there is only one qualifying candidate the scorer looks below the threshold for a rival, then tries the strongest competing-action candidate. Missing pairs stay untested. Inspect any weak or ambiguous cases before interpreting the result. Local digests detect edits but cannot prove independence or chronology.
+Then, in a new session, test what was found:
 
 ```powershell
 python scripts/guided/session.py $plan test
 python scripts/guided/session.py $plan score
 ```
 
-The test command launches a fresh session, checks the frozen choices, then scores the same pair and thresholds on both splits. The score command only rebuilds the report from existing evidence and sealed choices. Keep failed predictions. Do not retry a held-out recording to obtain a better score. Use a new directory and fresh evidence for a changed experiment. A label indicates an association with a player-confirmed trial. No label grants a function name, signature or address-library ID.
+`test` starts the game again and tests the same choices with the same thresholds. `score` only builds the report again.
 
-If recording stops early, preserve the progress journal and recording folder for inspection. An incomplete session cannot automatically become a completed session. Never guess missing confirmations.
+## What you get
+
+- `report.html`, which you can search.
+- `train.json` with the labels, a journal of the session, and `frozen.json` with the choices made before the test.
+- For each case, the best function and a rival. Equal results stay equal, and a case without a rival stays untested.
+
+## Limits
+
+- **A label says that you confirmed a try.** It gives no function a name, a signature or an ID.
+- **The time marked is just before the beep**, not when the game changed. The beep's delay and your reaction are inside the measured time.
+- **Do not repeat the test for a better score**, and keep failed predictions. For a changed plan, use a new folder and record again.
+- **A session that stopped early cannot be completed.** Keep its journal and recording to look at, and never fill in missing answers.

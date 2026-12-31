@@ -1,5 +1,7 @@
 # How Autopilot is tested
 
+*For people who work on Sledgehammer.* To use Autopilot, read [its guide](AUTOPILOT.md).
+
 What the automatic tests cover, and the checks that only a real game on the owner's PC can make. The feature itself is described in [Autopilot](AUTOPILOT.md) and the pages it lists.
 
 In the examples `$ap` is `.\target\release\sledgehammer-autopilot.exe`.

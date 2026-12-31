@@ -1,5 +1,7 @@
 # Owner-only capability scoring
 
+*For people who test Sledgehammer itself.* You know the right answers for a game and want to know how many the folder pass got right. Write them in a private file, and this command counts right, wrong and missing.
+
 Use the [folder inventory](AUTOPILOT.md#start-with-a-game-folder) at `local.inventory`. Keep the independent answer file private. The AI can use the separate redacted game_inventory view. Keep both local files outside version control and score locally after analysis. This comparison reads a saved snapshot and does not authenticate it, refresh evidence or grant approval.
 
 ```text
