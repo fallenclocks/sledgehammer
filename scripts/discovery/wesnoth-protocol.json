@@ -1,0 +1,19 @@
+{
+  "schema": "sledgehammer.owner-trials/1",
+  "title": "The Battle for Wesnoth",
+  "scope": "offline headless scenario telemetry",
+  "exposure": "previously mentioned in the project, no claim of an unseen title",
+  "channels": 8,
+  "launches": 3,
+  "roles": {
+    "side.treasury": "recruit",
+    "first.health": "injure_first",
+    "second.health": "injure_second"
+  },
+  "controls": ["focus_first", "focus_second", "other_side"],
+  "rule": "Only a single channel that falls on its own intervention and is unchanged on every other observation is eligible. A tie is unresolved. No channel can supply two roles.",
+  "reference": "Seal the randomly permuted observation positions and launch order before engine startup. Score only after saving predictions.",
+  "negative_cases": ["selected_health", "second_treasury", "maximum_health", "recruit_price", "unit_count", "tied_copy", "missing_intervention"],
+  "absent_evidence": ["rendered UI selection", "process memory", "Windows addresses", "independent adjudication"],
+  "ready_for_release": false
+}

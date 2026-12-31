@@ -19,6 +19,24 @@ $result.next_goals
 $result.local
 ```
 
+The folder alone is enough. A wanted manifest, question and project path are optional. To follow the run from another screen, add `--watch` after the game folder. Build the [optional viewer](PASSIVE.md#build-once) beside the tools. Its absence prints a warning. Closing it leaves the worker running.
+
+```powershell
+$result = & $discover game $game --watch --json | ConvertFrom-Json
+$result.progress
+if ($result.status -eq 'ready') {
+    Get-Content (Join-Path $result.local.discovery 'files.md')
+}
+```
+
+The first status goes to stderr while the installation is being selected. Stdout carries a single JSON result. A folder with no eligible image yields `no_exe`. Likely helpers and tied candidates require a choice. When another worker owns the same project, the second caller gets `preparing` with `attached` set. Repeating the command after completion checks the build and resumes reusable work.
+
+The offline inventory checks the selected program and its data for type lists. A separate code library, when present, gets its own reports and build identity. Each result is `found`, `no_list` or `withheld`. Unreadable code stays closed. A cached report must match the installation, build, index revision, reader version, source, file digest and summary receipt. Record counts from the two readers can overlap. Read `files.md` beside the indexed goals report before deciding whether more evidence would help.
+
+Before finishing, the same [naming rules](SYSTEMS.md) as `library` look for systems without a game-specific vocabulary. For each readable module, `files.md` links to a private `systems.md` or `home-systems.md`. The corresponding JSON preserves the supporting evidence. A warm pass checks both input digests, the systems report and the rendered page before reusing them. Names stay local. The assistant receives counts in `files.systems` and `progress.suggestions`. These are hypotheses. No field has been verified and no target was accepted into a library by this command.
+
+Under `local.discovery`, `status.json` is replaced atomically and `events.jsonl` records ordered milestones. Each `(run, seq)` pair is one step. `updated` is the heartbeat and `progress_at` is the last step. The viewer warns after six seconds of silence during active work. Once a writer holds the lock it can recover an incomplete final event and close an abandoned run. An owner pause or stop wins over a retry. To reconnect without starting work, pass this folder to `sledgehammer-watch.exe`. Add `--once` for the terminal view.
+
 `sledgehammer-discover game` forwards to the adjacent `sledgehammer-autopilot game`. An [MCP host](AI-ASSISTANTS.md#start-with-a-game-folder) can begin the same workflow directly with `sledgehammer-mcp --game-dir <folder>`. The calling assistant supplies the reasoning. Sledgehammer makes no model request, launches no game, and grants no model approval rights in this mode.
 
 1. **Choose a target.** The inventory checks x64 PE headers and skips links and reparse points. Shared selection rules recognize Unreal shipping builds, Unity data folders and common helper programs. File size never breaks a tie. Use `--exe 'bin\Example.exe'` to select a compatible executable inside the installation explicitly. Folder mode accepts executables up to 512 MiB. The rest of the installation can be larger.

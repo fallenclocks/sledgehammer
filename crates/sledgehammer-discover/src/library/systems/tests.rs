@@ -62,6 +62,18 @@ fn found(known: &Known) -> Systems {
     find(known, &Vocabulary::new(), &Also::default(), "b")
 }
 
+#[test]
+fn blind_file_naming_uses_the_library_rules_without_promoting_a_field() {
+    let mut known = Known::new(vec![game()], None);
+    let expected = found(&known);
+    let result = FileClues::default().name(&mut known, &Vocabulary::new(), &[], "b");
+    assert_eq!(result, expected);
+    assert!(result
+        .systems
+        .iter()
+        .all(|s| { s.observed_values.is_empty() && s.trust != Trust::Proven }));
+}
+
 fn of<'a>(systems: &'a Systems, id: &str) -> &'a System {
     let found = systems.systems.iter().find(|s| s.id == id);
     found.unwrap_or_else(|| panic!("no {id} in {systems:#?}"))
@@ -194,16 +206,18 @@ fn a_framework_can_add_words() {
 }
 
 #[test]
-fn a_number_from_the_screen_proves_a_system() {
+fn screen_evidence_belongs_to_the_individual_value() {
     let known = Known::new(vec![game()], None);
-    let proven = ["player.gold".to_owned()];
+    let baseline = found(&known);
+    let proven = ["player.gold".to_owned(), "player.gold".to_owned()];
     let also = Also {
         proven: &proven,
         ..Also::default()
     };
     let systems = find(&known, &Vocabulary::new(), &also, "b");
-    assert_eq!(of(&systems, "money").trust, Trust::Proven);
-    assert_ne!(of(&systems, "quests").trust, Trust::Proven);
+    assert_eq!(of(&systems, "money").trust, of(&baseline, "money").trust);
+    assert_eq!(of(&systems, "money").observed_values, ["player.gold"]);
+    assert!(of(&systems, "quests").observed_values.is_empty());
 }
 
 #[test]
@@ -289,8 +303,15 @@ fn a_label_of_the_screen_becomes_a_value() {
         more.values[&id]
     );
     assert_eq!(more.values[&id].of, "player");
-    let id = adopt("world.renown", &list, &wanted, &mut more).unwrap();
-    assert_eq!(id, "world.renown");
+    assert!(adopt("world.renown", &list, &wanted, &mut more).is_err());
+    let mut both = wanted.clone();
+    both.things
+        .insert("clock".into(), wanted.things["player"].clone());
+    assert!(adopt("renown", &list, &both, &mut more).is_err());
+    assert_eq!(
+        adopt("player.renown", &list, &both, &mut more).unwrap(),
+        "player.renown"
+    );
     assert!(adopt("--", &list, &wanted, &mut more).is_err());
     assert!(adopt("gold", &list, &Wanted::default(), &mut more).is_err());
 }

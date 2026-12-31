@@ -606,6 +606,11 @@ impl Value {
         let mut numbers = Numbers::default();
         numbers.take_in(&self.shown, self.spots.clone());
         numbers.restarted = self.held;
+        numbers.uncertain = !self.wrong.is_empty()
+            || self.passed > 0
+            || self.fits_again
+            || self.places != 1
+            || !self.look_at.is_empty();
         numbers
     }
 }

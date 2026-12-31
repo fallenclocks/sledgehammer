@@ -104,6 +104,8 @@ pub struct Done {
     pub blank: u32,
     /// Pictures omitted because the preceding one still showed the same thing.
     pub duplicates: u32,
+    /// Status replacements skipped while a reader or the disk was busy.
+    pub missed_heartbeats: u32,
 }
 
 /// Capture visible game frames and marks without retaining a copy of game memory.
@@ -188,6 +190,7 @@ pub fn screens(options: &Options, name: &str, say: &dyn Fn(&str)) -> Result<Done
         unavailable: side.unavailable,
         blank: side.blank,
         duplicates: side.duplicates,
+        missed_heartbeats: side.missed_heartbeats,
     })
 }
 
@@ -253,7 +256,7 @@ pub fn record(
     keeper.most = most.map(|most| most / 5 * 4);
     if options.offload {
         keeper.offload_fixed(&options.folder).map_err(own)?;
-        say("read-only pages will be cached on the recording drive");
+        say("read-only pages will be cached on the recording drive, quiet pages compressed if RAM runs low");
     }
     let mut changes = Writer::create(&options.folder.join(files::CHANGES)).map_err(own)?;
     keep(&options.folder, &session)?;
@@ -329,6 +332,7 @@ pub fn record(
         unavailable: side.unavailable,
         blank: side.blank,
         duplicates: side.duplicates,
+        missed_heartbeats: side.missed_heartbeats,
     })
 }
 
@@ -338,10 +342,15 @@ struct Sweep {
     looks: u32,
     changes: u64,
     dropped: u64,
+    dropped_sweep: u64,
+    dropped_busy: u64,
+    dropped_quick: u64,
+    last_sweep_ms: u32,
     left_out: u64,
     low_memory: bool,
     ram_mib: u64,
     cache_mib: u64,
+    compressed_savings_mib: u64,
     trace_mib: u64,
     fallback: bool,
     disk_low: bool,
@@ -382,7 +391,15 @@ fn looks(
         let source: &RunningData = game;
         // Check during a sweep too. A level load can consume the remaining
         // headroom well before the next sweep starts.
-        let low = AtomicBool::new(free_memory().is_some_and(|bytes| bytes < SPARE / 2));
+        let free = free_memory();
+        if options.offload
+            && !keeper.compress_quiet
+            && free.is_some_and(|bytes| bytes < SPARE + (1 << 30))
+        {
+            keeper.compress_quiet = true;
+            say("RAM is getting low, compressing unchanged pages between sweeps");
+        }
+        let low = AtomicBool::new(free.is_some_and(|bytes| bytes < SPARE / 2));
         let checked = std::sync::atomic::AtomicU32::new(now());
         let stop = || {
             let ms = now();
@@ -420,6 +437,9 @@ fn looks(
             low.load(Ordering::Relaxed) || free_memory().is_some_and(|bytes| bytes < SPARE / 2);
         all.changes += look.changes;
         all.dropped += look.dropped;
+        all.dropped_sweep += look.dropped_sweep;
+        all.dropped_busy += look.dropped_busy;
+        all.dropped_quick += look.dropped_quick;
         session.looks = keeper.looks();
         session.ms = now();
         session.every_ms = session.ms / session.looks.max(1);
@@ -427,8 +447,9 @@ fn looks(
         session.dropped = all.dropped;
         session.left_out = session.left_out.max(look.left_out);
         let (resident, cached) = keeper.payload_bytes();
-        let disk_low =
-            fs4::available_space(folder).is_ok_and(|free| free < resident + cached + (1 << 30));
+        let savings = keeper.compressed_savings();
+        let disk_low = fs4::available_space(folder)
+            .is_ok_and(|free| free < keeper.checkpoint_space() + (1 << 30));
         if session.looks == 1 && keeper.offload_fallback() {
             say("disk cache unavailable, keeping remaining pages in RAM");
         }
@@ -437,10 +458,15 @@ fn looks(
                 looks: session.looks,
                 changes: session.changes,
                 dropped: session.dropped,
+                dropped_sweep: all.dropped_sweep,
+                dropped_busy: all.dropped_busy,
+                dropped_quick: all.dropped_quick,
+                last_sweep_ms: u32::try_from(begin.elapsed().as_millis()).unwrap_or(u32::MAX),
                 left_out: session.left_out,
                 low_memory: *pressure,
                 ram_mib: resident >> 20,
                 cache_mib: cached >> 20,
+                compressed_savings_mib: savings >> 20,
                 trace_mib: changes.bytes >> 20,
                 fallback: keeper.offload_fallback(),
                 disk_low,
@@ -453,19 +479,23 @@ fn looks(
             told = Instant::now();
             say(&format!(
                 "{} min: {} MB of the game, a look takes {:.1} s, {} MB of it {} times in \
-                 between, {} changes kept ({} MB)",
+                 between, {} changes kept ({} MB), omitted {} sweep / {} busy / {} quick",
                 session.ms / 60_000,
                 look.bytes >> 20,
                 take.as_secs_f32(),
                 look.quick.0 / 256,
                 look.quick.1,
                 all.changes,
-                changes.bytes >> 20
+                changes.bytes >> 20,
+                all.dropped_sweep,
+                all.dropped_busy,
+                all.dropped_quick
             ));
             say(&format!(
-                "page data: {} MiB in RAM, {} MiB on the recording drive",
+                "page data: {} MiB in RAM, {} MiB on the recording drive, {} MiB saved by compression",
                 resident >> 20,
-                cached >> 20
+                cached >> 20,
+                savings >> 20
             ));
             if disk_low {
                 say("low free space for the next checkpoint, consider ending the recording");
@@ -516,10 +546,8 @@ fn looks(
 
 fn save(keeper: &Keeper, folder: &Path) -> Result<(), String> {
     let to = folder.join(files::MEMORY);
-    let part = folder.join("memory.part");
     keeper
-        .save(&part)
-        .and_then(|()| std::fs::rename(&part, &to))
+        .checkpoint(&to)
         .map_err(|e| format!("{}: {e}", to.display()))
 }
 
@@ -551,6 +579,7 @@ struct Side {
     key_marks: u32,
     last_key_ms: u32,
     next_update: Instant,
+    missed_heartbeats: u32,
     picture_state: &'static str,
     rdr2: bool,
     trouble: Vec<String>,
@@ -623,6 +652,7 @@ impl Side {
             key_marks: 0,
             last_key_ms: 0,
             next_update: started,
+            missed_heartbeats: 0,
             picture_state: "waiting",
             rdr2: Path::new(&session.exe)
                 .file_name()
@@ -715,10 +745,17 @@ impl Side {
             "voice_requested": options.voice,
             "mic": mic,
             "warnings": self.trouble.len(),
+            "missed_heartbeats": self.missed_heartbeats,
         });
         let temp = self.folder.join("live.part");
-        let _ = std::fs::write(&temp, update.to_string())
-            .and_then(|()| std::fs::rename(&temp, self.folder.join("live.json")));
+        if std::fs::write(&temp, update.to_string())
+            .and_then(|()| std::fs::rename(&temp, self.folder.join("live.json")))
+            .is_err()
+        {
+            // Never block capture waiting for a display. The next successful
+            // update and the final capture report expose the missed count.
+            self.missed_heartbeats = self.missed_heartbeats.saturating_add(1);
+        }
     }
 
     /// Looks at everything once. Says whether the recording shall end.

@@ -142,7 +142,40 @@ int sh_open(int w, int h) {
     return SetTimer(window, 1, 1000, NULL) != 0;
 }
 
+// Exercise the same 1 Hz parser, advice and painting in the recorder soak.
+// No window, screen capture, input hooks, or desktop compositor are involved.
+int sh_offscreen(int w, int h) {
+    width = w;
+    height = h;
+    dpi = 96;
+    canvas = CreateCompatibleDC(NULL);
+    if (!canvas) return 0;
+    BITMAPINFO info = {0};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void *pixels;
+    bitmap = CreateDIBSection(canvas, &info, DIB_RGB_COLORS, &pixels, NULL, 0);
+    if (!bitmap) { DeleteDC(canvas); return 0; }
+    original = SelectObject(canvas, bitmap);
+    SetBkMode(canvas, TRANSPARENT);
+    return 1;
+}
+
+void sh_finish(void) {
+    free_fonts();
+    if (logo) DestroyIcon(logo);
+    if (small_icon) DestroyIcon(small_icon);
+    if (large_icon) DestroyIcon(large_icon);
+    SelectObject(canvas, original);
+    DeleteObject(bitmap);
+    DeleteDC(canvas);
+}
+
 int sh_next(void) {
+    if (!window) { Sleep(1000); return 1; }
     MSG msg;
     while (GetMessage(&msg, NULL, 0, 0) > 0) {
         if (msg.message == WM_APP) return 2;
@@ -151,13 +184,7 @@ int sh_next(void) {
         TranslateMessage(&msg);
         DispatchMessage(&msg);
     }
-    free_fonts();
-    if (logo) DestroyIcon(logo);
-    if (small_icon) DestroyIcon(small_icon);
-    if (large_icon) DestroyIcon(large_icon);
-    SelectObject(canvas, original);
-    DeleteObject(bitmap);
-    DeleteDC(canvas);
+    sh_finish();
     return 0;
 }
 
@@ -208,6 +235,7 @@ void sh_text(int x, int y, int w, int h, int size, int weight, uint32_t color, i
 }
 
 void sh_present(int idle) {
+    if (!window) { GdiFlush(); return; }
     if (idle) KillTimer(window, 1);
     if (!IsWindowVisible(window)) ShowWindow(window, SW_SHOWNOACTIVATE);
     InvalidateRect(window, NULL, FALSE);

@@ -1,5 +1,5 @@
 # Local observer. Input is one JSON array of base64 images. Preserve frame order.
-param([switch]$Story, [switch]$StreamInput, [switch]$Timeline)
+param([switch]$Story, [switch]$StreamInput, [switch]$Timeline, [switch]$Identify)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
@@ -107,6 +107,10 @@ foreach ($image in $images) {
 }
 }
 if ($StreamInput) {
+    if ($Identify) {
+        # A language or OS update must invalidate the cached recognition results.
+        [Console]::Out.WriteLine("ocr/1 $($engine.RecognizerLanguage.LanguageTag) $([Environment]::OSVersion.Version)")
+    }
     while ($null -ne ($encoded = [Console]::In.ReadLine())) {
         Read-Images @($encoded) | ForEach-Object { [Console]::Out.WriteLine($_) }
         [Console]::Out.Flush()

@@ -23,12 +23,14 @@ use crate::living::names::ValueType;
 
 mod accept;
 mod behaviour;
+mod file;
 mod page;
 #[cfg(test)]
 mod tests;
 pub mod vocabulary;
 
 pub use accept::{accept, adopt, merge, worth, Accepted};
+pub use file::FileClues;
 pub use page::{page, summary};
 use vocabulary::{singular, Hit, Part, Vocabulary};
 
@@ -49,7 +51,7 @@ const TEXTS: usize = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Trust {
-    /// The running game had numbers of it that its screen showed.
+    /// Legacy report only. New reports keep field evidence separate.
     Proven,
     /// Several of the game's own names say so.
     Sure,
@@ -135,6 +137,10 @@ pub struct System {
     pub about: String,
     /// How far to trust it.
     pub trust: Trust,
+    /// Individually checked roles whose names suggest this system. This is
+    /// evidence about those exact roles only, independent of system confidence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_values: Vec<String>,
     /// Where the name comes from.
     pub from: Road,
     /// Its classes and kinds, the most telling ones first.
@@ -188,8 +194,8 @@ impl System {
         if !self.has_places() {
             open.push("the place of no value of it is known");
         }
-        if self.trust != Trust::Proven {
-            open.push("no number of it was compared with the game's screen");
+        if self.observed_values.is_empty() {
+            open.push("no individual value has a confirmed screen match");
         }
         open
     }
@@ -298,16 +304,22 @@ pub fn find(known: &Known, list: &Vocabulary, also: &Also<'_>, build: &str) -> S
             all[i].things.push((trust, thing));
         }
     }
-    let proven: HashSet<usize> = (also.proven.iter())
-        .flat_map(|id| list.hits(&words_of(id)))
-        .filter(|h| h.strong)
-        .map(|h| h.system)
-        .collect();
+    let mut observed: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    for id in also.proven {
+        for hit in list.hits(&words_of(id)).iter().filter(|hit| hit.strong) {
+            observed.entry(hit.system).or_default().insert(id.clone());
+        }
+    }
 
     let mut systems = Vec::new();
     let mut nothing = Vec::new();
     for (i, evidence) in all.iter().enumerate() {
-        match system(&list.systems[i], evidence, &classes, proven.contains(&i)) {
+        let values = observed
+            .remove(&i)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        match system(&list.systems[i], evidence, &classes, values) {
             Some(system) => systems.push(system),
             None => nothing.push(list.systems[i].id.clone()),
         }
@@ -457,7 +469,7 @@ fn system(
     known: &vocabulary::Usual,
     evidence: &Evidence,
     classes: &[Class<'_>],
-    proven: bool,
+    observed_values: Vec<String>,
 ) -> Option<System> {
     let part = |c: &usize| classes[*c].part;
     let strong: Vec<usize> = (evidence.classes.iter())
@@ -500,10 +512,11 @@ fn system(
         (None, Some(_)) => Road::Behaviour,
         _ => Road::Names,
     };
-    let trust = match proven {
-        true => Trust::Proven,
-        false => by_names.into_iter().chain(by_behaviour).min()?,
-    };
+    let trust = by_names
+        .into_iter()
+        .chain(by_behaviour)
+        .min()
+        .or_else(|| (!observed_values.is_empty()).then_some(Trust::Hint))?;
 
     let mut things: Vec<(i32, Thing)> = (evidence.classes.iter())
         .filter(|(c, _)| part(c) != Part::Machinery)
@@ -536,6 +549,7 @@ fn system(
         name: known.name.clone(),
         about: known.about.clone(),
         trust,
+        observed_values,
         from,
         all_things: things.len(),
         things: things.into_iter().take(TOLD).map(|t| t.1).collect(),
@@ -712,6 +726,7 @@ fn own_words(
                 about: String::new(),
                 trust,
                 from: Road::OwnWord,
+                observed_values: Vec::new(),
                 all_things: own.len(),
                 things: own.iter().take(TOLD).map(|c| thing(c)).collect(),
                 all_values: own.iter().map(|c| c.fields.len()).sum(),

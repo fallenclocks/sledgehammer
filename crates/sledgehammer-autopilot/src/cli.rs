@@ -36,7 +36,8 @@ pub use crate::report::REPORT_SCHEMA;
 pub const USAGE: &str = "usage: sledgehammer-autopilot <command> [options]
 
 commands:
-  game    <dir> [--exe <relative-or-inside-root>] [--workspace <base>] [--candidate-offset <N>] [--question <goal-id-or-question>] [--local-context] [--enable-live] [--selftest <dir>] [--directions <file>] [--json]
+  game    <dir> [--exe <relative-or-inside-root>] [--workspace <base>] [--candidate-offset <N>] [--question <goal-id-or-question>] [--watch] [--local-context] [--enable-live] [--selftest <dir>] [--directions <file>] [--json]
+          --watch opens the optional local monitor. Offline progress also goes to stderr.
           prepare a private offline goals project and print next steps (with --enable-live, also generate profile.psd1, bootstrap directions.json, and live mission.toml)
           default .sledgehammer-local/games under the current directory
           when inside the install, set --workspace to a folder outside it
@@ -141,6 +142,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
 #[derive(Debug, Default)]
 struct Opts {
     workspace: Option<PathBuf>,
+    watch: bool,
     candidate_offset: Option<usize>,
     question: Option<String>,
     mission: Option<PathBuf>,
@@ -201,6 +203,7 @@ fn parse(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
                 )
             }
             "--workspace" => o.workspace = Some(value()?.into()),
+            "--watch" => o.watch = true,
             "--exe" => o.exe = Some(value()?),
             "--project" => o.project = Some(value()?),
             "--framework" => o.framework = Some(value()?),
@@ -259,7 +262,7 @@ fn print(value: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn game_program(name: &str, diagnostics: &mut Vec<String>) -> Option<String> {
+pub(crate) fn game_program(name: &str, diagnostics: &mut Vec<String>) -> Option<String> {
     let filename = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let path = tools_dir().ok().and_then(|dir| {
         let sibling = dir.join(&filename);
@@ -297,7 +300,7 @@ fn game(args: &[String]) -> Result<i32, String> {
         }
         if !matches!(
             flag.as_str(),
-            "--json" | "--local-context" | "--enable-live"
+            "--json" | "--local-context" | "--enable-live" | "--watch"
         ) && items
             .next()
             .is_none_or(|v| v.is_empty() || v.starts_with("--"))
@@ -310,6 +313,7 @@ fn game(args: &[String]) -> Result<i32, String> {
         &[
             "--exe",
             "--workspace",
+            "--watch",
             "--json",
             "--local-context",
             "--enable-live",
@@ -328,11 +332,14 @@ fn game(args: &[String]) -> Result<i32, String> {
             return Err("--question and --candidate-offset cannot go together".into());
         }
     }
-    let prep = crate::game::prepare_page(
+    let feedback = crate::game::Feedback::terminal(opts.watch);
+    let prep = crate::game::prepare_with_feedback(
         Path::new(root),
         opts.exe.as_deref().map(Path::new),
         opts.workspace.as_deref(),
         opts.candidate_offset,
+        None,
+        &feedback,
     )?;
     let mut output = prep.summary;
     let mut diagnostics = Vec::new();
@@ -503,7 +510,11 @@ fn game(args: &[String]) -> Result<i32, String> {
         #[serde(flatten)]
         fields: Value,
     }
-    let code = if output["status"] == "ready" { 0 } else { 2 };
+    let code = if output["status"] == "ready" || output["attached"] == true {
+        0
+    } else {
+        2
+    };
     output
         .as_object_mut()
         .ok_or("expected a game response")?

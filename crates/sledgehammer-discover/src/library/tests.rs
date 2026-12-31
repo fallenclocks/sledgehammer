@@ -415,6 +415,30 @@ fn what_does_not_hold_is_said() {
 }
 
 #[test]
+fn field_proof_requires_a_real_change_and_a_valid_restart() {
+    use super::ids::Proof;
+    for readings in [
+        &["7"][..],
+        &["7", "7.00", "007"],
+        &["7", "11:02"],
+        &["7", "8", "bad"],
+    ] {
+        let proof = Proof {
+            on_screen: readings.iter().map(|v| String::from(*v)).collect(),
+            ..Proof::default()
+        };
+        assert_ne!(proof.trust(), Trust::Proven);
+    }
+    let mut proof = Proof {
+        on_screen: vec!["7".into(), "8".into()],
+        ..Proof::default()
+    };
+    assert_eq!(proof.trust(), Trust::Proven);
+    proof.restart = Some(false);
+    assert_eq!(proof.trust(), Trust::Lead);
+}
+
+#[test]
 fn equal_readings_do_not_make_two_different_fields_one() {
     let known = known(None);
     let mut numbers: Numbers = serde_json::from_value(json!({

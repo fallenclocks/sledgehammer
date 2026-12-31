@@ -8,6 +8,10 @@ use sledgehammer_discover::play::{
     Session, PLAY_SCHEMA,
 };
 use sledgehammer_emu::frozen::Region;
+use sledgehammer_scan::testing::section_rva;
+
+#[path = "support/shop.rs"]
+mod shop;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,11 +19,23 @@ struct Run {
     build: String,
     start: u64,
     rows: Vec<Vec<u32>>,
+    #[serde(default)]
+    installed: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::args_os().nth(1).ok_or("missing new directory")?;
     let dir = std::path::Path::new(&dir);
+    if std::env::args_os().nth(2).is_some_and(|s| s == "--install") {
+        // A closed, inert test image. Use the real digest and data layout in
+        // both the library and consumer tests.
+        let version: u8 = std::env::args().nth(3).ok_or("version")?.parse()?;
+        let image = shop::image(version);
+        fs::create_dir(dir)?;
+        fs::write(dir.join("WalletFixture.exe"), image)?;
+        println!("{}", section_rva(1));
+        return Ok(());
+    }
     let run: Run = serde_json::from_reader(io::stdin().lock())?;
     let n = run.rows.first().ok_or("empty recording")?.len();
     if !(1..=1024).contains(&n)
@@ -35,7 +51,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         schema: PLAY_SCHEMA.into(),
         build: run.build,
         start: run.start,
-        base,
+        base: if run.installed {
+            base - u64::from(section_rva(1))
+        } else {
+            base
+        },
         every_ms: 1000,
         looks: run.rows.len() as u32,
         ms: run.rows.len() as u32 * 1000,
@@ -78,7 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     log::save(
         &dir.join(files::MEMORY),
         &[region],
-        &[(base, base + CHUNK as u64)],
+        &[(session.base, base + CHUNK as u64)],
         &[Piece {
             at: base,
             pages: u16::MAX,

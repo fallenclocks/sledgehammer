@@ -1,15 +1,12 @@
 //! The part of `library` that names the systems of a game.
 
-use std::collections::BTreeSet;
-
-use sledgehammer_discover::frozen_types::ValuesSeen;
+use sledgehammer_discover::library::ids::{Made, Trust as FieldTrust};
 use sledgehammer_discover::library::join::Known;
 use sledgehammer_discover::library::systems::vocabulary::{Usual, Vocabulary};
 use sledgehammer_discover::library::systems::{
-    accept, adopt, find, merge, page, worth, Also, System, Systems,
+    accept, adopt, merge, page, worth, FileClues, System, Systems,
 };
-use sledgehammer_discover::library::{words_of, Answers, Wanted, WANTED_SCHEMA};
-use sledgehammer_index::{type_list, type_names};
+use sledgehammer_discover::library::{Answers, Wanted, WANTED_SCHEMA};
 use sledgehammer_scan::PeImage;
 
 use super::{read_json, write_json, write_text, Request, Work};
@@ -21,20 +18,6 @@ const MORE: &str = "more.json";
 const FROM_FILE: &str = "class-names.json";
 /// The step that reads it.
 const STEP: &str = "class-names";
-/// Longest text of the program that can be a name.
-const LONGEST: usize = 40;
-/// Most words of such a text.
-const WORDS: usize = 4;
-/// Texts that are kept.
-const TEXTS: usize = 20_000;
-
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FromFile {
-    classes: Vec<String>,
-    choices: Vec<ValuesSeen>,
-    texts: Vec<String>,
-}
 
 fn vocabulary(wanted: &Wanted) -> Vocabulary {
     let own: Vec<Usual> = (wanted.systems.iter())
@@ -50,53 +33,15 @@ fn vocabulary(wanted: &Wanted) -> Vocabulary {
     Vocabulary::with(&own)
 }
 
-/// Texts in the program's data that look like a name and speak of a system.
-fn texts(image: &PeImage<'_>, list: &Vocabulary) -> Vec<String> {
-    let mut out = BTreeSet::new();
-    for (_, bytes) in image.data_sections() {
-        for text in bytes.split(|&b| b == 0) {
-            let name = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b' ' | b':' | b'.');
-            if !(4..=LONGEST).contains(&text.len()) || !text.iter().all(name) {
-                continue;
-            }
-            let text = String::from_utf8_lossy(text);
-            let words = words_of(&text);
-            if words.len() <= WORDS && list.hits(&words).iter().any(|h| h.strong) {
-                out.insert(text.into_owned());
-            }
-            if out.len() >= TEXTS {
-                return out.into_iter().collect();
-            }
-        }
-    }
-    out.into_iter().collect()
-}
-
 /// Reads the names of classes from the program file. Most games keep some.
 pub(super) fn from_file(work: &mut Work, image: &PeImage<'_>) -> Result<(), String> {
     if work.state.is_over(STEP) {
         return Ok(());
     }
     work.step(STEP, |work| {
-        let lists = type_list::read(image, &|_| {}).values;
-        let found = type_names::read(image, &lists, &|_| {});
-        let own = found.types.into_iter().map(|t| t.name);
-        let listed = found
-            .registered
-            .into_iter()
-            .map(|t| t.type_name.unwrap_or(t.name));
-        let classes: BTreeSet<String> = own.chain(listed).collect();
-        let choices = found.choices.into_iter().map(|c| ValuesSeen {
-            name: c.name,
-            ..ValuesSeen::default()
-        });
-        let file = FromFile {
-            classes: classes.into_iter().collect(),
-            choices: choices.filter(|c| c.name.is_some()).collect(),
-            texts: texts(image, &Vocabulary::new()),
-        };
+        let file = FileClues::from_image(image);
         write_json(&work.file(FROM_FILE), &file)?;
-        let (classes, texts) = (file.classes.len(), file.texts.len());
+        let (classes, texts) = file.counts();
         let note = format!("{classes} names of classes, {texts} texts that speak of a system");
         Ok((classes + texts > 0, note))
     })
@@ -149,28 +94,29 @@ fn keep(work: &Work, more: &Wanted) -> Result<(), String> {
 }
 
 /// Finds the systems and writes them down.
-pub(super) fn name(work: &Work, wanted: &Wanted, known: &mut Known) -> Result<Systems, String> {
+pub(super) fn name(
+    work: &Work,
+    wanted: &Wanted,
+    known: &mut Known,
+    made: &Made,
+) -> Result<Systems, String> {
     let file = work.file(FROM_FILE);
-    let file: FromFile = match file.exists() {
+    let file: FileClues = match file.exists() {
         true => read_json(&file)?,
-        false => FromFile::default(),
+        false => FileClues::default(),
     };
-    known.class_names = file.classes;
-    known.choices.extend(file.choices);
-    let numbers = work
-        .state
-        .numbers
-        .iter()
-        .filter(|(_, n)| n.best().is_some());
-    let proven: Vec<String> = (numbers.map(|(id, _)| id))
-        .chain(work.state.on_screen.keys())
+    // Only actual value IDs, never helper paths or free text read from a screen.
+    let proven: Vec<String> = wanted
+        .values
+        .keys()
+        .filter(|id| {
+            made.proofs
+                .get(*id)
+                .is_some_and(|proof| proof.trust() == FieldTrust::Proven)
+        })
         .cloned()
         .collect();
-    let also = Also {
-        texts: &file.texts,
-        proven: &proven,
-    };
-    let systems = find(known, &vocabulary(wanted), &also, &work.state.build);
+    let systems = file.name(known, &vocabulary(wanted), &proven, &work.state.build);
     write_json(&work.file("systems.json"), &systems)?;
     write_text(&work.file("systems.md"), &page(&systems))?;
     Ok(systems)
@@ -189,7 +135,8 @@ pub(super) fn take(
     let mut wanted = wanted(work, own)?;
     let mut more = more(work, own)?;
     let mut answers: Answers = read_json(&work.file("answers.json"))?;
-    let found = name(work, own, known)?;
+    // At selection time the answers have not been checked or assembled yet.
+    let found = name(work, own, known, &Made::default())?;
     let all = request.accept.iter().any(|a| a == "all");
     let asked: Vec<&System> = match all {
         true => found.systems.iter().filter(|s| worth(s)).collect(),

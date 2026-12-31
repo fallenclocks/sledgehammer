@@ -3,7 +3,7 @@ Package {
     entry: "monitor.main"
     toolchain: "0.0.23"
     ffi: Ffi {
-        symbols: ["sh_open", "sh_next", "sh_rect", "sh_text", "sh_logo", "sh_action", "sh_present"]
+        symbols: ["sh_open", "sh_offscreen", "sh_finish", "sh_next", "sh_rect", "sh_text", "sh_logo", "sh_action", "sh_present"]
         windows: Link {
             c_sources: ["win32.c"]
             libs: ["user32", "gdi32", "dwmapi"]

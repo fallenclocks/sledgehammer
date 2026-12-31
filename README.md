@@ -40,7 +40,19 @@ Then point it at a game you own. This reads the files, starts nothing and lists 
 cargo run --release -p sledgehammer-discover -- first-look "D:\Games\Example"
 ```
 
-To let your AI model do the digging, [connect it over MCP](docs/AI-ASSISTANTS.md#start-with-a-game-folder) and ask “How does this game save progress?”
+For a resumable offline investigation, build the folder tools once and give them the installation directory. The optional [Blood monitor](docs/PASSIVE.md#build-once) shows progress on a second screen. If it is missing, the terminal still works.
+
+```powershell
+cargo build --locked --release -p sledgehammer-discover -p sledgehammer-autopilot -p sledgehammer-mcp
+$run = .\target\release\sledgehammer-discover.exe game 'D:\Games\Example' --watch --json | ConvertFrom-Json
+$run.status
+$run.next_action
+if ($run.status -eq 'ready') {
+    Get-Content (Join-Path $run.local.discovery 'files.md')
+}
+```
+
+The [folder pass](docs/AUTOPILOT.md#start-with-a-game-folder) starts without a manifest, a running game or an AI account. It looks for systems such as money, health and relationships using names in the files. The private `files.md` links to suggestions and their evidence. To let your AI model investigate, [connect it over MCP](docs/AI-ASSISTANTS.md#start-with-a-game-folder) and ask “How does this game save progress?” See [the rehearsal guide](docs/DISCOVERY-REHEARSAL.md) for what the results establish.
 
 ## Ask a game a question
 
@@ -48,7 +60,7 @@ To let your AI model do the digging, [connect it over MCP](docs/AI-ASSISTANTS.md
 | --- | --- | --- |
 | Where do I even start with this game? | [`first-look`](docs/FIRST-LOOK.md) | No |
 | How much can I learn before playing, or while I play normally? | [Passive discovery](docs/PASSIVE.md) | Files first, then an optional single snapshot or background recording |
-| What can my framework's address library get out of this game? | [`library`](docs/LIBRARY.md) | Yes, with a save loaded |
+| What can my framework's address library get out of this game? | [`library`](docs/LIBRARY.md) | Offline with `--offline`, or with a save loaded for live observations |
 | What does the game call its own data? | [`types`](docs/GAME-TYPES.md), [`type-names`](docs/TYPE-NAMES.md) | No, or a copy of it |
 | What does it call its data when its code is scrambled? | [`types --data-only`](docs/GAME-TYPES.md#from-the-games-data-alone) | Yes, at the main menu |
 | What is this function called? | [`self-names`](docs/SELF-NAMES.md) | No |

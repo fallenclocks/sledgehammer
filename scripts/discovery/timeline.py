@@ -8,11 +8,15 @@ import re
 import subprocess
 from urllib.parse import quote
 
-from bridge import frames, powershell, read, write
+from bridge import fingerprint, frames, powershell, read, write
+from review_cache import Frames, digest
+from roles import unit_of
 
 AMOUNT = r"(?:\d{1,3}(?:,\d{3}){1,3}|\d{1,10})(?:\.\d{1,2})?"
-LABEL = re.compile(rf"([a-zA-Z]{{2,24}}(?: [a-zA-Z]{{2,16}})?)(?:\s*:\s*|\s+|(?=[$€£]))"
-                   rf"[$€£]?\s*({AMOUNT})(%)?", re.ASCII)
+# Preserve short localized labels verbatim in observations. Matching a requested
+# English role still needs explicit evidence. Never guess the decimal separator.
+LABEL = re.compile(rf"([^\W\d_]{{2,24}}(?: [^\W\d_]{{2,16}})?)(?:\s*:\s*|\s+|(?=[$€£]))"
+                   rf"[$€£]?\s*((?a:{AMOUNT}))(%)?")
 MONEY = re.compile(rf"[$€£]\s*({AMOUNT})", re.ASCII)
 CLOCK = re.compile(r"([01]?\d|2[0-3]):([0-5]\d)(?:\s*([ap])\.?m\.?)?", re.I | re.ASCII)
 PAIR = re.compile(r"(?:(\w{2,18})\s+)?([0-9]{1,5})\s*/\s*([0-9]{1,5})", re.ASCII)
@@ -69,7 +73,25 @@ def readings(row, context):
     return {}
 
 
-def interpret(passes):
+def disagreement(key, copies, same_scene):
+    """First reason a proposed label cannot become a note. Each label counts once."""
+    if not same_scene:
+        return "different_scenes"
+    if len(copies) > 2 or len(copies) == 2 and copies[0][0] == copies[1][0]:
+        return "duplicate_label"
+    if len(copies) != 2:
+        return "one_scale_only"
+    (_, value, left), (_, second, right) = copies
+    if value != second:
+        return "different_values"
+    if unit_of(key, left["text"]) != unit_of(key, right["text"]):
+        return "different_units"
+    if any(abs(left[axis] - right[axis]) > 50 for axis in ("x", "y")):
+        return "different_positions"
+    return None
+
+
+def interpret(passes, details=None, issues=None):
     """Require the same label and value in both scales, and no duplicate on either."""
     if len(passes) != 2:
         raise ValueError("expected two OCR scales")
@@ -79,9 +101,19 @@ def interpret(passes):
     for i, rows in enumerate(passes):
         for row in rows:
             for key, value in readings(row, context).items():
-                seen[key].append((i, value))
-    agreed = {k: v[0][1] for k, v in seen.items()
-              if scenes[0] == scenes[1] and len(v) == 2 and v[0][0] != v[1][0] and v[0][1] == v[1][1]}
+                seen[key].append((i, value, row))
+    agreed = {}
+    for key, copies in seen.items():
+        reason = disagreement(key, copies, scenes[0] == scenes[1])
+        if reason is None:
+            agreed[key] = copies[0][1]
+        elif issues is not None:
+            issues[key] = reason
+    if details is not None:
+        for key, instances in seen.items():
+            # Keep both scales for audit. The pair is one observation.
+            details[key] = [dict(scale=i, x=row["x"], y=row["y"], raw=row["text"][:160],
+                                 value=value) for i, value, row in instances]
     return context, agreed, sorted(seen.keys() - agreed.keys())
 
 
@@ -99,31 +131,45 @@ def phrases(passes):
     return {key: text for key, text in first.items() if key in second}
 
 
-def scan(pictures):
+def scan(pictures, *, cache_folder=None, stats=None, hashes=None):
     # Keep only one image in flight. OCR starts once and returns text, never image data.
-    with subprocess.Popen([*powershell("ocr.ps1"), "-Timeline", "-StreamInput"],
+    with subprocess.Popen([*powershell("ocr.ps1"), "-Timeline", "-StreamInput", "-Identify"],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc, \
             ThreadPoolExecutor(max_workers=1) as io:
-        def recognize(data):
+        def exchange(data):
             proc.stdin.write(base64.b64encode(data) + b"\n")
             proc.stdin.flush()
             return proc.stdout.readline()
 
+        def receive(operation, *args):
+            try:
+                return io.submit(operation, *args).result(timeout=120)
+            except FutureTimeout as exc:
+                proc.kill()
+                raise RuntimeError("OCR timed out") from exc
+
+        def recognize(data):
+            reply = receive(exchange, data)
+            if not reply:
+                raise RuntimeError("OCR stopped before completing the recording")
+            return json.loads(base64.b64decode(reply, validate=False))
+
+        engine = receive(proc.stdout.readline).decode("ascii").strip()
+        if not engine.startswith("ocr/1 "):
+            raise RuntimeError("Could not identify the Windows OCR engine. Check the installed OCR language.")
+        cache = Frames(cache_folder, engine) if cache_folder else None
         for t, path in pictures:
             if not path.is_file() or path.stat().st_size > 8 << 20:
                 raise ValueError("invalid or oversized image")
             data = path.read_bytes()
             if not data.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")):
                 raise ValueError("invalid image header")
-            try:
-                reply = io.submit(recognize, data).result(timeout=120)
-            except FutureTimeout as exc:
-                proc.kill()
-                raise RuntimeError(f"OCR timed out at {t} ms") from exc
-            if not reply:
-                raise RuntimeError("OCR stopped before completing the recording")
-            yield t, path, json.loads(base64.b64decode(reply, validate=False))
+            if hashes is not None:
+                hashes[t] = digest(data)
+            yield t, path, cache.read(t, data, recognize) if cache else recognize(data)
+        if cache and stats is not None:
+            stats.update(reused_frames=cache.hits, recognized_frames=cache.misses)
         proc.stdin.close()
         try:
             if proc.wait(timeout=10) != 0:
@@ -148,11 +194,20 @@ input,select{font:inherit;color:inherit;background:#142a36;padding:8px;border:1p
 </style><small>SLEDGEHAMMER &nbsp; / &nbsp; PRIVATE RECORDING</small><h1>Play review</h1>""", file=f)
         print(f"<p>{totals['frames']} screenshots · {totals['highlights']} highlights · "
               f"{totals['notes']} numeric observations · {totals['uncertain']} uncertain readings</p>", file=f)
+        if ocr := totals.get("ocr"):
+            print(f"<p>OCR found no text in {int(ocr['no_text'])} of {int(totals['frames'])} saved pictures. "
+                  f"Both scales saw digits in {int(ocr['digits_on_both'])} of {int(totals['frames'])}.</p>", file=f)
+            if ocr["withheld"]:
+                counts = ", ".join(f"{int(n)} {key.replace('_', ' ')}" for key, n in sorted(ocr["withheld"].items()))
+                print(f"<p>Withheld readings include {escape(counts)}.</p>", file=f)
         if "capture" in totals:
             capture = totals["capture"]
             print(f"<p>Skipped {capture['duplicates']} duplicate and {capture['blank']} blank frames. "
                   f"The game window was unavailable on {capture['unavailable']} attempts. "
                   f"{capture['marks']} moments were marked.</p>", file=f)
+            if capture.get("missed_heartbeats"):
+                print(f"<p>Missed monitor updates · {int(capture['missed_heartbeats'])}. "
+                      "Picture and memory losses are counted separately.</p>", file=f)
             for message in capture["trouble"]:
                 print(f"<p>{escape(message)}</p>", file=f)
         if analysis:
@@ -187,7 +242,8 @@ input,select{font:inherit;color:inherit;background:#142a36;padding:8px;border:1p
             file = quote("../" + r["file"], safe="/")
             values = ", ".join(f"{k} " + (f"{r['previous'][k]} → " if k in r["previous"] else "") + v
                                for k, v in r["values"].items())
-            check = " · ".join(r["uncertain"])
+            issues = r.get("ocr", {}).get("withheld", {})
+            check = " · ".join(f"{k} ({issues[k].replace('_', ' ')})" if k in issues else k for k in r["uncertain"])
             check = f'<p>Check reading for {escape(check)}</p>' if check else ""
             tags = escape("|".join(r["reasons"]))
             lines = list(dict.fromkeys(r["new_text"] + r["text"][:6]))
@@ -222,7 +278,12 @@ def events(pictures, scanner):
     last_scene = None
     last_feature = -30000
     for t, path, passes in scanner(pictures):
-        context, values, uncertain = interpret(passes)
+        details = {}
+        issues = {}
+        context, values, uncertain = interpret(passes, details, issues)
+        ocr = dict(no_text=not any(passes),
+                   digits_on_both=all(any(re.search(r"[0-9]", r["text"]) for r in rows) for rows in passes),
+                   withheld=issues)
         reasons = []
         previous = {}
         recent_text = {k: when for k, when in recent_text.items() if t - when < 30000}
@@ -250,7 +311,7 @@ def events(pictures, scanner):
         if reasons:
             last_feature = t
         yield path, dict(t_ms=t, scene=context, values=values, previous=previous, uncertain=uncertain,
-                         new_text=new_text,
+                         new_text=new_text, observations=details, ocr=ocr,
                          reasons=list(dict.fromkeys(reasons)), text=[r["text"][:160] for r in passes[0][:12]])
 
 
@@ -260,7 +321,33 @@ def entries(path):
             yield json.loads(line)
 
 
-def review(folder, output, scanner=scan):
+class ReadingCoverage:
+    """Count why a frame or label was unavailable without retaining any text."""
+    def __init__(self):
+        self.measured = self.no_text = self.digits = 0
+        self.withheld = Counter()
+
+    def add(self, row):
+        if "ocr" not in row:
+            return  # Earlier reviews did not record OCR coverage.
+        ocr = row["ocr"]
+        if (set(ocr["withheld"]) != set(row["uncertain"])
+                or any(type(ocr[k]) is not bool for k in ("no_text", "digits_on_both"))
+                or any(reason not in {"different_scenes", "duplicate_label", "one_scale_only", "different_values",
+                                      "different_units", "different_positions"} for reason in ocr["withheld"].values())):
+            raise ValueError("inconsistent_ocr")
+        self.measured += 1
+        self.no_text += ocr["no_text"]
+        self.digits += ocr["digits_on_both"]
+        self.withheld.update(ocr["withheld"].values())
+
+    def summary(self, frames):
+        if self.measured != frames:
+            return None
+        return dict(no_text=self.no_text, digits_on_both=self.digits, withheld=dict(self.withheld))
+
+
+def review(folder, output, scanner=None):
     folder = folder.resolve()
     session = read(folder / "session.json")
     screens = session["schema"] == "sledgehammer.screens/1"
@@ -271,23 +358,36 @@ def review(folder, output, scanner=scan):
         raise ValueError("review must be a new directory inside the recording")
     pictures = sorted(frames(folder, session))
     output.mkdir()
+    cache_stats, hashes = {}, {}
+    camera = "injected" if scanner else "windows-ocr/1"
+    inputs = {name: fingerprint(folder / name) for name in ("session.json", "visual.jsonl")}
+    if scanner is None:
+        def scanner(items):
+            return scan(items, cache_folder=folder, stats=cache_stats, hashes=hashes)
     timeline = output / "timeline.jsonl"
     scenes, seen, changes = Counter(), Counter(), Counter()
     highlights = unsure = notes = 0
+    coverage = ReadingCoverage()
     start, end = (0, session["ms"]) if screens else (session["from_ms"], session["memory_ms"])
     # Images and per-frame text are streamed. Only per-label statistics survive a frame.
     with timeline.open("x", encoding="utf-8") as stream:
-        for path, r in events(pictures, scanner):
+        for index, (path, r) in enumerate(events(pictures, scanner)):
+            if index >= len(pictures) or pictures[index] != (r["t_ms"], path):
+                raise ValueError("review order differs from the recording")
+            r["image_sha256"] = hashes.pop(r["t_ms"], None) or fingerprint(path)
             r["file"] = path.relative_to(folder).as_posix()
             scenes[r["scene"]] += 1
             highlights += bool(r["reasons"])
             unsure += len(r["uncertain"])
+            coverage.add(r)
             if start <= r["t_ms"] <= end:
                 for key, value in r["values"].items():
                     seen[key] += 1
                     if key in r["previous"]:
                         changes[key] += 1
             print(json.dumps(r), file=stream)
+    if sum(scenes.values()) != len(pictures) or any(fingerprint(folder / k) != v for k, v in inputs.items()):
+        raise ValueError("incomplete review or changed recording")
     # A menu with hundreds of different prices can overwhelm the memory matcher.
     # Prefer repeated, changing labels. The complete set stays in the timeline.
     ranked = sorted(seen, key=lambda k: (-(seen[k] > 1 and changes[k] > 0), -seen[k], k))
@@ -300,13 +400,20 @@ def review(folder, output, scanner=scan):
                         print(json.dumps(dict(t_ms=r["t_ms"], id=key, shows=value)), file=stream)
                         notes += 1
     totals = dict(frames=sum(scenes.values()), highlights=highlights, notes=notes, uncertain=unsure,
-                  scenes=dict(scenes), omitted_labels=len(seen) - len(selected))
+                  ocr=coverage.summary(len(pictures)),
+                  scenes=dict(scenes), omitted_labels=len(seen) - len(selected), **cache_stats)
     if (folder / "capture.json").is_file():
         capture = read(folder / "capture.json")
         if capture.get("schema") == "sledgehammer.capture/1":
             coverage = {k: int(capture.get(k, 0)) for k in ("marks", "duplicates", "unavailable", "blank")}
+            coverage["missed_heartbeats"] = capture.get("missed_heartbeats")
             coverage["trouble"] = capture.get("trouble", [])
             totals["capture"] = coverage
     write(output / "summary.json", totals)
+    write(output / "sources.json", dict(
+        schema="sledgehammer.passive-sources/1", reader=camera, build=session.get("build"), start=session.get("start"),
+        from_ms=start, until_ms=end, screens_only=screens, frames=totals["frames"],
+        session_sha256=inputs["session.json"], visual_sha256=inputs["visual.jsonl"],
+        timeline_sha256=fingerprint(timeline), notes_sha256=fingerprint(output / "notes.jsonl")))
     page(output, entries(timeline), totals, session)
     return totals

@@ -8,6 +8,14 @@ It starts no game and writes nothing into it. Developer only: nothing here ships
 
 ## Use it
 
+For a first look without a manifest, use [folder discovery](AUTOPILOT.md#start-with-a-game-folder). With an existing manifest, `library <folder> --want wanted.json --offline --json` limits the command to files and supplied reports even when the game is open. Options that would observe a running process are refused in this mode. The JSON result includes `next.do` and `next.text`. A suggested follow-up can require later live access.
+
+For completed recordings, [combine the original reviews](PASSIVE.md#combine-completed-reviews). The wrapper supplies `--evidence` with a private work directory, the exact manifest, `--offline` and each matching `--played` report. Ambiguous owners, unrecognized labels, approximate matches and alternative fields cannot issue a draft. The reader checks the observations and the original report digests again. Keep the resulting private table separate from production tables.
+
+The strongest field observation is separate from a system's confidence. A display copy can track a value through many changes. Distinct matching fields remain alternatives. Multiple ways to the same field can count as one when the live observations have actually resolved them together and their numeric representation agrees. Later divergence removes that support.
+
+For a guided investigation with live observations, start with the following command.
+
 ```powershell
 cargo run --release -p sledgehammer-discover -- library "D:\Games\Example" --want wanted.json
 ```

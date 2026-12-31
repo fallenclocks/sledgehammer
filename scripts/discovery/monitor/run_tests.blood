@@ -1,5 +1,20 @@
 namespace monitor
 
+test "offline views separate the last step from heartbeat and close cleanly" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("status.json", r#"{"schema":"sledgehammer.offline-status/1","phase":"program","updated":100,"progress_at":50,"fields":16}"#)?
+        let run = read_run(".")
+        assert run.status == "offline"
+        assert run.offline.fields == 16
+        assert advise(run, 101, 0).label == "Investigating"
+        assert advise(run, 110, 0).label == "No signal"
+        run.offline.phase = "ready"
+        assert advise(run, 200, 0).label == "Complete"
+        run.offline.suggestions = 8
+        assert advise(run, 200, 0).title == "Review the system suggestions"
+    }
+}
+
 test "read a live update without loading any pictures" {
     provide { std.sys.MemFs } {
         std.sys.write_text("status.json", r#"{"status":"recording","worker":42}"#)?
@@ -30,6 +45,18 @@ test "no advice on a stale feed, a blank picture, or loss of focus" {
     assert advise(run, 101, 0).label == "Blank picture"
     run.live.feed = "unchanged"
     assert advise(run, 101, 0).optional
+}
+
+test "a question is optional and never displaces a warning" {
+    let run = example()
+    run.prompt = Prompt { schema: "sledgehammer.prompt/1", title: "Browse without buying", detail: "Compare two prices." }
+    assert advise(run, 101, 0).title == "Browse without buying"
+    assert !advise(run, 101, 1).optional
+    run.live.memory.disk_low = true
+    assert advise(run, 101, 0).label == "Low disk space"
+    run.live.memory.disk_low = false
+    run.prompt.quiet = true
+    assert !advise(run, 101, 0).optional
 }
 
 test "only the memory recorder waits for warmup" {
@@ -90,6 +117,23 @@ test "mic off, failure, no buffers, quiet input and a pause are different" {
     run.status = "finished"
     assert sound(run.live).0 == "Audio interrupted"
     assert advise(run, 100, 0).title == "Check the narration"
+}
+
+test "omissions point to their largest source while RAM warnings take priority" {
+    let run = example()
+    run.live.memory.dropped = 50
+    assert memory(run.live) == "Partial coverage"
+    assert coverage(run.live) == "Omitted  50 changes (breakdown unavailable)"
+    run.live.memory.dropped_quick = 50
+    assert memory(run.live) == "Fast reads  /  50 missed"
+    run.live.memory.dropped_busy = 51
+    run.live.memory.dropped = 101
+    assert memory(run.live) == "Busy values  /  101 missed"
+    run.live.memory.dropped_sweep = 52
+    run.live.memory.dropped = 153
+    assert memory(run.live) == "Sweep limit  /  153 missed"
+    run.live.memory.low_memory = true
+    assert memory(run.live) == "Low RAM"
 }
 
 test "cached page sizes and warnings come from the recording" {

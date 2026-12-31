@@ -8,8 +8,8 @@ use serde_json::{json, Value};
 use sledgehammer_autopilot::{
     fence::Fence,
     game::{
-        prepare_page_pinned, refresh_summary, ReadyGame, DEFAULT_WORKSPACE, GAME_SCHEMA,
-        STALE_SESSION,
+        prepare_with_feedback, refresh_summary, Feedback, ReadyGame, DEFAULT_WORKSPACE,
+        GAME_SCHEMA, STALE_SESSION,
     },
     rundir::{RunLock, RunStatus},
 };
@@ -301,7 +301,7 @@ pub struct GameServer {
     local_context: bool,
     tools: Value,
     initialize: Option<Value>,
-    pending: Option<Receiver<Outcome>>,
+    pending: Option<(Receiver<Outcome>, Feedback)>,
     active: Option<Active>,
     summary: Value,
 }
@@ -521,8 +521,10 @@ impl GameServer {
             let workspace = self.workspace.clone();
             let local_context = self.local_context;
             let digest = self.summary["installation_digest"].as_str().map(str::to_owned);
+            let feedback = Feedback::default();
+            let worker = feedback.clone();
             std::thread::spawn(move || {
-                let outcome = prepare_page_pinned(&root, exe.as_deref(), workspace.as_deref(), offset, digest.as_deref())
+                let outcome = prepare_with_feedback(&root, exe.as_deref(), workspace.as_deref(), offset, digest.as_deref(), &worker)
                     .map_err(|e| if e == STALE_SESSION { STALE } else if offset.is_some() {
                         "Cannot list this page. The installation may have changed. Call game_start {} to reassess the folder before choosing."
                     } else {
@@ -537,12 +539,13 @@ impl GameServer {
                     });
                 let _ = tx.send(outcome);
             });
-            rx
+            (rx, feedback)
         });
-        let outcome = pending.recv_timeout(Duration::from_millis(250));
+        let outcome = pending.0.recv_timeout(Duration::from_millis(250));
         if matches!(outcome, Err(RecvTimeoutError::Timeout)) {
             return success(
-                &json!({"schema":GAME_SCHEMA,"status":"preparing","retry_after_ms":1000,"next_action":"Wait one second, then call game_start {}."}),
+                &json!({"schema":GAME_SCHEMA,"status":"preparing","progress":pending.1.snapshot(),
+                    "retry_after_ms":1000,"next_action":"Report only a new progress.run and progress.seq pair. Wait one second, then call game_start {}."}),
             );
         }
         self.pending = None;
@@ -910,7 +913,7 @@ mod tests {
         let active = Active::open(prepared.ready.unwrap(), false).unwrap();
         let run = active.ready.run_dir.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        server.pending = Some(rx);
+        server.pending = Some((rx, sledgehammer_autopilot::game::Feedback::default()));
         assert_eq!(prepared.summary["status"], "ready");
         tx.send(Ok(Prepared {
             summary: prepared.summary,

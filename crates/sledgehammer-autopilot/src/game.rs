@@ -1,8 +1,13 @@
 //! Directory entry point for the offline harness and redacted goal tools.
 
 pub mod capabilities;
+mod files;
 pub mod modules;
+mod progress;
 mod session;
+
+pub use progress::Feedback;
+use progress::{Owner, Phase};
 
 use crate::{
     fence::Fence,
@@ -183,7 +188,14 @@ fn note_halt(summary: &mut Value, status: &str, dir: &RunDir) -> Result<(), Stri
     let flags = dir.flags();
     let state = dir.read_state()?;
     if let Some(fields) = summary.as_object_mut() {
-        for key in ["inventory", "companions", "unreal", "focus", "next_argv"] {
+        for key in [
+            "inventory",
+            "companions",
+            "unreal",
+            "focus",
+            "next_argv",
+            "files",
+        ] {
             fields.remove(key);
         }
     }
@@ -267,6 +279,17 @@ fn existing(m: &Mission) -> Result<Option<RunDir>, String> {
         return Ok(None);
     }
     plain_tree(project).map_err(|e| e.to_string())?;
+    // The writer publishes progress before the harness creates its first run.
+    // Do not mistake a status-only directory for an interrupted index.
+    if project.join(progress::FOLDER).is_dir()
+        && fs::read_dir(project.join("autopilot"))
+            .map_err(|e| e.to_string())?
+            .count()
+            == 1
+        && fs::read_dir(project).map_err(|e| e.to_string())?.count() == 1
+    {
+        return Ok(None);
+    }
     let incomplete =
         "incomplete game bootstrap; leave these files intact and choose a separate --workspace";
     let mut dir = RunDir::latest(project)
@@ -400,6 +423,30 @@ pub fn prepare_page_pinned(
     offset: Option<usize>,
     expected_digest: Option<&str>,
 ) -> Result<Preparation, String> {
+    prepare_with_feedback(
+        root,
+        exe,
+        workspace,
+        offset,
+        expected_digest,
+        &Feedback::default(),
+    )
+}
+
+/// Same checked folder workflow for terminal and AI callers. Observers cannot
+/// change goals, resume a pause, or approve anything.
+///
+/// # Errors
+/// As for [prepare_page_pinned], including failures writing a private report.
+pub fn prepare_with_feedback(
+    root: &Path,
+    exe: Option<&Path>,
+    workspace: Option<&Path>,
+    offset: Option<usize>,
+    expected_digest: Option<&str>,
+    feedback: &Feedback,
+) -> Result<Preparation, String> {
+    feedback.start();
     let base = workspace.unwrap_or_else(|| Path::new(DEFAULT_WORKSPACE));
     let canonical = root.canonicalize().map_err(|e| e.to_string())?;
     if canonical.parent().is_none() {
@@ -468,6 +515,16 @@ pub fn prepare_page_pinned(
     let exe = root.join(relative);
     let project = folder_project(&root, &exe, set.digest(), base)?;
     let mission = offline(&root, &exe, &project)?;
+    let Some(owner) = Owner::acquire(&project, feedback)? else {
+        result.summary["status"] = json!("preparing");
+        result.summary["attached"] = json!(true);
+        result.summary["progress"] = feedback.snapshot();
+        result.summary["next_action"] =
+            json!("The offline worker is active. Follow its progress or poll again.");
+        result.local = json!({"discovery": progress::viewer_path(&project).ok()});
+        return Ok(result);
+    };
+    owner.stage(Phase::Indexing)?;
     let mut opts = RunOptions::new(crate::cli::tools_dir()?);
     opts.run_id = Some("game-1".into());
     let prior = existing(&mission)?;
@@ -517,7 +574,7 @@ pub fn prepare_page_pinned(
             run.dir().clone()
         }
     };
-    result.local = json!({"project":project,"exe":exe,"run":dir.path()});
+    result.local = json!({"project":project,"exe":exe,"run":dir.path(),"discovery":progress::viewer_path(&project).ok()});
     result.summary["build"] = json!(build);
     if let Some(status) = halted(&dir)? {
         let report = dir.path().join(report::REPORT_MD);
@@ -533,6 +590,7 @@ pub fn prepare_page_pinned(
             json!(dir.read_state()?.reason)
         };
         note_halt(&mut result.summary, status, &dir)?;
+        owner.finish(&mut result.summary)?;
         return Ok(result);
     }
     if dir.read_state()?.status != RunStatus::Finished {
@@ -580,6 +638,7 @@ pub fn prepare_page_pinned(
     if halted(&dir)?.is_some() {
         return Err("offline work halted".into());
     }
+    owner.stage(Phase::Companions)?;
     let report = set.analyze().map_err(|_| "companion analysis failed")?;
 
     let ready = ReadyGame {
@@ -593,12 +652,22 @@ pub fn prepare_page_pinned(
     };
     refresh_summary(&mut result.summary, &ready)?;
     if result.summary["status"] != "ready" {
+        owner.finish(&mut result.summary)?;
         return Ok(result);
     }
+    let results = files::collect(&ready, &owner, &home, &result.summary);
+    if let Some(status) = halted(&ready.run_dir)? {
+        note_halt(&mut result.summary, status, &ready.run_dir)?;
+        owner.finish(&mut result.summary)?;
+        return Ok(result);
+    }
+    result.summary["files"] = results?;
+    owner.stage(Phase::Reporting)?;
     result.local["inventory"] = json!(project.join(capabilities::FILE));
     ready.require_active()?;
     report::write(&ready.run_dir, &crate::helper::user_names())?;
     result.local["report"] = json!(ready.run_dir.path().join(report::REPORT_MD));
+    owner.finish(&mut result.summary)?;
     result.ready = Some(ready);
     Ok(result)
 }

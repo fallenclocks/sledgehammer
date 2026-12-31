@@ -5,10 +5,15 @@ priv struct Sweep {
     looks: u64 = 0
     changes: u64 = 0
     dropped: u64 = 0
+    dropped_sweep: u64 = 0
+    dropped_busy: u64 = 0
+    dropped_quick: u64 = 0
+    last_sweep_ms: u64 = 0
     left_out: u64 = 0
     low_memory: bool = false
     ram_mib: u64 = 0
     cache_mib: u64 = 0
+    compressed_savings_mib: u64 = 0
     trace_mib: u64 = 0
     fallback: bool = false
     disk_low: bool = false
@@ -62,6 +67,16 @@ priv fn page_data(s: Live) -> str {
     "${s.memory.ram_mib} MiB RAM"
 }
 
+priv fn coverage(s: Live) -> str {
+    if s.screens_only { return "Pictures only" }
+    let m = s.memory
+    if m.looks == 0 { return "Waiting for the first sweep" }
+    if m.last_sweep_ms == 0 {
+        return "Omitted  ${m.dropped} changes (breakdown unavailable)"
+    }
+    "Compression saved  ${m.compressed_savings_mib} MiB\nLast sweep  ${m.last_sweep_ms} ms\nOmitted  ${m.dropped_sweep} sweep  /  ${m.dropped_busy} busy  /  ${m.dropped_quick} quick"
+}
+
 priv fn sound(s: Live) -> (str, bool) {
     if !s.voice && !s.voice_requested {
         if s.saving { return ("Off", false) }
@@ -84,8 +99,34 @@ priv fn sound(s: Live) -> (str, bool) {
     ("${mic.db} dBFS", false)
 }
 
+@derive(std.Json)
+priv struct Prompt {
+    schema: str = ""
+    quiet: bool = false
+    title: str = ""
+    detail: str = ""
+}
+
+@derive(std.Json)
+priv struct Offline {
+    schema: str = ""
+    phase: str = ""
+    title: str = ""
+    seq: u64 = 0
+    updated: u64 = 0
+    progress_at: u64 = 0
+    cached: u64 = 0
+    types: u64 = 0
+    fields: u64 = 0
+    goals: u64 = 0
+    suggestions: u64 = 0
+    finished: bool = false
+}
+
 priv struct Run {
     status: str
+    offline: Offline = Offline {}
+    prompt: Prompt = Prompt {}
     reason: str = ""
     capture_only: bool = false
     live: Live
@@ -98,7 +139,12 @@ priv fn small_file(folder: str, name: str) -> str needs { std.sys.Fs } {
 }
 
 priv fn read_run(folder: str) -> Run needs { std.sys.Fs } {
-    let state = std.json.Value.parse(small_file(folder, "status.json")) ?? .Null
+    let text = small_file(folder, "status.json")
+    let state = std.json.Value.parse(text) ?? .Null
+    let offline = std.json.decode<Offline>(text) ?? Offline {}
+    if offline.schema == "sledgehammer.offline-status/1" {
+        return Run { status: "offline", offline: offline, live: Live {} }
+    }
     let key = state.get("status") ?? .Null
     let reason = state.get("reason") ?? .Null
     let capture = state.get("capture_only") ?? .Null
@@ -108,6 +154,7 @@ priv fn read_run(folder: str) -> Run needs { std.sys.Fs } {
         status: key.as_str() ?? "unknown"
         reason: reason.as_str() ?? ""
         capture_only: capture.as_bool() ?? false
+        prompt: std.json.decode<Prompt>(small_file(folder, "advice.json")) ?? Prompt {}
         live: if valid { live } else { Live {} }
     }
 }

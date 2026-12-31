@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use sledgehammer_emu::frozen::{Region, Source};
 
 use super::log::{Changed, CHUNK, PAGE};
-use super::pages::{indices, Fixed, Pages};
+use super::pages::{indices, Fixed, LivePages};
 use crate::living::memory::Place;
 
 /// Looks at the start that only learn what changes all the time.
@@ -115,7 +115,8 @@ struct Kept {
     seen: u32,
     /// A bit for each page that the game has.
     pages: u16,
-    bytes: Pages,
+    bytes: LivePages,
+    fast: bool,
     busy: [Option<Box<Busy>>; 16],
 }
 
@@ -128,6 +129,12 @@ pub struct Look {
     pub changes: u64,
     /// Changes that were too many.
     pub dropped: u64,
+    /// Excess ordinary changes in a full sweep.
+    pub dropped_sweep: u64,
+    /// Excess noisy words after keeping the sparsest changing pages.
+    pub dropped_busy: u64,
+    /// Excess changes between full sweeps.
+    pub dropped_quick: u64,
     /// Bytes that did not fit.
     pub left_out: u64,
     /// Pages that were looked at in between, and how often.
@@ -151,6 +158,8 @@ pub struct Keeper {
     lively: HashMap<u64, (u32, u16)>,
     /// Most bytes to keep.
     pub most: Option<u64>,
+    /// Lossless compression of unchanged live chunks between sweeps.
+    pub compress_quiet: bool,
 }
 
 /// A bit for each number of a page.
@@ -210,6 +219,22 @@ impl Keeper {
     pub fn payload_bytes(&self) -> (u64, u64) {
         let live: u64 = self.chunks.values().map(|chunk| chunk.bytes.len()).sum();
         (live + self.fixed.resident_bytes(), self.fixed.disk_bytes)
+    }
+
+    /// Additional uncompressed page bytes needed when writing checkpoints.
+    #[must_use]
+    pub fn compressed_savings(&self) -> u64 {
+        self.chunks.values().map(|chunk| chunk.bytes.saved()).sum()
+    }
+
+    /// Conservative staging budget, including readable zero pages, headers
+    /// and compression overhead. The previous checkpoint stays on disk.
+    #[must_use]
+    pub fn checkpoint_space(&self) -> u64 {
+        let chunks = self.chunks.len() + self.fixed.keys().count();
+        let bytes = chunks as u64 * (CHUNK as u64 + 32)
+            + (self.regions.len() + self.images.len()) as u64 * 32;
+        bytes + bytes / 100 + (1 << 20)
     }
 
     /// The scratch file stopped accepting writes, so later pages stayed in RAM.
@@ -280,6 +305,7 @@ impl Keeper {
         self.choose(pace.glance.is_some());
         let look = self.looks as u8;
         let learning = !self.has_learned();
+        let compress = self.compress_quiet;
         // What lies side by side is read at once.
         let mut jobs: Vec<Vec<(u64, u16, &mut Kept)>> = Vec::new();
         for (at, kept) in &mut self.chunks {
@@ -335,8 +361,14 @@ impl Keeper {
                         if (pace.stop)() {
                             break;
                         }
-                        let some =
-                            one_job(source, job, look, learning, pace.now, owned, &mut buffer);
+                        let some = one_job(
+                            source,
+                            job,
+                            (look, learning, compress),
+                            pace.now,
+                            owned,
+                            &mut buffer,
+                        );
                         if let Ok(mut found) = found.lock() {
                             found.0.extend(some.0);
                             found.1.extend(some.1);
@@ -351,7 +383,7 @@ impl Keeper {
                 });
             }
             if let Some(Ok(some)) = between.map(std::thread::ScopedJoinHandle::join) {
-                (glanced, done.quick.1, done.dropped) = some;
+                (glanced, done.quick.1, done.dropped_quick) = some;
             }
         });
         done.quick.0 = self.lane.len() as u32;
@@ -364,9 +396,10 @@ impl Keeper {
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (mut found, dropped) = found.finish();
-        done.dropped += dropped;
+        done.dropped_sweep = dropped;
         let (busy, dropped) = busy.finish();
-        done.dropped += dropped;
+        done.dropped_busy = dropped;
+        done.dropped = done.dropped_busy + done.dropped_sweep + done.dropped_quick;
         found.extend(busy);
         found.extend(glanced);
         found.sort_by_key(|c| (c.chunk, c.after));
@@ -391,13 +424,14 @@ impl Keeper {
         for (_, at) in pages {
             let chunk = at - at % CHUNK as u64;
             let page = (at - chunk) as usize / PAGE;
-            let Some(kept) = self.chunks.get(&chunk) else {
+            let Some(kept) = self.chunks.get_mut(&chunk) else {
                 continue;
             };
             if kept.pages >> page & 1 == 0 {
                 continue;
             }
-            let bytes = kept.bytes.page(page);
+            kept.fast = true;
+            let bytes = kept.bytes.writable().page(page);
             let known = before.remove(&at);
             let mut quick = known.unwrap_or_else(|| Quick {
                 at,
@@ -436,6 +470,7 @@ impl Keeper {
             let Some(kept) = self.chunks.get_mut(&chunk) else {
                 continue;
             };
+            kept.fast = false;
             if quick.lively > 0 {
                 self.lively.insert(quick.at, (self.looks + 1, quick.lively));
             }
@@ -445,7 +480,8 @@ impl Keeper {
                 continue;
             }
             let mut merged = [0; PAGE];
-            merged.copy_from_slice(kept.bytes.page(page));
+            let data = kept.bytes.writable();
+            merged.copy_from_slice(data.page(page));
             let words = merged.as_chunks_mut::<4>().0;
             let seen = quick.bytes.as_chunks::<4>().0;
             for (i, (word, seen)) in words.iter_mut().zip(seen).enumerate() {
@@ -453,8 +489,8 @@ impl Keeper {
                     *word = *seen;
                 }
             }
-            if merged != kept.bytes.page(page) {
-                kept.bytes.update(kept.pages, 1 << page, |_| &merged);
+            if merged != data.page(page) {
+                data.update(kept.pages, 1 << page, |_| &merged);
             }
         }
     }
@@ -470,15 +506,15 @@ impl Keeper {
         let mut word = [0; 8];
         let fixed = self.fixed.get(chunk).ok()?;
         let live = self.chunks.get(&chunk);
+        let data = live.map(|kept| kept.bytes.view());
         for page in inside / PAGE..=(inside + 7) / PAGE {
             let bytes = if let Some((_, data)) =
                 fixed.as_ref().filter(|(mask, _)| mask & (1 << page) != 0)
             {
                 data.page(page)
             } else {
-                live.filter(|kept| kept.pages & (1 << page) != 0)?
-                    .bytes
-                    .page(page)
+                live.filter(|kept| kept.pages & (1 << page) != 0)?;
+                data.as_ref()?.page(page)
             };
             let start = (page * PAGE).max(inside);
             let end = ((page + 1) * PAGE).min(inside + 8);
@@ -486,6 +522,37 @@ impl Keeper {
                 .copy_from_slice(&bytes[start - page * PAGE..end - page * PAGE]);
         }
         Some(u64::from_le_bytes(word))
+    }
+
+    /// Publish a complete, independently readable checkpoint. A failed write
+    /// leaves the previous checkpoint in place, even with interrupted scratch data.
+    ///
+    /// # Errors
+    /// Returns the write or rename error without replacing the last good file.
+    pub fn checkpoint(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let free = path.parent().and_then(|dir| fs4::available_space(dir).ok());
+        self.checkpoint_with_space(path, free)
+    }
+
+    pub(super) fn checkpoint_with_space(
+        &self,
+        path: &std::path::Path,
+        free: Option<u64>,
+    ) -> std::io::Result<()> {
+        if free.is_some_and(|available| available < self.checkpoint_space()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "insufficient free disk space to stage a checkpoint, previous recording preserved",
+            ));
+        }
+        let pending = path.with_extension("part");
+        if pending == path {
+            return Err(std::io::Error::other(
+                "checkpoint needs a distinct staging path",
+            ));
+        }
+        self.save(&pending)?;
+        std::fs::rename(pending, path)
     }
 
     /// Saves all of it.
@@ -503,6 +570,7 @@ impl Keeper {
         addresses.dedup();
         super::log::save_with(path, &self.regions, &self.images, &addresses, |at, out| {
             let live = self.chunks.get(at);
+            let data = live.map(|kept| kept.bytes.view());
             let fixed = self.fixed.get(*at)?;
             let fixed_mask = fixed.as_ref().map_or(0, |(mask, _)| *mask);
             let mask = fixed_mask | live.map_or(0, |c| c.pages);
@@ -512,7 +580,7 @@ impl Keeper {
                 let bytes = if fixed_mask & (1 << page) != 0 {
                     fixed.as_ref().expect("fixed page").1.page(page)
                 } else {
-                    live.expect("live page").bytes.page(page)
+                    data.as_ref().expect("live page").page(page)
                 };
                 out.extend_from_slice(bytes);
             }
@@ -526,7 +594,8 @@ impl Kept {
         Self {
             seen: 0,
             pages,
-            bytes: Pages::default(),
+            bytes: LivePages::default(),
+            fast: false,
             busy: [const { None }; 16],
         }
     }
@@ -569,8 +638,7 @@ fn read(source: &dyn Source, at: u64, pages: u16, into: &mut [u8]) -> u16 {
 fn one_job(
     source: &dyn Source,
     job: Vec<(u64, u16, &mut Kept)>,
-    look: u8,
-    learning: bool,
+    (look, learning, compress): (u8, bool, bool),
     now: &(dyn Fn() -> u32 + Sync),
     owned: &HashMap<u64, Numbers>,
     buffer: &mut Vec<u8>,
@@ -591,13 +659,17 @@ fn one_job(
         let new = &buffer[n * CHUNK..(n + 1) * CHUNK];
         let mut words = Vec::new();
         let before = std::mem::replace(&mut kept.seen, from);
-        if good[n] == u16::MAX && kept.bytes.matches_dense(new) {
+        let data = kept.bytes.view();
+        if good[n] == u16::MAX && data.matches_dense(new) {
+            if compress && !kept.fast {
+                kept.bytes.quiet();
+            }
             continue;
         }
         let mut dirty = 0;
         for page in indices(good[n]) {
             let place = page * PAGE..(page + 1) * PAGE;
-            let (old, new) = (kept.bytes.page(page), &new[place]);
+            let (old, new) = (data.page(page), &new[place]);
             if kept.pages >> page & 1 == 0 {
                 // The game has it only now.
                 dirty |= 1 << page;
@@ -660,9 +732,15 @@ fn one_job(
             }
         }
         // What cannot be read right now stays as it was: the game may just be ending.
-        kept.pages = kept.pages & pages | good[n];
-        kept.bytes
-            .update(kept.pages, dirty, |p| &new[p * PAGE..(p + 1) * PAGE]);
+        let valid = kept.pages & pages | good[n];
+        if dirty != 0 || valid != kept.pages {
+            kept.pages = valid;
+            kept.bytes
+                .writable()
+                .update(valid, dirty, |p| &new[p * PAGE..(p + 1) * PAGE]);
+        } else if compress && good[n] == valid && !kept.fast {
+            kept.bytes.quiet();
+        }
         if !words.is_empty() {
             // Replaced pages may have left a large, mostly empty allocation behind.
             if words.capacity() > words.len() * 2 + 64 {

@@ -10,6 +10,16 @@ use crate::frozen_types::{
     show, FieldSeen, FrozenTypes, NamedCode, ReadFrom, TypeSeen, ValuesSeen, FROZEN_TYPES_SCHEMA,
 };
 
+/// Read the same file-only report for the folder workflow and the types CLI.
+#[must_use]
+pub fn from_image(
+    image: &sledgehammer_scan::PeImage<'_>,
+    build: &str,
+    tell: &dyn Fn(String),
+) -> FrozenTypes {
+    report(build, sledgehammer_index::type_list::read(image, tell))
+}
+
 /// Turns what [`read`](sledgehammer_index::type_list::read) found into a report.
 #[must_use]
 pub fn report(build: &str, found: ProgramTypes) -> FrozenTypes {

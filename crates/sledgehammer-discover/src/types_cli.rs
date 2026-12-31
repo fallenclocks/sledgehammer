@@ -8,7 +8,6 @@ use sledgehammer_discover::frozen_types::FrozenTypes;
 use sledgehammer_discover::member_lists;
 use sledgehammer_discover::naming::file_sha256;
 use sledgehammer_discover::program_types;
-use sledgehammer_index::type_list;
 use sledgehammer_scan::pe::PeImage;
 
 use super::frozen_cli::Game;
@@ -163,10 +162,9 @@ fn read(program: &Path, request: &Request) -> Result<ExitCode, String> {
     let start = Instant::now();
     let bytes = std::fs::read(program).map_err(|e| format!("{}: {e}", program.display()))?;
     let image = PeImage::from_file_bytes(&bytes).map_err(|e| e.to_string())?;
-    let found = type_list::read(&image, &|line| {
+    let report = program_types::from_image(&image, &file_sha256(&bytes), &|line| {
         eprintln!("{:6.1} s  {line}", start.elapsed().as_secs_f32());
     });
-    let report = program_types::report(&file_sha256(&bytes), found);
     let nothing = report.types.is_empty() && report.values.is_empty();
     if nothing && report.functions.is_empty() {
         return Err("no list of types found in this program".into());

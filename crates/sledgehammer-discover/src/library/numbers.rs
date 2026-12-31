@@ -125,6 +125,27 @@ impl Shown {
     }
 }
 
+/// Two observations must differ in value, not just in formatting. Reject a
+/// malformed or mixed clock / scalar series rather than silently dropping a row.
+#[must_use]
+pub fn changed(readings: &[String]) -> bool {
+    let mut first = None;
+    let mut different = false;
+    for text in readings {
+        let item = match Shown::parse(text) {
+            Some(Shown::Number(n) | Shown::Cents(n)) => (false, n),
+            Some(Shown::Time(t)) => (true, f64::from(t)),
+            None => return false,
+        };
+        let reference = first.get_or_insert(item);
+        if reference.0 != item.0 {
+            return false;
+        }
+        different |= reference.1 != item.1;
+    }
+    different
+}
+
 /// Places that had each number that the screen showed.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -137,6 +158,10 @@ pub struct Numbers {
     /// last successful comparison. Never persist the process address itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub same_field: bool,
+    /// A comparison did not fit, or a session had only approximate matches.
+    /// Retain candidates for inspection until a fresh search.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncertain: bool,
     /// They were found in one start of the game and were right in another.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restarted: bool,
@@ -342,7 +367,16 @@ impl Numbers {
     #[must_use]
     pub fn sure(&self) -> Option<&Spot> {
         let first = self.places.first()?;
-        (!self.ambiguous() && self.places.iter().all(|p| p.moved && self.holds(p))).then_some(first)
+        (!self.uncertain
+            && !self.ambiguous()
+            && changed(&self.shown)
+            && self.places.iter().all(|p| {
+                p.moved
+                    && self.holds(p)
+                    && (p.value, p.divide, p.minutes_behind)
+                        == (first.value, first.divide, first.minutes_behind)
+            }))
+        .then_some(first)
     }
 
     /// The first candidate to review after enough observations. Several
@@ -443,6 +477,8 @@ impl Numbers {
             left.push(spot);
         }
         if left.is_empty() {
+            self.uncertain = true;
+            self.same_field = false;
             return Ok(Found::Nowhere(self.places.len()));
         }
         if !self.ran {
