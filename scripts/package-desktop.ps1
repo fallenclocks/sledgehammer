@@ -75,14 +75,16 @@ try {
     }
     $docs = New-Item -ItemType Directory -Path (Join-Path $dest 'docs')
     $repository = 'https://github.com/fallenclocks/sledgehammer/blob/main'
-    foreach ($guide in 'WORKBENCH','DESKTOP','FRAMEWORKS','OFFLINE-INDEX','AI-ASSISTANTS','AUTOPILOT','ADDRESS-PACKAGES','ROADMAP','FRAMEWORK-PILOT','BENCHMARK','CAPABILITY-SCORING','DIFFERENTIAL','COMPARISONS','DISCOVERY-REHEARSAL') {
+    $bundled = @('WORKBENCH','DESKTOP','FRAMEWORKS','OFFLINE-INDEX','OFFLINE-REFERENCE','NAMING-REVIEW','AI-ASSISTANTS','START-HERE',
+        'AUTOPILOT','AUTOPILOT-FOLDER','AUTOPILOT-REFERENCE','AUTOPILOT-APPROVALS','AUTOPILOT-LIVE','AUTOPILOT-HUNTS','AUTOPILOT-TESTS','ADDRESS-PACKAGES','ROADMAP','FRAMEWORK-PILOT','BENCHMARK','CAPABILITY-SCORING','DIFFERENTIAL','COMPARISONS','DISCOVERY-REHEARSAL')
+    # A bundled guide links to the repository for any guide that is not bundled.
+    $external = (Get-ChildItem -LiteralPath 'docs' -Filter '*.md').BaseName | Where-Object { $_ -notin $bundled }
+    foreach ($guide in $bundled) {
         $text = Get-Content -LiteralPath "docs/$guide.md" -Raw -Encoding utf8
-        $text = $text.Replace('](../crates/', "]($repository/crates/").Replace('](../scripts/', "]($repository/scripts/")
-        $text = $text.Replace('](../examples/', "]($repository/examples/").Replace('](../README.md', "]($repository/README.md")
-        $text = $text.Replace('](../run-directions/', "]($repository/run-directions/")
+        $text = $text.Replace('](../', "]($repository/")
         # Keep fragments when a bundled guide points to a source-only workflow.
-        foreach ($external in 'AGREEMENT','CLASSES','REGISTERED-NAMES','PASSIVE','SYSTEMS') {
-            $text = $text.Replace("]($external.md", "]($repository/docs/$external.md")
+        foreach ($other in $external) {
+            $text = $text.Replace("]($other.md", "]($repository/docs/$other.md")
         }
         [IO.File]::WriteAllText((Join-Path $docs.FullName "$guide.md"), $text)
     }

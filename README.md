@@ -28,33 +28,19 @@ Mods never see Sledgehammer. They build on their framework's own API.
 
 ## Try it
 
-You need Rust stable with the MSVC toolchain. The first command needs no game and no AI account: it opens the desktop app with a made-up investigation.
-
-```powershell
-cargo run --locked --manifest-path crates/sledgehammer-desktop/Cargo.toml --target-dir target -- --demo ledger
-```
-
-Then point it at a game you own. This reads the files, starts nothing and lists what to try first:
+You need Rust stable with the MSVC toolchain. Give the tool the folder of a single-player game you own. It reads the files, starts nothing and lists what to try first:
 
 ```powershell
 cargo run --release -p sledgehammer-discover -- first-look "D:\Games\Example"
 ```
 
-For a resumable offline investigation, build the folder tools once and give them the installation directory. The optional [Blood monitor](docs/PASSIVE.md#build-once) shows progress on a second screen. If it is missing, the terminal still works.
+**[Start here](docs/START-HERE.md)** goes on from there with a free game: from its folder to the function that adds money, and to the same function after an update.
+
+To look around without any game, open the desktop app with a made-up investigation:
 
 ```powershell
-cargo build --locked --release -p sledgehammer-discover -p sledgehammer-autopilot -p sledgehammer-mcp
-$run = .\target\release\sledgehammer-discover.exe game 'D:\Games\Example' --watch --json | ConvertFrom-Json
-$run.status
-$run.next_action
-if ($run.status -eq 'ready') {
-    Get-Content (Join-Path $run.local.discovery 'files.md')
-}
+cargo run --locked --manifest-path crates/sledgehammer-desktop/Cargo.toml --target-dir target -- --demo ledger
 ```
-
-The [folder pass](docs/AUTOPILOT.md#start-with-a-game-folder) starts without a manifest, a running game or an AI account. It looks for systems such as money, health and relationships using names in the files. The private `files.md` links to suggestions and their evidence. To let your AI model investigate, [connect it over MCP](docs/AI-ASSISTANTS.md#start-with-a-game-folder) and ask “How does this game save progress?” See [the rehearsal guide](docs/DISCOVERY-REHEARSAL.md) for what the results establish.
-
-For a private [FableExt address library](docs/LIBRARY.md#prepare-a-private-fableext-library), start with `python scripts/discovery/prepare.py 'D:\Games\Example' --framework 'C:\dev\fable-ext' --watch` after building both tools. The same command can add saved observations, check a candidate against the exact executable and list what remains unverified. It never starts the game.
 
 ## Ask a game a question
 
@@ -130,7 +116,7 @@ We mapped an old version of Cyberpunk 2077, hid the class names and looked for t
   <img src="docs/art/update-test-light.svg" alt="Blind test: from version 2.21 to 2.31, 1,473 of 1,698 classes were found again (87%) and 4 were wrong; from 2.21 to 2.51, 1,344 of 1,685 (80%) and 10 were wrong. Improved since, not blind: 1,519 (89%) with 6 wrong, and 1,420 (84%) with 15 wrong." width="100%">
 </picture>
 
-In each test, one of the roughly 2,600 graded finds that the tool called sure was wrong. The rules of the blind test had been tuned on 2.31 and 2.51, but not on 2.21. The hard part is what an update itself changed: of 103 such classes in 2.51, the blind test found 53 and the improved rules find 75. This is one game, and only a version that nobody has looked at yet can show how much of the gain holds elsewhere. [All the numbers](docs/LIVING-WORLD.md#measured).
+In each test, one of the roughly 2,600 graded finds that the tool called sure was wrong. The rules of the blind test had been tuned on 2.31 and 2.51, but not on 2.21. The hard part is what an update itself changed: of 103 such classes in 2.51, the blind test found 53 and the improved rules find 75. This is one game, and only a version that nobody has looked at yet can show how much of the gain holds elsewhere. [All the numbers](docs/LIVING-WORLD-DETAILS.md#measured).
 
 ## The rules it keeps
 
@@ -143,8 +129,9 @@ In each test, one of the roughly 2,600 graded finds that the tool called sure wa
 
 | I want to | Read |
 | --- | --- |
-| Map a new game | [First look](docs/FIRST-LOOK.md), [finding things](docs/FINDING-THINGS.md), [offline index](docs/OFFLINE-INDEX.md) |
-| Work with an AI model | [AI assistants](docs/AI-ASSISTANTS.md), [Autopilot](docs/AUTOPILOT.md), [run directions](run-directions/README.md) |
+| Learn how it works | [Start here](docs/START-HERE.md) |
+| Map a new game | [First look](docs/FIRST-LOOK.md), [the folder pass](docs/AUTOPILOT.md#start-with-a-game-folder), [address library](docs/LIBRARY.md), [finding things](docs/FINDING-THINGS.md), [offline index](docs/OFFLINE-INDEX.md) |
+| Work with an AI model | [AI assistants](docs/AI-ASSISTANTS.md#start-with-a-game-folder), [Autopilot](docs/AUTOPILOT.md), [run directions](run-directions/README.md) |
 | Use the Windows app | [Desktop](docs/DESKTOP.md), [workbench](docs/WORKBENCH.md) |
 | Connect my framework | [Frameworks](docs/FRAMEWORKS.md), [address packages](docs/ADDRESS-PACKAGES.md), [Mini EXT starter](examples/mini-ext/README.md) |
 | Prove what a function does | [Investigations](docs/INVESTIGATIONS.md), [labelled trials](docs/DIFFERENTIAL.md), [comparisons](docs/COMPARISONS.md) |
@@ -157,6 +144,7 @@ Rust stable with the MSVC toolchain (`x86_64-pc-windows-msvc`). Pure-Rust crates
 ```
 cargo test --workspace
 scripts/content-guard.sh
+python3 scripts/check-docs.py
 python3 scripts/release-guard.py deps
 python3 scripts/release-guard.py provenance
 pwsh -File scripts/check-proxy-exports.ps1   # Windows, MSVC developer prompt

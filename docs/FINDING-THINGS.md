@@ -1,21 +1,8 @@
 # Finding things in a game
 
-The long version of the [README](../README.md): every way to start, and what each command does. Everything here is developer only and stays on your PC.
+What each command does, for looking things up. Everything here is developer only and stays on your PC.
 
-## Start with a game folder
-
-Close the game and give the AI you already use the installation folder. From this checkout, build the developer tools once and run the following in PowerShell.
-
-```powershell
-cargo build --release --locked -p sledgehammer-discover -p sledgehammer-autopilot -p sledgehammer-mcp
-.\target\release\sledgehammer-discover.exe game "D:\Games\Example"
-```
-
-Sledgehammer looks for the main Windows x64 executable, checks engine packs and restrictions, indexes the selected build and returns a private report path and the next goals to investigate. It reuses the same project on repeat visits. If a choice is ambiguous, use `--exe` with one of the listed paths. Folder mode uses the offline indexer's 512 MiB executable limit.
-
-An AI with [stdio MCP support](AI-ASSISTANTS.md#start-with-a-game-folder) can start directly with `sledgehammer-mcp --game-dir "D:\Games\Example"` (redacted by default; add `--local-context` on your local PC to expose game strings, RTTI class names, registry names, cached Ghidra `decompile_target`, `plan_live_check`, and `export_preview`) and call `game_start`. No separate model account, mission file or prepared project is required. Try asking “How does this game save progress? Check a rival explanation and tell me what remains unknown.” The assistant can inspect the EXE and selected companion modules, check leads and queue them for review. For a local CLI start, run `sledgehammer-discover game "D:\Games\Example" --local-context --question "How does this game save progress?"` (omit `--local-context` to stay redacted). [Folder discovery](AUTOPILOT.md#start-with-a-game-folder) stays offline, leaves the game files untouched, and reports local `goals_mcp_argv` and `live_handoff` readiness when you are ready to step into a live session.
-
-In the [Windows workbench](WORKBENCH.md), drop an unregistered game folder on Desktop. When Desktop identifies a single target, choose **Copy AI prompt** for a terminal assistant or **Copy MCP config** for a stdio client (optionally tick **Include local strings & RTTI (--local-context)**). Both include private local paths.
+**New here?** Read [Start here](START-HERE.md) first. To hand a whole game folder over, use [the folder pass](AUTOPILOT.md#start-with-a-game-folder), or let [an AI model](AI-ASSISTANTS.md#start-with-a-game-folder) drive it.
 
 ## Open Desktop or an existing project
 
@@ -85,6 +72,21 @@ Start with the [read-only investigation workflow](INVESTIGATIONS.md), including 
 
 [`sqlite`](SQLITE.md) finds the SQLite library inside a game's program file, its version and its functions, with no signature: SQLite carries a list of its own functions whose order never changes.
 
+### Smaller commands
+
+These answer one narrow question each. All of them read files only, except that `propagate` also writes leads into your project.
+
+| Command | What it tells you |
+| --- | --- |
+| `self-check <game.exe>` | Whether discovery works on this program: it samples functions, proposes signatures for them and checks that they lead back |
+| `rtti-trust --exe <game.exe>` | Whether the class names in the program can be relied on for matching. Scrambled names count only with `--against <other.exe>`, when they repeat in a second build |
+| `fog --exe <game.exe>` | Where reading the file has to stop without guessing: jumps and calls whose target is worked out at run time, and bytes that do not decode |
+| `propagate --project <dir> --exe <game.exe>` | Which other functions handle the same type, starting from the goals you have already observed or approved. The results are leads and approve nothing |
+| `lifecycle <os-events.json>` | Which function stands for a save, or for a load with `--kind load`, from the file accesses in a recording. `--test` checks the choice on a second session |
+| `import-marks --marks <session.jsonl> ...` | Nothing by itself: it turns a framework's marks of when an action happened into a plan for [labelled trials](DIFFERENTIAL.md) |
+
+`sledgehammer-discover help` lists their options.
+
 ## From a lead to a reviewed ID
 
 Use [differential discovery](DIFFERENTIAL.md) to rank locations from labeled training sessions, [inspect structural evidence](STRUCTURE.md) (including the opt-in managed Ghidra 12.2 + Temurin JDK 25 `toolchain`, bounded P-Code `decompile`, clean-room live structural metadata harvesting, two-build `struct-diff`, `rtti-targets`, and `object-graph`) and freeze a prediction for a fresh session. Import reflection and property schemas with [`read-reflection`](READERS.md), synthesize orthogonal locators and structure-assisted repairs with `synth-locators` and `patch-diff` under [signature agreement rules](AGREEMENT.md), compile stripped O(1) runtime tables with `compile-runtime`, and run the [framework acceptance suite](INVESTIGATIONS.md#run-the-acceptance-suite) with the sibling Fable-EXT checkout and [controlled benchmark](BENCHMARK.md). [Conflicting signatures](AGREEMENT.md) block automatic migration.
@@ -151,7 +153,7 @@ if ($LASTEXITCODE -in 0,2) { Start-Process "D:\Research\Example\report.html" }
 
 Reopen `report.html` offline without scanning. [The report guide](OFFLINE-INDEX.md#open-a-private-discovery-report) explains coverage, search, verification and partial results. Share only the snapshot's `counts.json`.
 
-With matching leaf recordings, [compare naming suggestions](OFFLINE-INDEX.md#compare-naming-suggestions) on a reproducible sample. Review direct evidence and added context side by side, follow citations and save private ratings.
+With matching leaf recordings, [compare naming suggestions](NAMING-REVIEW.md#compare-naming-suggestions) on a reproducible sample. Review direct evidence and added context side by side, follow citations and save private ratings.
 
 ## Exact name lookup
 

@@ -1,5 +1,7 @@
 # Optional assistants over stdio
 
+New to Sledgehammer? Read [Start here](START-HERE.md) first.
+
 ## Start with a game folder
 
 Use this mode when the AI you already have should investigate a Windows x64 single-player game. Close the game first. Run the following from a writable directory outside the installation. In a portable workbench, set `$mcp` to `'.\sledgehammer-mcp.exe'`.
@@ -185,7 +187,7 @@ There it also offers the live recipes. `recipe_starter` (`goal`) gives the start
 
 `plan_next` and `follow_plan` take the recipes from the run's own plan. `plan_next` is read-only: for each phase it says where every goal stands and why, and gives the recipe that comes next. `follow_plan` (`max_recipes`) runs those recipes one after another in the live session that is up, until nothing is ready or something needs a decision. See "Following the plan" in `docs/AUTOPILOT.md`.
 
-A recipe's `mutate` step is the mutation check: it writes a test value to an address the session's scan found, waits for the screen to show it, and always restores the original (see "Mutation check" in `docs/AUTOPILOT.md`). There is no tool that reads or writes game memory for the model: `live_write` is not offered in an Autopilot run, and the step opens it for its own single call.
+A recipe's `mutate` step is the mutation check: it writes a test value to an address the session's scan found, waits for the screen to show it, and always restores the original (see "Mutation check" in [the hunts guide](AUTOPILOT-HUNTS.md#mutation-check)). There is no tool that reads or writes game memory for the model: `live_write` is not offered in an Autopilot run, and the step opens it for its own single call.
 
 With `[settings] input_pause = true` the live link also gets the user-input guard (`{"cmd":"input_guard","on":true}`, sent by the session driver): keyboard or mouse input that the recorder did not send latches it, and the next live call (or `live_session_status`) is refused with a text saying the owner touched the controls. The session is then ended (`foreign_input`), the trial in progress is void, and the run is paused; end your session and the owner resumes it. The guard sees neither key names nor positions, and a gamepad is not covered. See "The user-input guard" in `docs/AUTOPILOT.md`.
 

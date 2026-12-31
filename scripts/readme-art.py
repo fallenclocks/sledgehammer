@@ -218,7 +218,7 @@ def architecture(c):
 
 
 def update_test(c):
-    # docs/LIVING-WORLD.md, "Matching versions": both program files, names hidden. In the
+    # docs/LIVING-WORLD-DETAILS.md, "Matching versions": both program files, names hidden. In the
     # blind test the rules were written down before the older version was scanned. The later
     # rules were improved on these same three versions.
     groups = [("Blind test", "rules fixed before version 2.21 was scanned", "ember",
