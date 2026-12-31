@@ -25,6 +25,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: Guard against game files, binaries and local recon scratch
         run: scripts/content-guard.sh
+      - name: Links between the guides, and a guide for every command
+        run: python3 scripts/check-docs.py
 
   licenses:
     name: Dependency licenses

@@ -1,8 +1,8 @@
 # Sledgehammer architecture
 
-Sledgehammer is a shared Rust runtime for Windows x64 single-player game modding frameworks. Its first release is a port of proven, engine-independent plumbing from [fable-ext](https://github.com/fallenclocks/fable-ext): the proxy DLL bootstrap, the single-player safety gate, crash isolation, function hooks, and swapchain and file I/O hooks. A new hook engine, an address database and developer recon tools come later and never block a framework's release.
+Sledgehammer is a shared Rust runtime for Windows x64 single-player game modding frameworks. Its first release is a port of proven, engine-independent plumbing from [fable-ext](https://github.com/fallenclocks/fable-ext): the proxy DLL bootstrap, the single-player safety gate, crash isolation, function hooks, and swapchain and file I/O hooks. The developer tools that map a game and carry the map over a patch live in the same repository and never ship to players. A new hook engine and an address database come later.
 
-This document describes the target architecture and the order it is built in. Status labels are **planned** (not written yet), **in progress** and **done**. Everything below is planned unless a section says otherwise.
+This document describes what is built and what is still planned. The runtime of release 1, discovery (release 1b) and most developer tools are built. What isn't is marked **planned**: the planned crates in [section 4](#4-crate-map) and most of [section 7](#7-later-runtime-work).
 
 - Target: `x86_64-pc-windows-msvc`, single-player PC games. Pure-Rust crates also build and test on Linux.
 - Language: Rust (edition 2021, resolver 2) plus a small MSVC C shim for structured exception handling (SEH).
@@ -15,7 +15,7 @@ Sledgehammer is a library for framework authors. Two frameworks motivated it:
 
 | Framework | Engine | Role of Sledgehammer |
 | --- | --- | --- |
-| [fable-ext](https://github.com/fallenclocks/fable-ext) (`fablex`) | ForzaTech (Fable), DX12 | First consumer. Links Sledgehammer behind a config switch and adopts it only if a multi-game gate passes. |
+| [fable-ext](https://github.com/fallenclocks/fable-ext) (`fablex`) | ForzaTech (Fable), DX12 | First consumer. Runs on Sledgehammer by default and keeps its own code behind a config switch as a fallback. |
 | [backlot](https://github.com/fallenclocks/backlot) | RAGE (Red Dead Redemption 2), DX12 and Vulkan | Later consumer. Contributes its gate checks and its pure-Rust detour code. |
 
 **Mods never see Sledgehammer.** A mod builds on its framework's own ABI (the fablex ABI for Fable mods), and `sledgehammer-abi` stays internal to frameworks. Sledgehammer never prints error codes to players: it returns structured status values ([`ShStatus`](#71-status-values)) and gate reasons, and each framework maps them to its own player-facing codes (fable-ext's `FX-xxxx` codes, for example).
@@ -36,88 +36,109 @@ These rules are inherited from fable-ext and are not negotiable.
 
 ## 3. Release plan
 
-The first release exists to pass one gate. Everything that isn't needed for that gate comes after it.
+The first release exists to pass one gate. The hook engine and the address database wait until after it.
 
-| Release | Contents | Gate |
-| --- | --- | --- |
-| **1. Port** | `-abi`, `-seh` (with crashwatch), `-hook` (MinHook backend), `-io` (swapchain and file hooks), `-proxy` (with the safety gate), `-rt`, `tests/dummy-dx12-host`, a test core DLL and self-test profiles | fable-ext's self-test and overlay check pass on the Sledgehammer path in Cyberpunk 2077, RDR2 and Forza Horizon 6, with no regression against fable-ext's current path. Revision frozen Jan 8, 2027; decision by Jan 25, 2027. |
-| **1b. Discovery** (decided Dec 11, 2026: before launch) | `-scan` (player: PE parsing, byte patterns, string, vtable and field signatures, RTTI enumeration, startup resolution of named anchors with a per-build cache) and `-discover` (developer: discovery, regeneration, patch-day repair, drills, and the `sledgehammer-discover` command), ported from fable-ext's address library | Ported tests pass in CI; fable-ext's address library calls these crates with its `fablex-ids.json` format unchanged; `survey` and `drill` tried on RDR2, Cyberpunk 2077 and Forza Horizon 6 EXEs before Feb 18. |
-| **2. New hook engine** | Pure-Rust `iced-x86` hook backend behind the same trait, mid-function register-context hooks, detour chaining, VTable shadowing, Vulkan swapchain hooks | In-game reports on each framework. Swapped in for fable-ext only after Fable's first patch. |
-| **3. Hosting and address database** | C host ABI (`SledgehammerHostV1`) and guest lifecycle if hosting is chosen, hot-reload slots, `sledgehammer-mem`, `.shdb` | Decided before fablex ABI 1.0. `.shdb` may sit behind a framework's ID table as a backend, never replace it. |
-| **4. Developer tools** | `forge`, `cfg`, `dehash`, `emu`, `graph`, `mcp`, live probes | A separate developer release. Never in a framework download. |
+| Release | Status | Contents | Gate |
+| --- | --- | --- | --- |
+| **1. Port** | Built; gate open | `-abi`, `-seh` (with crashwatch), `-hook` (MinHook backend), `-io` (swapchain and file hooks), `-proxy` (with the safety gate), `-rt`, `tests/dummy-dx12-host`, a test core DLL and self-test profiles | fable-ext's self-test and overlay check pass on the Sledgehammer path in Cyberpunk 2077, RDR2 and Forza Horizon 6, with no regression against fable-ext's current path. Revision frozen Jan 8, 2027; decision by Jan 25, 2027. |
+| **1b. Discovery** (decided Dec 11, 2026: before launch) | Built | `-scan` (player: PE parsing, byte patterns, string, vtable and field signatures, RTTI enumeration, startup resolution of named anchors with a per-build cache) and `-discover` (developer: discovery, regeneration, patch-day repair, drills, and the `sledgehammer-discover` command), ported from fable-ext's address library | Ported tests pass in CI; fable-ext's address library calls these crates with its `fablex-ids.json` format unchanged; `survey` and `drill` tried on RDR2, Cyberpunk 2077 and Forza Horizon 6 EXEs before Feb 18. |
+| **2. New hook engine** | Vtable shadowing is built, the rest is planned | Pure-Rust `iced-x86` hook backend behind the same trait, mid-function register-context hooks, detour chaining, VTable shadowing, Vulkan swapchain hooks | In-game reports on each framework. Swapped in for fable-ext only after Fable's first patch. |
+| **3. Hosting and address database** | Planned | C host ABI (`SledgehammerHostV1`) and guest lifecycle if hosting is chosen, hot-reload slots, `sledgehammer-mem`, `.shdb` | Decided before fablex ABI 1.0. `.shdb` may sit behind a framework's ID table as a backend, never replace it. |
+| **4. Developer tools** | Built, except `forge` and the `graph` database | Hash reversal, control flow, the interpreter, the MCP server, live probes, `forge`, `graph` | A separate developer release. Never in a framework download. |
 
-Fable dates that drive this plan: Early Access Feb 18, 2027, launch Feb 23, 2027, first patch about March 2027. fable-ext keeps its current plumbing compiled in as a fallback through launch week.
+Fable dates that drive this plan: Early Access Feb 18, 2027, launch Feb 23, 2027, first patch about March 2027. fable-ext keeps its own plumbing compiled in as a fallback through launch week.
 
 ## 4. Crate map
 
-The workspace is an acyclic tier graph, as in backlot and fable-ext. A crate may depend only on crates in lower tiers.
+The workspace has no dependency cycles. A crate depends only on crates in its own tier or a lower one.
 
 | Tier | Crate | Ships to players | Release | Role |
 | --- | --- | --- | --- | --- |
-| T0 | `sledgehammer-abi` | Yes (inside a framework) | 1 (done: `ShStatus`) | `#![no_std]`, `#![forbid(unsafe_code)]` types shared with frameworks: status values, gate reasons, hook handles, later the host ABI |
-| T0 | `sledgehammer-shdb` | Reader only | 3 | Reader, writer and verifier for the `.shdb` address and field-offset database |
+| T0 | `sledgehammer-abi` | Yes (inside a framework) | 1 | `#![no_std]`, `#![forbid(unsafe_code)]` types shared with frameworks: status values, gate reasons, hook handles, later the host ABI |
 | T0 | `sledgehammer-trace` | No | 1b | Gameplay trace format, episodes, trace queries, narration transcript parsing/alignment (`narration`), and play scripts (`script`: timed input with markers and `screenshot` steps, and the keys an unattended script may not press) |
 | T3 | `sledgehammer-recorder` | No | 1b | Background sampling recorder that writes traces, live harvests, metadata-only `sledgehammer.structure/2` batches, developer-only synchronized `AudioRecorder` WAV + `sledgehammer.audio-sync/1` capture (`audio`), play-script replay and pictures of the game window for AI sessions (`player`, `capture`, `shots`), [recording a game from outside while somebody plays](PLAY.md) (`outside`, `sheets`, the program `sledgehammer-play`), and watchpoint-to-`FieldInsn` promotion (`watch_promote`) (Windows) |
 | T1 | `sledgehammer-scan` | Yes | 1b | PE parsing (`.pdata` chained fragments, `preferred_image_base`), byte patterns, signatures (`FieldDisp` and pure-Rust `#![forbid(unsafe_code)]` x64 decoder `x64` for `FieldInsn`), RTTI enumeration, named anchors, `ResolvePolicy`, stripped O(1) `RuntimeTable` (`sledgehammer.runtime-table/1`), the binary table reader `shrt::ShrtTable` (`.shrt`, format 1; resolves with hashed entry checks, `PrologueCheck::classify`), and `DomainQuarantine`. No OS dependencies, no `unsafe` |
-| T1 | `sledgehammer-cfg` | No | 4 | PE snapshot loader, control-flow canonicalizer (RTTI and vtable crawling now live in `-scan`) |
-| T1 | `sledgehammer-dehash` | No | 4 | String harvesting and batch hash reversal |
+| T1 | `sledgehammer-index` | No | 1b | What one build holds: catalog, call graph, control flow, hash reversal (`dehash`), classes, types, names with their evidence, engine packs and the private project store |
+| T2 | `sledgehammer-goals` | No | 1b | Goal catalogs, goal-driven search in a project and export bundles for a framework's address library |
+| T2 | `sledgehammer-diff` | No | 1b | Two builds: function matching, structural comparison, patch-day repair, library subtraction and checks of engine packs |
 | T2 | `sledgehammer-emu` | No | 1b | x86-64 interpreter for a game's own code, run as data: whole-binary behaviour comparison for `sledgehammer-diff`, [calling every function in a frozen copy of a running game](FROZEN.md), and [reading the game's own list of types](GAME-TYPES.md) from one |
-| T1 | `sledgehammer-graph` | No | 4 | Evidence-graded knowledge database (SQLite) |
 | T2 | `sledgehammer-discover` | No | 1b | [A first look at an unmapped game](FIRST-LOOK.md), [a map of the world from memory copies](LIVING-WORLD.md) (`living`), [what changed while somebody played](PLAY.md) (`play`), discovery, regeneration, patch-day repair and drills, managed Ghidra P-Code toolchain/runner (`toolchain`, `ghidra`, `structure_v2`), two-build `struct_diff`, RTTI `object_graph`, `reflection` reader and its live seam (`reflection_live`: `LiveReflectionReader` over `GuardedMemory`), registries read from live descriptor objects (`live_registry`: grouped by vtable, read as name and function or offset; live-link `registries` request and MCP `live_registries`), engine packs (`engine_pack`: `loaded_image` walk recipes run in the game through the live-link `walk` request and MCP `live_pack_run`), registries from static initializers (`initializers`: initializer tables, straight-line evaluation, registrars, builder chains), `reflection_scan` (`sledgehammer.reflection-scan/1`), `address_db` (`sledgehammer.address-db/1`), `memory_db` (the address database from the running game's module copy: unwind-code prologue check, virtualised entries, no code bytes, `sledgehammer.memory-db-report/1`), `match_builds` (`sledgehammer.match-builds/1`), `auto_bind`, the `.shrt` writer `shrt_writer` (`shrt-pack`, `shrt-dump`), `narration_report` (`sledgehammer.narration-report/1`), `narration_trials` (`trials calibrate|discover|confirm`: labels from speech snapped to markers on the trace clock, a plan fixed in advance and hashed into every result, a permutation family threshold, a frozen short list confirmed on fresh sessions), run directions (`run_directions`: `sledgehammer.run-directions/1`, the states, actions and wishes of one game that a framework passes in so an AI model can run a session; `directions check|brief|plan` orders the wishes into seeded trials with controls and compiles them to a play script), `locator_synth` (`/OPT:ICF` tagging + `iced_x86` prologue capture), `patch_with_structure_diff`, `live::harvest_structure`, and the `sledgehammer-discover` CLI |
 | T4 | `sledgehammer-mcp` | No | 1b / 4 | MCP tool server for the AI naming stage, trace queries, play-script checks, `live_promote_watchpoint` (live sessions only), developer-started AI sessions (`live_screenshot`, `live_play`; with `--directions` the `session_*` tools of a directed session and its journal `sledgehammer.ai-session/1`), and read-only `--research-only` conflict triage (`triage_conflicts`, `inspect_struct_diff`, `inspect_object_graph`); live-probe tools behind `dev-` features |
+| T4 | `sledgehammer-desktop` | No | 1b | The [Windows app](DESKTOP.md) for local projects. It has its own Cargo workspace |
 | T3 | `sledgehammer-autopilot` | No | Autopilot Wave A | Autopilot harness ([AUTOPILOT.md](AUTOPILOT.md)): the strict mission file (`sledgehammer.autopilot-mission/1`), run folders (`sledgehammer.autopilot-state/1`), the locked append-only journal and its resume point, the stop rules, recon with the game closed (`sledgehammer.autopilot-recon/1`: engine-pack hazards, opaque code ranges, the install's anti-cheat and store check, the live verdict), the fence (`fence`: live verdict, tool-call checks, `content_check` before a push), the deterministic first pass of the `none` backend (`playbook`: `sledgehammer.autopilot-first-pass/1`), the model runner (`none` and `claude-code` backends, the lead session and helper calls with their checked JSON answers), the run policy (`policy`: `sledgehammer.autopilot-run-policy/1`), the trust ledger that counts clean runs (`trust`: `sledgehammer.autopilot-trust/1`), the play score of a run that reached the game (`score::play`: `sledgehammer.autopilot-play-score/1`), and the `sledgehammer-autopilot` CLI with the owner's `trust` and `revert`. `sledgehammer-mcp` links it for its `--autopilot` mode |
 | T2 | `sledgehammer-seh` | Yes | 1 | SEH shim, guarded calls, panic catching, crashwatch |
 | T2 | `sledgehammer-hook` | Yes | 1 (MinHook), 2 (iced-x86) | `HookBackend` trait and its backends, declarative `HookMechanism`, `guarded_create` ICF guardrails, `IntraFuncCallSiteHook` (`E8 rel32` call-site patching, reaching far detours through `relay` stubs allocated within 2 GiB), non-`.text` vtable primitives (`InstanceShadowVtable`, `RdataVtableSlotGuard`), and lock-free `PatchLedger` (`sledgehammer.patch-ledger/1`) |
+| T1 | `sledgehammer-gate` | Yes | 1 | The [single-player safety gate](#53-safety-gate) |
 | T2 | `sledgehammer-io` | Yes | 1 (DX12, files, save bus), 2 (Vulkan) | Swapchain hooks, frame clock, callback multiplexer, save-boundary callback bus (`save`), `CreateFileW` and DirectStorage hooks |
-| T2 | `sledgehammer-mem` | Allocator and TLS bridge only | 3 | Engine allocator and TLS context bridge |
-| T3 | `sledgehammer-proxy` | Yes | 1 | Proxy DLL bootstrap and the single-player safety gate |
+| T3 | `sledgehammer-proxy` | Yes | 1 | Proxy DLL bootstrap |
+| T4 | `sledgehammer-proxy-dll` | Yes | 1 | The proxy as a DLL with Sledgehammer's own layout |
 | T3 | `sledgehammer-rt` | Yes | 1 | Build identity, import scan, staged boot, and verified O(1) `RuntimeSession` (`session`) |
-| T4 | `sledgehammer-forge` | No | 4 | Offline pipeline and `.shdb` compiler (CLI) |
+
+These crates are **planned**. None of them exists yet:
+
+| Crate | Ships to players | Release | Role |
+| --- | --- | --- | --- |
+| `sledgehammer-shdb` | Reader only | 3 | Reader, writer and verifier for the `.shdb` address and field-offset database |
+| `sledgehammer-mem` | Allocator and TLS bridge only | 3 | Engine allocator and TLS context bridge |
+| `sledgehammer-graph` | No | 4 | Evidence-graded knowledge database (SQLite) |
+| `sledgehammer-forge` | No | 4 | Offline pipeline and `.shdb` compiler (CLI) |
 
 `-proxy` and `-rt` are **libraries first, each with a thin `cdylib` shell**. A framework that links Sledgehammer (fable-ext for launch) uses the libraries and builds its own proxy and core DLLs. The shells exist for the standalone test core and for a framework that might later choose to be hosted.
 
 ```mermaid
 flowchart TD
-  abi[sledgehammer-abi T0]
-  seh[sledgehammer-seh T2]
-  hook[sledgehammer-hook T2]
-  io[sledgehammer-io T2]
-  proxy[sledgehammer-proxy T3]
-  rt[sledgehammer-rt T3]
-  seh --> abi
-  hook --> abi
-  io --> abi
-  io --> hook
-  proxy --> abi
-  proxy --> seh
-  gate[sledgehammer-gate T2]
-  gate --> abi
-  rt --> abi
-  rt --> gate
-  rt --> hook
-  rt --> io
-  rt --> scan
-  rt --> seh
-  scan[sledgehammer-scan T1]
-  discover[sledgehammer-discover T2]
-  discover --> scan
-  mcp[sledgehammer-mcp T4]
-  mcp --> discover
-  mcp --> scan
-  trace[sledgehammer-trace T0]
-  mcp --> trace
-  recorder[sledgehammer-recorder T3]
-  recorder --> trace
-  recorder --> scan
-  recorder --> seh
+  subgraph player[Ships to players]
+    proxy-dll
+    proxy
+    rt
+    io
+    hook
+    seh
+    gate
+    abi
+    scan
+  end
+  subgraph dev[Developer only]
+    desktop
+    mcp
+    autopilot
+    recorder
+    discover
+    diff
+    goals
+    emu
+    index
+    trace
+  end
+  desktop --> discover
+  mcp --> autopilot
   mcp --> recorder
+  autopilot --> discover
+  recorder --> discover
+  recorder --> io
+  recorder --> seh
+  discover --> diff
+  discover --> goals
+  diff --> emu
+  goals --> index
+  emu --> gate
+  emu --> index
+  index --> scan
+  index --> trace
+  proxy-dll --> proxy
+  rt --> gate
+  rt --> io
+  rt --> seh
+  io --> hook
+  hook --> scan
+  gate --> abi
 ```
 
-Release 1 and 1b crates and their dependencies. Arrows point from a crate to what it depends on.
+Every crate that exists, without the `sledgehammer-` in its name. Arrows point from a crate to what it depends on. An arrow is left out where another path already leads there.
 
 ## 5. Release 1 runtime
 
-Release 1 copies code from fable-ext rather than moving it: fable-ext keeps its own copy until the gate passes. Each port records its fable-ext source path and commit in [THIRD-PARTY.md](../THIRD-PARTY.md). The source commit at the time of writing is fable-ext `main` at `fb986d3`. Every FX code in ported code is replaced by a status value or a reason enum.
+Release 1 copies code from fable-ext rather than moving it: fable-ext keeps its own copy as a fallback through launch week. Each port records its fable-ext source path and commit in [THIRD-PARTY.md](../THIRD-PARTY.md). The source commit at the time of writing is fable-ext `main` at `fb986d3`. Every FX code in ported code is replaced by a status value or a reason enum.
 
 ### 5.1 Extraction map
 
@@ -237,7 +258,7 @@ Resolving IDs to addresses is the framework's job. Sledgehammer only ever receiv
 
 **Swapchain.** Hooks on DXGI and D3D12 swapchain creation, `Present`, `Present1`, `ResizeBuffers`, `ResizeBuffers1` and `SetColorSpace1`, with HDR10/scRGB classification and a frame clock. The first `Present` is also where Stage 1 boot runs.
 
-Status: **done** for hosted CI (`sledgehammer-io::swapchain`, tested on WARP in its own tests and inside the dummy host, both when the hooks go in before the swapchain exists and when they arrive late and use a probe swapchain). Real-game runs come with Phase 2. The framework gets `SwapchainEvent`s (created, present, before and after resize, color space) through the multiplexer instead of fable-ext's direct overlay calls, and per-frame callbacks through `frame::frame_hooks`.
+Status: **done** for hosted CI (`sledgehammer-io::swapchain`, tested on WARP in its own tests and inside the dummy host, both when the hooks go in before the swapchain exists and when they arrive late and use a probe swapchain). The [self-test](#9-testing) checks the same hooks in real games. The framework gets `SwapchainEvent`s (created, present, before and after resize, color space) through the multiplexer instead of fable-ext's direct overlay calls, and per-frame callbacks through `frame::frame_hooks`.
 
 **Callback ordering.** Every engine-facing callback goes through a lock-free priority multiplexer (`ArcSwap`, ascending priority), ported unchanged so fable-ext's ordering doesn't change.
 
@@ -262,7 +283,7 @@ Status: **done** for release 1. The core DLL's bootstrap export calls Stage 0; `
 
 ## 6. Developer tooling
 
-Developer tools help find addresses and understand engines offline. They never ship in a framework download, and they are release 4. The rules come first because they shape the design.
+Developer tools help find addresses and understand engines offline. They never ship in a framework download. The rules come first because they shape the design.
 
 - **Live probes are left out at compile time.** `invoke_sandbox`, `inspect_object`, `diff_watch` and the named-pipe server exist only behind a Cargo feature that release builds never enable. A CI check fails if a release DLL contains pipe-server symbols. A pipe that runs arbitrary native calls inside a player's game would rightly be flagged by malware review.
 - **SEH is a safety net, not a guarantee.** A probe that faults may leave game state half-changed. Never continue into a save after a caught fault.
@@ -307,23 +328,26 @@ An out-of-process Model Context Protocol server on stdio that exposes offline pr
 
 ### 6.3 Evidence tiers
 
-Every symbol and field in `sledgehammer-graph` carries a provenance tier:
+Every name in the name book (`sledgehammer_index::naming`) carries a grade. Better evidence always wins, and the list runs from weakest to strongest:
 
-1. `StaticGuess`: inferred from static analysis or naming. Never used for code generation.
-2. `ArchiveMatched`: matched against a reflection descriptor, data schema hash or RTTI vtable.
-3. `Emulated`: behaviour verified in the emulator.
-4. `LiveTraced` records a legacy attribution from samples. It provides no independent confirmation of meaning.
-5. `MutationVerified`: confirmed by a stored assertion that changes state and checks the result.
+1. `AiProposed`: a model's suggestion. Never enough to bind a name.
+2. `LiveTraced`: a legacy attribution from recorded activity. Never enough either.
+3. `RttiSlot`: a slot in a class's vtable. The class is certain, the purpose is not.
+4. `SelfNamed`: the function's own logs or assertions [say the name](SELF-NAMES.md).
+5. `RegistryHash`: the engine's own registry pairs the function with a hashed name.
+6. `RegistryName`: the engine's own registry pairs the function with this name.
+7. `ArchiveMatched`: the name matches a public archive of the same engine or library.
+8. `MutationVerified`: changing its inputs or outputs in the game had the predicted effect.
 
-The present name book treats legacy trace attributions as suggestions below RTTI. They cannot authorize a released mapping. The planned database must keep observed activity, semantic verification and approval of the usage contract separate.
+A grade says where a name comes from. It does not approve an ID for a framework: that takes a separate review. The planned database must keep observed activity, semantic verification and approval of the usage contract apart in the same way.
 
 ## 7. Later runtime work
 
-These are designed but not built until after their gates in [section 3](#3-release-plan). Their designs may change before then.
+Status values and the save callbacks below are built. The rest is **planned**: it is designed, waits for its gate in [section 3](#3-release-plan) and may change before then.
 
 ### 7.1 Status values
 
-`ShStatus` is already in `sledgehammer-abi` and is used from release 1. Values are only ever added, never renumbered.
+`ShStatus` is in `sledgehammer-abi`. Values are only ever added, never renumbered.
 
 | Value | Meaning |
 | --- | --- |
@@ -338,6 +362,8 @@ These are designed but not built until after their gates in [section 3](#3-relea
 
 ### 7.2 `iced-x86` hook backend
 
+Status: **planned**.
+
 A pure-Rust backend for the same `HookBackend` trait, built from backlot's `backlot-native/src/detour.rs` (prologue analysis and RIP-relative relocation with `iced-x86` 1.21). It replaces MinHook only after Fable's first patch, and only once in-game reports pass. What it adds over MinHook:
 
 - **Mid-function register-context hooks.** A generated thunk saves `rflags`, the general-purpose registers and `xmm0` to `xmm15` into a `#[repr(C)]` `HookContext`, calls the callback, writes back registers the callback changed, runs the relocated instructions and resumes. This reaches code that the compiler inlined deep inside a large function.
@@ -348,6 +374,8 @@ A pure-Rust backend for the same `HookBackend` trait, built from backlot's `back
 Detours prefer a 5-byte `E9 rel32` jump to a relay allocated within ±2 GiB, falling back to a 14-byte `FF 25` absolute jump only when the prologue is long enough and no nearby memory is free.
 
 ### 7.3 Host ABI and hot reload
+
+Status: **planned**.
 
 If a framework chooses to be hosted rather than to link, `sledgehammer_rt.dll` would load the framework's core DLL and hand it a `SledgehammerHostV1` table: resolve symbol and field offset, bind and unbind detours and mid-function hooks, run a callback under SEH, and get the engine allocator. The core DLL would export a fixed lifecycle (`sh_guest_abi_version`, `sh_guest_init`, `sh_guest_on_tick`, `sh_guest_prepare_hot_unload`, `sh_guest_shutdown`), and generational forwarding slots would let it be reloaded without restarting the game.
 
@@ -361,9 +389,13 @@ Mods that put their own IDs or components into live engine structures can corrup
 
 ### 7.5 `sledgehammer-mem`
 
+Status: **planned**.
+
 An allocator and thread-local-storage bridge, so that objects inserted into engine-owned containers are allocated and freed by the engine's own allocator. Finding that allocator is per-engine work for the developer tools, so this comes with release 3. Only the allocator and TLS bridge ship to players; the memory classifier used by `inspect_object` is developer-only.
 
 ### 7.6 `.shdb` address and field-offset database
+
+Status: **planned**. Today [`.shrt` runtime tables](#51b-discovery-sledgehammer-scan-and-sledgehammer-discover) carry one build's addresses.
 
 A compact binary database that maps stable names to addresses and struct field offsets, with several independent ways to find each entry so that it survives game patches:
 
@@ -401,14 +433,14 @@ What compatibility means in practice:
 
 ## 10. Integration into fable-ext
 
-fable-ext takes Sledgehammer in through its own interfaces, so mods never notice the switch. This work happens in the fable-ext repository.
+fable-ext takes Sledgehammer in through its own interfaces, so mods never notice the switch. This work happens in the fable-ext repository. The switch exists and its default is `sledgehammer`; the old path stays until after launch.
 
 1. Pin Sledgehammer as a git dependency at an exact revision. Keep `cargo-deny`, license notices and the third-party list green.
-2. Add a config switch (`[core] runtime = "fablex" | "sledgehammer"`) that selects the backend. The default stays `fablex` until the gate passes, and the switch is exclusive at startup.
+2. Add a config switch (`[core] runtime = "fablex" | "sledgehammer"`) that selects the backend. The switch is exclusive at startup.
 3. Implement fable-ext's hook and crash traits on `sledgehammer-hook`, `-seh` and `-io`. Map status values and gate reasons to FX codes. Keep the fablex ABI, FX codes and multiplexer ordering unchanged.
 4. Boot through `sledgehammer-proxy` and `-rt` **linked** into `fablex_core.dll`, keeping today's install layout.
 5. Run the self-test and overlay check on both paths in every test game, recorded in the In-game test gate.
-6. At the gate, flip the default. Keep the old path compiled in through launch week, and remove it after the first patch.
+6. Make Sledgehammer the default (done). Keep the old path compiled in through launch week, and remove it after the first patch.
 7. Remove MinHook from fable-ext's own code and its vendored C list only once the old path is gone.
 
 **backlot** adopts Sledgehammer after Fable's launch: its proxy, scanner, fixed detour slots and detour code would give way to Sledgehammer's, while its bridge, stage, cast, runtime, plugin ABI, Lua and SDK layers and Blender pipeline stay its own.
@@ -417,8 +449,7 @@ fable-ext takes Sledgehammer in through its own interfaces, so mods never notice
 
 | Decision | Recommendation | Needed by |
 | --- | --- | --- |
-| Link or host | Link for Fable's launch; revisit before fablex ABI 1.0 | Before `-proxy` and `-rt` are built (sets crate types) |
+| Link or host | Linked for Fable's launch; revisit hosting | Before fablex ABI 1.0 |
 | How fable-ext credits Sledgehammer | One neutral line in its credits and third-party notices | Before the gate |
-| Emulator | `icicle-vm` | Before release 4 |
 
-Decided: `MIT OR Apache-2.0` for all crates; the repository is public; the pinned revision freezes Jan 8, 2027.
+Decided: the emulator is our own interpreter, `sledgehammer-emu`; `MIT OR Apache-2.0` for all crates; the repository is public; the pinned revision freezes Jan 8, 2027.

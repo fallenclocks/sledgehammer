@@ -51,7 +51,7 @@ Use `read-reflection` to ingest engine reflection or property-offset declaration
   [--reader reflection-jsonl] [--out reflection.json] [--json]
 ```
 
-* **Bytes-only reader trait:** decoders implement [`reflection::ReflectionReader`](../crates/sledgehammer-discover/src/reflection.rs) in trusted Rust and receive bounded bytes only (never filesystem paths or network access).
+* **Bytes-only reader trait:** decoders implement [`reflection::ReflectionReader`](../crates/sledgehammer-index/src/reflection.rs) in trusted Rust and receive bounded bytes only (never filesystem paths or network access).
 * **`JsonLinesReflection` (`--reader reflection-jsonl`):** reads strict UTF-8 JSON Lines without a BOM. Each line must be a JSON object with `class_name`, `field_name`, `offset`, `size`, and `type_tag`:
 
 ```jsonl
