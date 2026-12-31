@@ -103,7 +103,7 @@ capability-domain quarantine via `domain_quarantine` (`DomainQuarantine`) and
 
 Agreement checks can detect contradictory locations. They cannot prove that
 one surviving signature still means the same thing, or that all signatures
-have avoided the same decoy. [Framework acceptance](INVESTIGATIONS.md#evidence-integrity-and-consumer-acceptance)
+have avoided the same decoy. [Framework acceptance](INVESTIGATIONS-REFERENCE.md#evidence-integrity-and-consumer-acceptance)
 uses the sibling Fable-EXT crates with generated images to check that a
 conflict disables the affected mod and its dependent while an independent
 Lua mod continues to run.
