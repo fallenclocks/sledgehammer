@@ -103,6 +103,11 @@ class PreparationTest(SyntheticReviews, unittest.TestCase):
         page = document(self.folder / "status.json")
         self.assertTrue(page["finished"])
         self.assertEqual(page["phase"], response["status"])
+        if response["status"] in ("empty", "private"):
+            self.assertEqual(page["hint"], response["next_action"])
+            self.assertEqual(page["supporting"], len(response["supporting_ids"]))
+        else:
+            self.assertEqual(page["hint"], "")
         self.assertNotIn(str(self.root), json.dumps(page))
         self.assertFalse(response["recording"] or response["release_allowed"])
         self.assertEqual(response.get("verified", 0), 0)

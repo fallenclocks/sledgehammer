@@ -114,6 +114,8 @@ priv struct Offline {
     required: u64 = 0
     covered: u64 = 0
     ids: u64 = 0
+    supporting: u64 = 0
+    hint: str = ""
     launches: u64 = 0
     phase: str = ""
     title: str = ""

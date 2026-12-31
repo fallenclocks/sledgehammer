@@ -44,10 +44,16 @@ priv fn idea(n: u64, rdr2: bool) -> Advice {
 priv fn offline_advice(page: Offline, now: u64) -> Advice {
     if page.library && page.finished {
         if page.phase == "private" {
+            if !page.hint.is_empty() {
+                return note(.Caution, "Private draft", "Next optional check", page.hint)
+            }
             return note(.Caution, "Private draft", "Candidate checks finished",
                 "Matching readings still need verification. Review current.json before using any candidate. Release is on hold.")
         }
         if page.phase == "empty" {
+            if !page.hint.is_empty() {
+                return note(.Quiet, "No IDs yet", "Next optional check", page.hint)
+            }
             return note(.Quiet, "No IDs yet", "Review the remaining questions",
                 "No supported IDs in this pass. The reports list missing requests and any conflicting observations.")
         }

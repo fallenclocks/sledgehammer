@@ -48,7 +48,7 @@ class Progress:
         self.lock = Lock()
         self.stop = Event()
         self.data = dict(schema="sledgehammer.offline-status/1", library=True, seq=0,
-                         required=0, covered=0, ids=0, launches=0, finished=False)
+                         required=0, covered=0, ids=0, supporting=0, launches=0, finished=False)
 
     def _save(self):
         self.data["updated"] = int(time.time())

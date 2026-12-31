@@ -267,7 +267,7 @@ def draft(home, progress, game, kickoff, tools, want, packs, fx, args):
     ids, support = check_table(table, build, wanted, result, ledger)
     data.update(coverage(wanted, ids, data["reasons"]), ids=ids, supporting_ids=support,
                 systems=result["systems"], types=result["types"])
-    progress.step("validate", ids=len(ids), covered=data["covered"])
+    progress.step("validate", ids=len(ids), supporting=len(support), covered=data["covered"])
     checks = check_consumer(fx, exe, table, build, work, table_hash)
     require(fingerprint(exe) == build and fingerprint(want) == data["wanted_sha256"]
             and fingerprint(table) == table_hash and [fingerprint(p) for p in readers] == inputs_at_start
@@ -330,7 +330,9 @@ def execute(args):
                             result[item] = kickoff[item]
                 result.update(base)
                 atomic(active, result)
-                progress.step(result["status"], finished=True)
+                # Only fixed local advice may reach the viewer. Filename choices stay private.
+                hint = result["next_action"] if result["status"] in ("empty", "private") else ""
+                progress.step(result["status"], finished=True, hint=hint)
         except BaseException:
             atomic(active, dict(base, status="failed"))
             raise

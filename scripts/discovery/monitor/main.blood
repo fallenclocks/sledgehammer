@@ -33,7 +33,7 @@ pub fn main() -> u8 {
             if once && run.status == "offline" {
                 let p = run.offline
                 let counts = if p.library {
-                    "${p.launches} launches, ${p.ids} IDs, ${p.covered}/${p.required} required covered, release withheld"
+                    "${p.launches} launches, ${p.ids} candidate reads, ${p.supporting} supporting IDs, ${p.covered}/${p.required} required covered, release withheld"
                 } else { "${p.types} types, ${p.fields} fields, ${p.goals} open goals" }
                 std.sys.Stdio.write_out("[offline] ${tip.label}  $counts\n${tip.title}\n${tip.detail}\n") ?? ()
                 if tip.tone == .Bad { return 1 }

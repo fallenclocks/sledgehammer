@@ -99,7 +99,7 @@ priv fn draw_files(page: Offline, tip: Advice, now: u64) needs { Window } {
     Window.rect(30, 124, 468, 5, 2, RULE)
     if page.library {
         metric(30, "Saved launches", count(page.launches))
-        metric(198, "Candidate IDs", count(page.ids))
+        metric(198, "Candidate reads", count(page.ids))
         metric(366, "Required covered", "${page.covered}/${page.required}")
     } else {
         metric(30, "Types", count(page.types))
@@ -112,7 +112,11 @@ priv fn draw_files(page: Offline, tip: Advice, now: u64) needs { Window } {
     let beat = if now > page.updated { now - page.updated } else { 0 }
     let progress = if now > page.progress_at { now - page.progress_at } else { 0 }
     row(256, "Heartbeat", if page.finished { "Ended" } else { "$beat s ago" }, tip.label == "No signal")
-    row(293, "Last change", "$progress s ago", false)
+    if page.library && page.finished {
+        row(293, "Supporting IDs", count(page.supporting), false)
+    } else {
+        row(293, "Last change", "$progress s ago", false)
+    }
     if page.library {
         row(330, "Release", "Withheld", true)
     } else {

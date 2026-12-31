@@ -54,7 +54,7 @@ For a moving object, `supporting_ids` lists the root and intervening pointers ne
 | `needs_exe`, `no_exe`, `paused`, `stopped` or `preparing` | Resolve selection, respect the owner decision or follow the active scan. | 2 |
 | `failed` | Check the diagnostics. A second writer cannot replace an active run's result. | 1 |
 
-The default home is `.sledgehammer-local/preparation/<installation>`. Treat earlier build directories and table files as history. A patch starts fresh, and a conflicting or missing launch withdraws the active table. Keep `kickoff.json`, the review ledger, `questions.json`, validator logs and all paths local. The monitor reads counts and phase names from `status.json`. For a reproducible test without a real game, use the [two-build comparison](DISCOVERY-REHEARSAL.md#repeat-the-folder-test).
+The default home is `.sledgehammer-local/preparation/<installation>`. Treat earlier build directories and table files as history. A patch starts fresh, and a conflicting or missing launch withdraws the active table. Keep `kickoff.json`, the review ledger, `questions.json`, validator logs and all paths local. The monitor reads counts, phase names and one optional check from `status.json`. Candidate reads and supporting IDs appear separately. Executable paths stay out of the viewer. For a reproducible test without a real game, use the [two-build comparison](DISCOVERY-REHEARSAL.md#repeat-the-folder-test).
 
 ## Use it
 

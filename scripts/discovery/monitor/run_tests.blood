@@ -7,10 +7,14 @@ test "a structurally valid table does not mean the library is ready" {
         assert run.offline.library
         assert run.offline.required == 6
         assert advise(run, 100, 0).label == "No IDs yet"
+        run.offline.hint = "Check the earlier reading."
+        assert advise(run, 100, 0).detail == run.offline.hint
         run.offline.phase = "private"
         assert advise(run, 100, 0).label == "Private draft"
+        assert advise(run, 100, 0).detail == run.offline.hint
         run.offline.phase = "blocked"
         assert advise(run, 100, 0).tone == .Bad
+        assert advise(run, 100, 0).detail != run.offline.hint
         run.offline.phase = "unavailable"
         assert advise(run, 100, 0).label == "On hold"
         run.offline.phase = "needs_exe"
