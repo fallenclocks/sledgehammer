@@ -1,5 +1,7 @@
 # Controlled behavior benchmark
 
+*For people who test Sledgehammer itself.* This page holds the tests with known answers, and the measurements that the other guides quote.
+
 Can an investigator identify which function changes a balance using only
 observed state transitions and function activity? This local test asks four
 questions on each of two builds of a small [Rust ledger](../scripts/benchmark/ledger.rs).
@@ -376,7 +378,7 @@ In CI, `crates/sledgehammer-discover/tests/two_build_patch_gate.rs` additionally
 ### Signatures and repairs checked by the matcher
 
 `patch-diff` holds every address against the build matcher
-([AGREEMENT.md](AGREEMENT.md#the-build-matcher-checks-every-address-on-patch-day)). To
+([AGREEMENT.md](AGREEMENT-REFERENCE.md#the-build-matcher-checks-every-address-on-patch-day)). To
 measure it, functions with a public symbol were picked at random on the old build, each
 got the signatures the tool proposes for it, and patch day ran with high repairs applied.
 The new build's symbols say which addresses are right. Wrong means an address that
@@ -405,7 +407,7 @@ to 4 seconds on D3D12 Core (4.5 MB) and 7 to 12 seconds on DXC (18 MB).
 ### Functions that the matcher repairs by itself
 
 `patch-diff` also applies the matcher's own answer when it is beyond doubt
-([AGREEMENT.md](AGREEMENT.md#when-the-matcher-repairs-a-function-by-itself)). The rule was
+([AGREEMENT.md](AGREEMENT-REFERENCE.md#when-the-matcher-repairs-a-function-by-itself)). The rule was
 measured on every matcher answer for functions whose own signatures broke, with public
 symbols as the key. The first version was tuned on nine updates of D3D12 Core and DXC, and
 then confirmed 8 wrong functions of about 3,080 on 16 others. It was tightened, and tried on
@@ -437,7 +439,7 @@ or found with less than this rule asks for. None of the programs is a game. On o
 ### Fields found again by the code that uses them
 
 `patch-diff` follows a field through the other functions that use the same object
-([AGREEMENT.md](AGREEMENT.md#fields-found-again-by-the-code-that-uses-them)). To measure it,
+([AGREEMENT.md](AGREEMENT-REFERENCE.md#fields-found-again-by-the-code-that-uses-them)). To measure it,
 fields were picked at random from 14 updates of two open-source libraries (ChakraCore 1.4.1
 to 1.11.24 and Skia 3.119.4 to 4.158.1). Each got one signature on the old build, and patch
 day ran with high repairs applied. The class layouts in the public PDBs of both builds say

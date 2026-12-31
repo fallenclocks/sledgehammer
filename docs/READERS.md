@@ -1,6 +1,15 @@
-# Reading indexed metadata
+# Reading facts from a game's data files
 
-The developer command `read-metadata` converts one already indexed content file into a private [observation exchange](OFFLINE-INDEX.md). It prints JSON to stdout and leaves the installation and active revision untouched. Keep the game closed and both directories quiescent. Keep the output local because it includes keys, paths and declarations.
+Some games say in their data files what a menu choice asks for, or which fields a class has. These commands turn such a file into facts that an [offline project](OFFLINE-INDEX.md) can use, each with its source. They read files only, with the game closed, and what they write is private.
+
+| The file is | Command |
+| --- | --- |
+| A list of choices and what they ask for, one JSON object on each line | [`read-metadata`](#json-lines-v1) |
+| A list of classes and their fields | [`read-reflection`](#reflection-and-property-metadata-read-reflection) |
+| Unity's `global-metadata.dat` | [`read-il2cpp`](#unity-il2cpp-metadata-read-il2cpp) |
+| Something else | [Write a reader](#adding-a-reader) |
+
+A fact from a file says what the file declares. It does not show that the game does it, and it approves nothing.
 
 ## JSON Lines v1
 
@@ -40,7 +49,7 @@ Input and exchange are each limited to 16 MiB, with at most 4,096 bytes per deco
 
 Implement [`readers::Reader`](../crates/sledgehammer-discover/src/readers.rs) in trusted Rust and wire an explicit CLI name. Choose a stable identity and bump its version when interpretation changes. Use an extension indexed as metadata. Decode only the supplied bytes, bound any expansion, emit typed declarations and propagate every error. Add hand-written synthetic tests covering malformed input and an index → read → import round trip.
 
-The host owns the build, source digest, locator, domain and record IDs. It validates the complete result through `Observations::read`. The trait is an in-process API for content declarations. For archive members or native evidence, use the full observations exchange described in [Offline indexing](OFFLINE-INDEX.md).
+The host owns the build, source digest, locator, domain and record IDs. It validates the complete result through `Observations::read`. The trait is an in-process API for content declarations. For archive members or native evidence, use the full observations exchange described in [the input format](OFFLINE-REFERENCE.md#input-contract).
 
 ## Reflection and property metadata (`read-reflection`)
 

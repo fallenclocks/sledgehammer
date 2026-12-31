@@ -61,7 +61,7 @@ cargo run --locked --manifest-path crates/sledgehammer-desktop/Cargo.toml --targ
 | What changed while I just played? | [`play`](docs/PLAY.md) | Yes, you play as you like |
 | Can a screen reader discover values and test its predictions? | [HUD lab](docs/HUD-LAB.md) | No, use the synthetic game or a completed recording |
 | What code touches the values in my save? | [`goals watch marked`](docs/MARKED-SAVES.md) | Yes |
-| Where did everything go after the patch? | [`match-builds`](docs/FINDING-THINGS.md#addresses-and-patch-day), [`living-world carry`](docs/LIVING-WORLD.md#use-it) | No, once both versions are mapped |
+| Where did everything go after the patch? | [`match-builds`](docs/STRUCTURE.md#match-two-versions), [`living-world carry`](docs/LIVING-WORLD.md#use-it) | No, once both versions are mapped |
 
 [Finding things in a game](docs/FINDING-THINGS.md) explains every command.
 

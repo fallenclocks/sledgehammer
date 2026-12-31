@@ -48,7 +48,7 @@ During a live Windows `sledgehammer-mcp` session with an active or configured li
 
 ## Evidence integrity and consumer acceptance
 
-The full MCP image server accepts only `ai_proposed` labels. It rejects both signature entry points and model-selected stronger evidence. Legacy `live_traced` labels rank below RTTI. Neither grade can bind at any threshold. An old `live_traced` minimum is interpreted conservatively as `mutation_verified`. The current name book is format 3. Older typed books require [explicit migration](FINDING-THINGS.md#name-books-and-the-mcp-server) to a separate untyped copy because previous versions could store unreviewed signatures even on registry entries. Keep the old book for manual inspection.
+The full MCP image server accepts only `ai_proposed` labels. It rejects both signature entry points and model-selected stronger evidence. Legacy `live_traced` labels rank below RTTI. Neither grade can bind at any threshold. An old `live_traced` minimum is interpreted conservatively as `mutation_verified`. The current name book is format 3. Older typed books require [explicit migration](FINDING-THINGS-REFERENCE.md#name-books-and-the-mcp-server) to a separate untyped copy because previous versions could store unreviewed signatures even on registry entries. Keep the old book for manual inspection.
 
 Use Fable-EXT as the framework acceptance test. From a Windows checkout with a trusted sibling checkout and a warm Cargo cache, run the following.
 

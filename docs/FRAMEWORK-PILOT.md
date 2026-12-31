@@ -1,5 +1,7 @@
 # Fable-EXT pilot
 
+*For people who maintain a framework.* How a reviewed package gets from Sledgehammer into Fable-EXT, tried on invented versions of a small program, and how to count what an update cost you. To make or check a package, read [address packages](ADDRESS-PACKAGES.md).
+
 ## What the rehearsal establishes
 
 These measurements are from generated Windows x64 inputs. They cover the data handoff and failure behavior. They establish no facts about the game's implementation. Keep the framework checkout, project directories and candidate output local.
