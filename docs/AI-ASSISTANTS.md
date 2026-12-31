@@ -1,5 +1,7 @@
 # Optional assistants over stdio
 
+New to Sledgehammer? Read [Start here](START-HERE.md) first.
+
 ## Start with a game folder
 
 Use this mode when the AI you already have should investigate a Windows x64 single-player game. Close the game first. Run the following from a writable directory outside the installation. In a portable workbench, set `$mcp` to `'.\sledgehammer-mcp.exe'`.

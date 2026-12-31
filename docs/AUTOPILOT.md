@@ -1,5 +1,7 @@
 # Autopilot runs
 
+New to Sledgehammer? Read [Start here](START-HERE.md) first.
+
 `sledgehammer-autopilot` drives one Autopilot run over a private project. It reads the owner's mission file, checks the PC and the game install with the game closed, journals every step and every tool call, applies the stop rules, and resumes an interrupted run from its journal. It is a developer tool (`ships = "developer"`), so the release guard keeps it out of player builds.
 
 **Start offline.** Folder discovery and the [first pass](#the-none-backend-and-the-first-pass) work with the game closed. With backend `none`, the run indexes the executable, loads goals and runs the offline tools. The [Claude Code backend](#backends-and-the-model-runner) adds a lead model after that pass. [Live sessions](#live-sessions) require a separate mission configuration, a supported build and the owner’s consent. A run never pushes anything. The end-to-end tests use a scripted model and generated games, including a Windows dummy host. Live behavior and model approvals on commercial games remain unverified.
