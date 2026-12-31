@@ -1,6 +1,6 @@
 //! IDs out of answers, and what each of them rests on.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -70,8 +70,7 @@ impl Proof {
         if self.function {
             return Trust::Lead;
         }
-        let different: BTreeSet<&String> = self.on_screen.iter().collect();
-        if different.len() >= 2 {
+        if self.restart != Some(false) && super::numbers::changed(&self.on_screen) {
             return Trust::Proven;
         }
         let roads = usize::from(self.named)
@@ -671,6 +670,11 @@ impl Maker<'_> {
                         && s.minutes_behind == answer.minutes_behind
                 })
         });
+        if self.from.numbers.contains_key(id) && spot.is_none() {
+            // A later comparison can split two routes previously thought identical.
+            // The old reading of a single chosen route cannot settle that conflict.
+            on_screen.clear();
+        }
         on_screen.extend(spot.into_iter().flat_map(|n| n.shown.clone()));
         let proof = Proof {
             need: value.need,

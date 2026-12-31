@@ -47,6 +47,86 @@ pub(super) struct Pages {
     bytes: Box<[u8]>,
 }
 
+/// A changing chunk stays directly accessible. Try compressing a quiet chunk
+/// only once per version. A poor ratio should not cost CPU on every sweep.
+#[derive(Default)]
+pub(super) struct LivePages {
+    data: Pages,
+    tried: bool,
+    saved: usize,
+}
+
+impl LivePages {
+    pub(super) fn len(&self) -> u64 {
+        self.data.len()
+    }
+
+    pub(super) fn saved(&self) -> u64 {
+        self.saved as u64
+    }
+
+    pub(super) fn quiet(&mut self) {
+        if self.tried || self.data.bytes.len() < PAGE {
+            return;
+        }
+        self.tried = true;
+        let packed = lz4_flex::block::compress(&self.data.bytes);
+        if packed.len() <= self.data.bytes.len() * 3 / 4 {
+            self.saved = self.data.bytes.len() - packed.len();
+            self.data.bytes = packed.into_boxed_slice();
+        }
+    }
+
+    pub(super) fn view(&self) -> Cow<'_, Pages> {
+        if self.saved == 0 {
+            return Cow::Borrowed(&self.data);
+        }
+        // Only our own in-memory blocks reach this path. Neither checkpoint
+        // contents nor game bytes are interpreted as compressed input here.
+        let size = self.data.bytes.len() + self.saved;
+        let bytes = lz4_flex::block::decompress(&self.data.bytes, size)
+            .expect("block just compressed in memory");
+        debug_assert_eq!(bytes.len(), size);
+        Cow::Owned(Pages {
+            nonzero: self.data.nonzero,
+            bytes: bytes.into_boxed_slice(),
+        })
+    }
+
+    pub(super) fn writable(&mut self) -> &mut Pages {
+        if self.saved > 0 {
+            self.data = self.view().into_owned();
+            self.saved = 0;
+        }
+        self.tried = false;
+        &mut self.data
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cold_chunks_can_change_and_disappear_without_losing_zero_pages() {
+    let mut live = LivePages::default();
+    let mut page = [4; PAGE];
+    live.writable().update(0xffff, 0x81, |_| &page);
+    live.quiet();
+    assert!(live.saved() > 0);
+    assert_eq!(live.view().page(1), ZERO);
+    assert_eq!(live.view().page(7), page);
+    let before = live.len();
+    live.quiet();
+    assert_eq!(live.len(), before);
+    page[14] = 12;
+    live.writable().update(0x7f, 1, |_| &page);
+    assert_eq!(live.saved(), 0);
+    assert_eq!(live.view().page(7), ZERO);
+    assert_eq!(live.view().page(0), page);
+    live.quiet();
+    live.writable().update(0, 0, |_| &ZERO);
+    assert_eq!(live.len(), 0);
+    assert_eq!(live.saved(), 0);
+}
+
 impl Pages {
     pub(super) fn len(&self) -> u64 {
         self.bytes.len() as u64

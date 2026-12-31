@@ -41,7 +41,29 @@ priv fn idea(n: u64, rdr2: bool) -> Advice {
     Advice { label: "Recording", title: tip.0, detail: tip.1, tone: .Good, optional: true, recording: true }
 }
 
+priv fn offline_advice(page: Offline, now: u64) -> Advice {
+    if page.phase == "ready" {
+        if page.suggestions > 0 {
+            return note(.Good, "Complete", "Review the system suggestions",
+                "Open files.md for ${page.suggestions} suggestions across the reports. These still need verification.")
+        }
+        return note(.Good, "Complete", "Private reports are ready",
+            "Review files.md and the goal report. Counts describe the available evidence. Each role still needs verification.")
+    }
+    if page.phase == "stopped" || page.phase == "paused" {
+        return note(.Quiet, "On hold", page.title, "Work is on hold. Opening this window does not resume the run.")
+    }
+    if page.phase == "interrupted" || page.phase == "failed" {
+        return note(.Bad, "Interrupted", "Review the last checkpoint", "Keep the private reports. Run the folder command again to recheck the installation.")
+    }
+    if page.updated == 0 || (now > page.updated && now - page.updated > 6) {
+        return note(.Caution, "No signal", "Worker updates are late", "These are the last known counts. Check the worker before starting another run.")
+    }
+    note(.Quiet, "Investigating", page.title, "Only local files are being read. You can close this monitor and reconnect later.")
+}
+
 priv fn advise(run: Run, now: u64, skip: u64) -> Advice {
+    if run.status == "offline" { return offline_advice(run.offline, now) }
     let s = run.live
     if run.status == "failed" {
         let why = if run.reason.is_empty() { "Check progress.log in the recording folder." } else { run.reason }
@@ -140,6 +162,18 @@ priv fn advise(run: Run, now: u64, skip: u64) -> Advice {
             detail: "Keep the result on screen for a moment so the recorder can capture what happened next."
         }
     }
+    if run.prompt.schema == "sledgehammer.prompt/1" {
+        if skip > 0 || run.prompt.quiet || run.prompt.title.is_empty() {
+            return attention_ok()
+        }
+        return Advice { label: "Recording", title: run.prompt.title.clone(), detail: run.prompt.detail.clone(),
+            tone: .Good, optional: true, recording: true }
+    }
     let since_mark = if s.ms >= s.last_key_ms { s.ms - s.last_key_ms } else { 0 }
     idea(s.key_marks % 5 + since_mark / 90000 + skip % 5, s.rdr2)
+}
+
+priv fn attention_ok() -> Advice {
+    Advice { label: "Recording", title: "Capture is active", tone: .Good, recording: true,
+        detail: "No further activity is needed. You can keep playing normally." }
 }

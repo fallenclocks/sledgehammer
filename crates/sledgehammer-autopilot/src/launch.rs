@@ -155,7 +155,7 @@ fn utf8(p: &Path) -> Result<String, String> {
 
 // Windows PowerShell 5.1 Join-Path cannot resolve verbatim paths.
 // Only remove the prefix if Win32 won't reinterpret the components.
-fn powershell_path(path: &Path) -> Result<String, String> {
+pub(crate) fn powershell_path(path: &Path) -> Result<String, String> {
     let original = utf8(path)?;
     let normalized = original.replace('/', "\\");
     let invalid = || format!("unsupported Windows PowerShell path: {original}");

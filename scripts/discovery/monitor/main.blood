@@ -15,12 +15,27 @@ pub fn main() -> u8 {
         if args.is_empty() { return 2 }
         let demo = args[0] == "--demo"
         let once = args.len() > 1 && args[1] == "--once"
-        if !once && Window.open(528, 656) == 0 { return 2 }
+        let offscreen = args.len() > 1 && args[1] == "--offscreen"
+        if offscreen {
+            if demo || Window.offscreen(528, 656) == 0 { return 2 }
+        } else if !once && Window.open(528, 656) == 0 { return 2 }
+        let paints: u64 = 0
         let skip: u64 = 0
         while true {
             let now = (std.time.wall_ns() / 1000000000).to_u64()
             let run = if demo { preview(now) } else { read_run(args[0]) }
+            if offscreen && (run.status != "recording" || run.live.updated + 15 < now) {
+                Window.finish()
+                std.sys.Stdio.write_out("$paints\n") ?? ()
+                return 0
+            }
             let tip = advise(run, now, skip)
+            if once && run.status == "offline" {
+                let p = run.offline
+                std.sys.Stdio.write_out("[offline] ${tip.label}  ${p.types} types, ${p.fields} fields, ${p.goals} open goals\n${tip.title}\n${tip.detail}\n") ?? ()
+                if tip.tone == .Bad { return 1 }
+                return 0
+            }
             if once {
                 let s = run.live
                 let counts = "${s.pictures} pictures, ${s.marks} marks, ${s.memory.changes} changes"
@@ -28,13 +43,15 @@ pub fn main() -> u8 {
                 let info = if s.schema.is_empty() {
                     "Waiting for capture details"
                 } else {
-                    "Microphone  ${mic.0}\nMemory  ${memory(s)}\nPage data  ${page_data(s)}"
+                    "Microphone  ${mic.0}\nMemory  ${memory(s)}\nPage data  ${page_data(s)}\n${coverage(s)}"
                 }
                 std.sys.Stdio.write_out("[${timer(s.ms / 1000)}] ${tip.label}  $counts\n$info\n${tip.title}\n${tip.detail}\n") ?? ()
                 if tip.tone == .Bad { return 1 }
                 return 0
             }
-            draw(run, tip, demo)
+            if run.status == "offline" { draw_files(run.offline, tip, now) }
+            else { draw(run, tip, demo) }
+            paints = paints + 1
             let event = Window.next()
             if event == 0 { break }
             if event == 2 { skip = (skip + 1) % 5 }

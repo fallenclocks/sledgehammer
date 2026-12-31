@@ -4,6 +4,7 @@ from html import escape
 from itertools import combinations
 
 from bridge import read, write
+from reconstruction import inventory, named
 
 
 def load(path):
@@ -11,11 +12,6 @@ def load(path):
     if report.get("schema") != "sledgehammer.frozen-types/1" or not report.get("build"):
         raise ValueError("expected a type report with a build identity")
     return report
-
-
-def named(name):
-    # The member-list reader keeps unresolved names as #... identifiers.
-    return bool(name) and not name.startswith("#")
 
 
 def counts(report):
@@ -53,7 +49,10 @@ def related(report):
 
 
 def compare(current, earlier):
-    a, b = load(current), load(earlier)
+    return compare_reports(load(current), load(earlier))
+
+
+def compare_reports(a, b):
     if a["build"] != b["build"]:
         raise ValueError("select type reports from the same build")
 
@@ -81,23 +80,29 @@ def compare(current, earlier):
                 comparable_types=len(left.keys() & right.keys()))
 
 
-def baseline(root, build):
+def baseline(root, build, *, reports=None):
     # Only select a completed, same-build file scan from this private workspace.
     for parent in sorted(root.glob("passive-files-*"), key=lambda p: p.stat().st_mtime, reverse=True):
         path = parent / "data.json"
         if not path.is_file():
             continue
         try:
-            if read(parent / "status.json")["status"] == "finished" and load(path)["build"] == build:
+            if read(parent / "status.json")["status"] != "finished":
+                continue
+            candidate = load(path)
+            if candidate["build"] == build:
+                if reports is not None:
+                    reports[path] = candidate
                 return path
         except (OSError, KeyError, TypeError, ValueError):
             continue
     return None
 
 
-def catalog(folder, sources, summary, earlier=None):
+def catalog(folder, sources, summary, earlier=None, *, parsed=None):
     """Keep the full source reports intact. Include only readable names in the index."""
-    reports = {name: load(path) for name, path in sources.items()}
+    parsed = parsed or {}
+    reports = {name: parsed[path] if path in parsed else load(path) for name, path in sources.items()}
     builds = {r["build"] for r in reports.values()}
     if len(builds) > 1:
         raise ValueError("the game changed during the scan")
@@ -116,13 +121,17 @@ def catalog(folder, sources, summary, earlier=None):
                     neighbors[name, i].append(f'{other} ({len(link["shared"])})')
     difference = None
     if earlier:
-        difference = compare(sources["snapshot"], earlier)
+        difference = compare_reports(reports["snapshot"], parsed[earlier] if earlier in parsed else load(earlier))
         write(folder / "difference.json", difference)
         summary["comparison"] = dict(baseline=str(earlier), shared=difference["shared"],
                                      added=len(difference["added"]), absent=len(difference["absent"]),
                                      field_changes=len(difference["field_changes"]),
                                      comparable_types=difference["comparable_types"],
                                      new_field_names=len(difference["new_field_names"]))
+    gaps = {s: "unsupported" for s in ("program", "data", "snapshot") if summary.get(s) == "no list detected"}
+    audit = inventory(folder, reports, gaps=gaps)
+    if reports:
+        summary["reconstruction"] = {k: audit[k] for k in ("records", "aliases", "verified_roles")}
     write(folder / "summary.json", summary)
     with (folder / "index.html").open("x", encoding="utf-8") as page:
         def emit(line):
@@ -136,6 +145,10 @@ input{border:1px solid #567686;background:#142a36;color:white;padding:12px;font-
 </style><small>SLEDGEHAMMER &nbsp; / &nbsp; PRIVATE INVENTORY</small><h1>Discovery inventory</h1>
 <p>These are names and structural leads. A readable name or a matching layout alone cannot establish
 what changes during play. The source reports retain unnamed records and the evidence for each field.</p>""")
+        emit(f'<p><a href="reconstruction.json">Coverage</a> · '
+             f'<a href="records.jsonl">{audit["records"]:,} observed records</a> · '
+             f'<a href="aliases.jsonl">{audit["aliases"]:,} unverified suggestions</a>. '
+             'The total number of records in the game is unknown.</p>')
         if not reports:
             emit("<p>No type list detected in the selected source. See the local logs for coverage.</p>")
         if "copy_mib" in summary:

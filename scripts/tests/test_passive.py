@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "discovery"))
 import bridge
 import knowledge
 import passive
+import review_cache
 import timeline
 
 
@@ -60,6 +61,29 @@ class ReadingTest(unittest.TestCase):
                               (["Resume", "Resume"], "unknown"), (["Resume", "Story", "Buy", "Sell"], "unknown")]:
             self.assertEqual(timeline.scene([row(t) for t in words]), wanted)
 
+    def test_flag_one_explanation_per_uncertain_reading(self):
+        for reason, passes in [
+            ("one_scale_only", [[row("Gold 14")], []]),
+            ("duplicate_label", [[row("Gold 14"), row("Gold 14")], [row("Gold 14")]]),
+            ("different_scenes", [[row("Gold 14"), row("Buy"), row("Sell")], [row("Gold 14")]]),
+            ("different_units", [[row("Gold $14")], [row("Gold €14")]]),
+            ("different_values", [[row("Gold 14")], [row("Gold 17")]]),
+            ("different_positions", [[row("Gold 14")], [row("Gold 14", x=20)]])
+        ]:
+            issues = {}
+            with self.subTest(reason=reason):
+                self.assertEqual(timeline.interpret(passes, issues=issues)[1:], ({}, ["hud.gold"]))
+                self.assertEqual(issues, {"hud.gold": reason})
+
+    def test_legacy_readability_unknown_and_malformed_issue_cannot_be_published(self):
+        coverage = timeline.ReadingCoverage()
+        coverage.add({"uncertain": []})
+        self.assertIsNone(coverage.summary(1))
+        for withheld in ({}, {"hud.gold": "invented reason"}):
+            with self.assertRaisesRegex(ValueError, "inconsistent_ocr"):
+                coverage.add(dict(uncertain=["hud.gold"], ocr=dict(no_text=False,
+                                  digits_on_both=True, withheld=withheld)))
+
     def test_objective_text_is_a_highlight_without_creating_numeric_evidence(self):
         inputs = [(0, both("Find the camp")), (3000, both("Find the camp")),
                   (5000, [[row("Enter the camp")], [row("Enter the cave")]]),
@@ -100,7 +124,8 @@ class PrivateFiles(unittest.TestCase):
     def test_highlights_preserve_marks_and_clocks_without_learning_outside_memory(self):
         self.recording()
         bridge.write(self.root / "capture.json", dict(schema="sledgehammer.capture/1", blank=3, marks=1,
-                                                      unavailable=2, duplicates=4, trouble=["<test>"]))
+                                                      unavailable=2, duplicates=4, trouble=["<test>"],
+                                                      missed_heartbeats=2))
         out = self.root / "review"
         stats = timeline.review(self.root, out, self.scanner)
         self.assertEqual((stats["frames"], stats["highlights"], stats["notes"]), (4, 4, 2))
@@ -115,6 +140,7 @@ class PrivateFiles(unittest.TestCase):
         self.assertIn('href="../1-mark.jpg"', html)
         self.assertIn("Incomplete coverage", html)
         self.assertIn("Skipped 4 duplicate and 3 blank frames", html)
+        self.assertIn("Missed monitor updates · 2", html)
         self.assertIn("&lt;test&gt;", html)
 
     def test_screens_only_uses_all_frames_and_never_runs_the_memory_reader(self):
@@ -124,6 +150,20 @@ class PrivateFiles(unittest.TestCase):
             passive.analyze(Path("tool"), self.root, True, None)
             command.assert_not_called()
         self.assertEqual(bridge.read(self.root / "review/summary.json")["notes"], 4)
+
+    def test_saved_frames_without_text_are_distinct_from_capture_loss(self):
+        self.recording(screens=True)
+        out = self.root / "review"
+        def scanner(pictures):
+            for (t, path), passes in zip(pictures, [both(), both("Text"), both("Gold 8"),
+                                                    [[row("Price 8")], [row("Price 6")]]], strict=True):
+                yield t, path, passes
+        stats = timeline.review(self.root, out, scanner)
+        self.assertEqual(stats["ocr"], dict(no_text=1, digits_on_both=2, withheld={"different_values": 1}))
+        self.assertEqual((stats["frames"], stats["uncertain"], stats["notes"]), (4, 1, 1))
+        markup = (out / "index.html").read_text(encoding="utf-8")
+        self.assertIn("OCR found no text in 1 of 4 saved pictures", markup)
+        self.assertIn("hud.price (different values)", markup)
 
     def test_large_menus_preserve_all_rows_and_limit_automatic_labels(self):
         self.recording()
@@ -138,6 +178,51 @@ class PrivateFiles(unittest.TestCase):
         self.assertEqual(stats["notes"], 64)
         self.assertIn("hud.zed", {n["id"] for n in timeline.entries(out / "notes.jsonl")})
         self.assertEqual(len(next(timeline.entries(out / "timeline.jsonl"))["values"]), 61)
+
+    def test_reuse_only_complete_passes_for_same_engine_image_order_and_session(self):
+        self.recording()
+        first = review_cache.Frames(self.root, "ocr/1 en")
+        def scan(_):
+            return both("Gold 23")
+        def interrupted(_):
+            raise InterruptedError
+        self.assertEqual(first.read(0, b"a", scan), scan(None))
+        with self.assertRaises(InterruptedError):
+            first.read(1, b"b", interrupted)
+        resumed = review_cache.Frames(self.root, "ocr/1 en")
+        self.assertEqual(resumed.read(0, b"a", interrupted), scan(None))
+        resumed.read(1, b"b", scan)
+        self.assertEqual((resumed.hits, resumed.misses), (1, 1))
+        for name in ("ocr/1 de", "ocr/1 en"):
+            with self.assertRaises(InterruptedError):
+                review_cache.Frames(self.root, name).read(0, b"a" if name.endswith("de") else b"c", interrupted)
+        (resumed.root / "0.json").write_text("{")
+        resumed.read(0, b"a", scan)
+        self.assertEqual(resumed.misses, 2)
+        for name in ("visual.jsonl", "session.json"):
+            path = self.root / name
+            original = path.read_bytes()
+            path.write_bytes(original + b"\n")
+            with self.assertRaises(InterruptedError):
+                review_cache.Frames(self.root, "ocr/1 en").read(0, b"a", interrupted)
+            path.write_bytes(original)
+        with self.assertRaises(ValueError):
+            resumed.read(3, b"a", lambda _: [[row("Gold 50")]])
+        self.assertFalse((resumed.root / "3.json").exists())
+
+    def test_incomplete_or_reordered_review_never_publishes_a_receipt(self):
+        self.recording()
+        for name, change in [("reordered", reversed), ("truncated", lambda p: p[:-1])]:
+            with self.assertRaises(ValueError):
+                timeline.review(self.root, self.root / name, lambda p: self.scanner(change(p)))
+            self.assertFalse((self.root / name / "sources.json").exists())
+
+    def test_paired_scales_at_different_locations_are_not_one_observation(self):
+        details = {}
+        _, good, misses = timeline.interpret([[row("Gold 33", 200)], [row("Gold 33", 280)]], details)
+        self.assertFalse(good)
+        self.assertEqual(misses, ["hud.gold"])
+        self.assertEqual([i["x"] for i in details["hud.gold"]], [200, 280])
 
     def test_reject_incomplete_and_misplaced_review(self):
         self.recording()
@@ -304,8 +389,15 @@ class PrivateFiles(unittest.TestCase):
         bridge.write(prior / "session.json", old)
         learned = prior / "learned.json"
         bridge.write(learned, dict(schema="sledgehammer.learned/1", build="a", start=2))
+        for file in ["memory.bin", "changes.bin", "visual.jsonl", "review/notes.jsonl", "review/timeline.jsonl"]:
+            (prior / file).touch()
+        empty = bridge.fingerprint(prior / "memory.bin")
+        bridge.write(prior / "review/sources.json",
+                     dict(session_sha256=bridge.fingerprint(prior / "session.json"),
+                          visual_sha256=empty, timeline_sha256=empty, notes_sha256=empty))
         bridge.write(prior / "review/analysis.json",
                      dict(schema="sledgehammer.passive-analysis/1", build="a", start=2,
+                          inputs=review_cache.analysis_inputs(prior / "review"),
                           labels=["hud.gold"], learned_sha256=bridge.fingerprint(learned)))
         def match(**overrides):
             session = dict(old, start=3)
@@ -319,6 +411,9 @@ class PrivateFiles(unittest.TestCase):
         notes.write_text('{"id":"hud.other"}\n', encoding="utf-8")
         self.assertIsNone(match())
         notes.write_text('{"id":"hud.gold"}\n', encoding="utf-8")
+        (prior / "memory.bin").write_bytes(b"changed")
+        self.assertIsNone(match())
+        (prior / "memory.bin").write_bytes(b"")
         learned.write_text("{}", encoding="utf-8")
         self.assertIsNone(match())
 

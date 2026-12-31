@@ -75,11 +75,15 @@ try {
     }
     $docs = New-Item -ItemType Directory -Path (Join-Path $dest 'docs')
     $repository = 'https://github.com/fallenclocks/sledgehammer/blob/main'
-    foreach ($guide in 'WORKBENCH','DESKTOP','FRAMEWORKS','OFFLINE-INDEX','AI-ASSISTANTS','AUTOPILOT','ADDRESS-PACKAGES','ROADMAP','FRAMEWORK-PILOT','BENCHMARK','CAPABILITY-SCORING','DIFFERENTIAL','COMPARISONS') {
+    foreach ($guide in 'WORKBENCH','DESKTOP','FRAMEWORKS','OFFLINE-INDEX','AI-ASSISTANTS','AUTOPILOT','ADDRESS-PACKAGES','ROADMAP','FRAMEWORK-PILOT','BENCHMARK','CAPABILITY-SCORING','DIFFERENTIAL','COMPARISONS','DISCOVERY-REHEARSAL') {
         $text = Get-Content -LiteralPath "docs/$guide.md" -Raw -Encoding utf8
         $text = $text.Replace('](../crates/', "]($repository/crates/").Replace('](../scripts/', "]($repository/scripts/")
         $text = $text.Replace('](../examples/', "]($repository/examples/").Replace('](../README.md', "]($repository/README.md")
-        $text = $text.Replace('](AGREEMENT.md)', "]($repository/docs/AGREEMENT.md)")
+        $text = $text.Replace('](../run-directions/', "]($repository/run-directions/")
+        # Keep fragments when a bundled guide points to a source-only workflow.
+        foreach ($external in 'AGREEMENT','CLASSES','REGISTERED-NAMES','PASSIVE','SYSTEMS') {
+            $text = $text.Replace("]($external.md", "]($repository/docs/$external.md")
+        }
         [IO.File]::WriteAllText((Join-Path $docs.FullName "$guide.md"), $text)
     }
     python (Join-Path $PSScriptRoot 'desktop-notices.py') --manifest-path crates/sledgehammer-desktop/Cargo.toml --include Cargo.toml sledgehammer-mcp --out (Join-Path $dest 'NOTICES.md')

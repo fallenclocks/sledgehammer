@@ -4,6 +4,8 @@ namespace monitor
 // Coordinates here are at 96 dpi. The host scales on a monitor change.
 priv extern service Window {
     fn open(w: i32, h: i32) -> i32 = "sh_open"
+    fn offscreen(w: i32, h: i32) -> i32 = "sh_offscreen"
+    fn finish() = "sh_finish"
     fn next() -> i32 = "sh_next"
     fn rect(x: i32, y: i32, w: i32, h: i32, r: i32, rgb: u32) = "sh_rect"
     fn logo(x: i32, y: i32, size: i32) = "sh_logo"
@@ -57,6 +59,14 @@ priv fn picture(s: Live) -> str {
 priv fn memory(s: Live) -> str {
     if s.screens_only { return "Off  /  pictures only" }
     if s.memory.low_memory { return "Low RAM" }
+    if s.memory.left_out > 0 { return "Some pages omitted" }
+    if s.memory.dropped_sweep > 0 && s.memory.dropped_sweep >= s.memory.dropped_busy && s.memory.dropped_sweep >= s.memory.dropped_quick {
+        return "Sweep limit  /  ${count(s.memory.dropped)} missed"
+    }
+    if s.memory.dropped_busy > 0 && s.memory.dropped_busy >= s.memory.dropped_quick {
+        return "Busy values  /  ${count(s.memory.dropped)} missed"
+    }
+    if s.memory.dropped_quick > 0 { return "Fast reads  /  ${count(s.memory.dropped)} missed" }
     if s.memory.dropped > 0 || s.memory.left_out > 0 { return "Partial coverage" }
     if s.memory.checkpointing { return "Saving checkpoint" }
     if s.memory.saved_ms > 0 {
@@ -75,6 +85,37 @@ priv fn metric(x: i32, name: str, value: str) needs { Window } {
 priv fn row(y: i32, name: str, value: str, attention: bool) needs { Window } {
     label(30, y, 164, 30, 16, 400, MUTED, 0, name)
     label(194, y, 304, 30, 16, 600, if attention { GOLD } else { INK }, 2, value)
+}
+
+priv fn draw_files(page: Offline, tip: Advice, now: u64) needs { Window } {
+    let hue = accent(tip.tone)
+    Window.rect(0, 0, 528, 656, 0, PAPER)
+    Window.logo(28, 13, 40)
+    label(80, 20, 180, 26, 15, 700, INK, 0, "SLEDGEHAMMER")
+    label(260, 20, 238, 26, 13, 600, MUTED, 2, "OFFLINE DISCOVERY")
+    Window.rect(30, 85, 12, 12, 6, hue)
+    label(53, 66, 290, 48, 26, 600, hue, 0, tip.label)
+    label(332, 72, 166, 39, 16, 600, INK, 2, "Step ${page.seq}")
+    Window.rect(30, 124, 468, 5, 2, RULE)
+    metric(30, "Types", count(page.types))
+    metric(198, "Fields", count(page.fields))
+    metric(366, "Open goals", count(page.goals))
+    Window.rect(174, 164, 1, 52, 0, RULE)
+    Window.rect(342, 164, 1, 52, 0, RULE)
+    Window.rect(30, 241, 468, 1, 0, RULE)
+    let beat = if now > page.updated { now - page.updated } else { 0 }
+    let progress = if now > page.progress_at { now - page.progress_at } else { 0 }
+    row(256, "Heartbeat", if page.finished { "Ended" } else { "$beat s ago" }, tip.label == "No signal")
+    row(293, "Last change", "$progress s ago", false)
+    row(330, "Reports reused", count(page.cached), false)
+    row(367, "Recording", "Off   /   files only", false)
+    Window.rect(24, 423, 480, 163, 12, CARD)
+    label(44, 436, 285, 28, 13, 700, hue, 0, "SESSION")
+    label(44, 469, 440, 35, 20, 600, INK, 0, tip.title)
+    label(44, 509, 440, 65, 16, 400, MUTED, 3, tip.detail)
+    label(30, 605, 468, 30, 15, 400, MUTED, 0, "Closing this window leaves discovery alone.")
+    Window.action(0, 0, 0, 0)
+    Window.present(if page.finished { 1 } else { 0 })
 }
 
 priv fn draw(run: Run, advice: Advice, demo: bool) needs { Window } {
@@ -123,7 +164,7 @@ priv fn draw(run: Run, advice: Advice, demo: bool) needs { Window } {
     label(44, 436, 285, 28, 13, 700, hue, 0, heading)
     if advice.optional {
         Window.rect(379, 435, 105, 30, 7, RULE)
-        label(379, 435, 105, 30, 14, 600, INK, 1, "Next idea  >")
+        label(379, 435, 105, 30, 14, 600, INK, 1, if run.prompt.schema == "sledgehammer.prompt/1" { "Skip" } else { "Next idea  >" })
         Window.action(379, 435, 105, 30)
     } else {
         Window.action(0, 0, 0, 0)

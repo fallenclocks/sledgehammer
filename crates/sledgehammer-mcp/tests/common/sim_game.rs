@@ -1227,15 +1227,9 @@ impl SimState {
     }
 
     fn handle_status(&self) -> Result<Value, String> {
-        // The fixture clock can exhaust a boot budget before the OS schedules the fake child.
-        let marker = self.launcher.join(format!("launch-{}.id", self.generation));
-        let start = std::time::Instant::now();
-        while !marker.exists() && start.elapsed() < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(2));
-        }
         Ok(json!({
             "pid": self.pid,
-            "launch_id": fs::read_to_string(marker).map_err(|_| "launcher not ready")?,
+            "launch_id": launcher_id(&self.launcher, self.generation)?,
             "module_base": format!("{:#x}", 0x1_4000_0000u64 + u64::from(self.generation) * 0x100_0000),
             "exe_sha256": self.exe.sha256,
             "watching": !self.specs.is_empty(),
@@ -1995,6 +1989,17 @@ fn fixture(name: &'static str, cell: &'static OnceLock<PathBuf>) -> &'static Pat
         }
         dest
     })
+}
+
+/// The fake clock can spend the whole boot budget before the OS schedules the
+/// real fixture process. Wait in wall time for this launch's atomic handoff.
+pub fn launcher_id(control: &Path, generation: u32) -> Result<String, String> {
+    let marker = control.join(format!("launch-{generation}.id"));
+    let start = std::time::Instant::now();
+    while !marker.exists() && start.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    fs::read_to_string(marker).map_err(|_| "launcher not ready".to_owned())
 }
 
 /// AP-11's fake launcher: it starts no game, and exits when the game's link writes `end`.

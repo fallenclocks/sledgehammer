@@ -11,7 +11,7 @@ use sledgehammer_discover::library::ids::{make, Made, Sources};
 use sledgehammer_discover::library::join::{Known, NamedFunction};
 use sledgehammer_discover::library::numbers::{Found, Numbers, Shown, Where};
 use sledgehammer_discover::library::state::{
-    report, Do, Now, Outcome, State, NAMES_IN_DATA, NAMES_IN_PROGRAM, STATE_SCHEMA,
+    report, Do, Now, Outcome, Played, State, NAMES_IN_DATA, NAMES_IN_PROGRAM, STATE_SCHEMA,
     TYPES_IN_MEMORY, WORLD, WORLD_AGAIN,
 };
 use sledgehammer_discover::library::systems::{summary, Trust};
@@ -30,6 +30,7 @@ use sledgehammer_scan::{CodeState, PeImage};
 
 use super::{pack_cli, write_pretty_json_atomic};
 
+mod reviewed;
 mod systems;
 
 const LIBRARY_USAGE: &str = "\
@@ -51,6 +52,7 @@ look for. Everything is written to a private folder:
 
 Options:
   --want <wanted.json>  What the framework wants (sledgehammer.wanted/1)
+  --offline             Use files and supplied reports only, even if the game is running
   --work <folder>       Where to write (default .sledgehammer-local/library/<program>-<build>)
   --exe <path>          The main program, when the choice is not clear
   --pack <pack.json>    An engine pack besides those that Sledgehammer ships (repeatable)
@@ -69,6 +71,8 @@ Options:
                         world also live. See `living-world --help`
   --played <learned.json>  Take in where `play` found the numbers of a session of normal play
                         (repeatable, see docs/PLAY.md)
+  --evidence <evidence.json>  With --offline, --work and the original --played reports, make
+                        a private read-only draft from reviewed labels without editing answers
   --forget <id>         Drop the numbers that were shown for an ID, or the walks of a thing
   --again <step>        Do a step again, such as world
   --types <list.json>   Take in a list of types that `types` wrote (repeatable)
@@ -86,6 +90,7 @@ struct Request {
     work: Option<PathBuf>,
     options: Options,
     loaded: bool,
+    offline: bool,
     pid: Option<u32>,
     shown: Vec<(String, String)>,
     again: Vec<String>,
@@ -94,6 +99,7 @@ struct Request {
     moves: Vec<(String, Does)>,
     types: Vec<PathBuf>,
     played: Vec<PathBuf>,
+    evidence: Option<PathBuf>,
     world: Option<PathBuf>,
     copy: Option<String>,
     json: bool,
@@ -113,6 +119,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
             time: Duration::from_secs(300),
         },
         loaded: false,
+        offline: false,
         pid: None,
         shown: Vec::new(),
         again: Vec::new(),
@@ -121,6 +128,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
         moves: Vec::new(),
         types: Vec::new(),
         played: Vec::new(),
+        evidence: None,
         world: None,
         copy: None,
         json: false,
@@ -135,6 +143,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
             "--work" => request.work = Some(value()?.into()),
             "--exe" => request.options.exe = Some(value()?.into()),
             "--pack" => request.options.packs.push(pack_cli::load(value()?)?),
+            "--offline" => request.offline = true,
             "--pid" => {
                 let pid = value()?.parse().map_err(|_| "--pid needs a number")?;
                 request.pid = Some(pid);
@@ -149,6 +158,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
             "--again" => request.again.push(value()?.clone()),
             "--types" => request.types.push(value()?.into()),
             "--played" => request.played.push(value()?.into()),
+            "--evidence" => request.evidence = Some(value()?.into()),
             "--walks" => request.moves.push((value()?.clone(), Does::Walks)),
             "--stands" => request.moves.push((value()?.clone(), Does::Stands)),
             "--forget" => request.forget.push(value()?.clone()),
@@ -168,6 +178,26 @@ fn parse(args: &[String]) -> Result<Request, String> {
     }
     request.folder = folder.ok_or("it needs the folder of a game")?;
     request.want = want.ok_or("it needs --want, the framework's list of wanted IDs")?;
+    if request.offline
+        && (request.loaded
+            || request.pid.is_some()
+            || request.copy.is_some()
+            || !request.moves.is_empty()
+            || !request.shown.is_empty())
+    {
+        return Err(
+            "--offline cannot be combined with live observations or process options".into(),
+        );
+    }
+    if request.evidence.is_some()
+        && (!request.offline
+            || request.work.is_none()
+            || request.played.is_empty()
+            || !request.accept.is_empty()
+            || !request.forget.is_empty())
+    {
+        return Err("--evidence needs --offline, separate --work and original --played reports. Do not combine with edits".into());
+    }
     Ok(request)
 }
 
@@ -249,7 +279,11 @@ fn run(mut request: Request) -> Result<ExitCode, String> {
     }
     for id in &request.forget {
         work.state.on_screen.remove(id);
+        work.state.screen_bindings.remove(id);
         work.state.numbers.remove(id);
+        for report in work.state.played.values_mut() {
+            report.labels.remove(id);
+        }
         work.state.walks.remove(id);
         let file = work.file(TRACES);
         if file.exists() {
@@ -268,19 +302,26 @@ fn run(mut request: Request) -> Result<ExitCode, String> {
     from_files(&mut work, &image)?;
     systems::from_file(&mut work, &image)?;
     take_in(&mut work, &request)?;
-    take_played(&mut work, &wanted, &request.played)?;
-
-    let answers_file = work.file("answers.json");
-    if !answers_file.exists() {
-        write_json(&answers_file, &Answers::new(&work.state.build))?;
-    }
-    systems::take(&work, &own, &request, &mut known(&work)?)?;
+    let mut drafts = 0;
+    let answers = if let Some(path) = &request.evidence {
+        let mut answers = Answers::new(&work.state.build);
+        drafts = reviewed::apply(path, &request, &mut work, &own, &mut answers)?;
+        answers
+    } else {
+        take_played(&mut work, &wanted, &request.played)?;
+        let answers_file = work.file("answers.json");
+        if !answers_file.exists() {
+            write_json(&answers_file, &Answers::new(&work.state.build))?;
+        }
+        systems::take(&work, &own, &request, &mut known(&work)?)?;
+        read_json(&answers_file)?
+    };
     let wanted = systems::wanted(&work, &own)?;
-    let answers: Answers = read_json(&answers_file)?;
     answers.check(&wanted, &work.state.build)?;
 
     let pid = match request.pid {
         Some(pid) => Some(pid),
+        None if request.offline => None,
         None => running(&work.state.exe)?,
     };
     let now = Now {
@@ -300,7 +341,7 @@ fn run(mut request: Request) -> Result<ExitCode, String> {
     let mut made;
     let next = loop {
         let known = known(&work)?;
-        made = put_together(&work, &wanted, &answers, &known, &image)?;
+        made = put_together(&mut work, &wanted, &answers, &known, &image)?;
         let next = work.state.next(&wanted, &answers, &made, now);
         let Do::Run(step) = next.what else { break next };
         // Whoever moves something waits for what came of it, so the long steps come later.
@@ -327,7 +368,7 @@ fn run(mut request: Request) -> Result<ExitCode, String> {
             &image,
         )?;
         let known = known(&work)?;
-        made = put_together(&work, &wanted, &answers, &known, &image)?;
+        made = put_together(&mut work, &wanted, &answers, &known, &image)?;
     }
     let next = if request.shown.is_empty() {
         next
@@ -335,7 +376,7 @@ fn run(mut request: Request) -> Result<ExitCode, String> {
         work.state.next(&wanted, &answers, &made, now)
     };
     let mut known = known(&work)?;
-    let found = systems::name(&work, &wanted, &mut known)?;
+    let found = systems::name(&work, &wanted, &mut known, &made)?;
     let candidates = known.candidates(&wanted, &answers, &work.state.walks, &work.state.build);
     let next = next.sorted(&candidates, &wanted, &work.state.numbers, &work.state.walks);
     write_json(&work.file("candidates.json"), &candidates)?;
@@ -343,6 +384,14 @@ fn run(mut request: Request) -> Result<ExitCode, String> {
         &work.file("candidates.md"),
         &candidates.page(&wanted, &work.state.numbers, &work.state.walks),
     )?;
+    if request.evidence.is_some()
+        && answers
+            .values
+            .keys()
+            .any(|id| !made.proofs.contains_key(id))
+    {
+        return Err("a reviewed route does not resolve in the selected image".into());
+    }
     write_json(&work.file("ids.json"), &made.table)?;
     write_json(&work.file("proofs.json"), &made.proofs)?;
     let page = report(&work.state, &wanted, &made) + &summary(&found, &wanted);
@@ -354,6 +403,10 @@ fn run(mut request: Request) -> Result<ExitCode, String> {
             "next": next,
             "work": work.folder,
             "ids": made.proofs.len(),
+            "drafts": drafts,
+            "imported_sessions": work.state.played.len(),
+            "unmapped_labels": work.state.played.values().flat_map(|p| p.labels.values())
+                .filter(|status| *status == "unmapped").count(),
             "types": known.types(),
             "screen_matches": screen_matches(&work.state),
             "steps": work.state.steps,
@@ -408,6 +461,7 @@ fn screen_matches(state: &State) -> serde_json::Value {
                 "paths": paths,
                 "restarted": numbers.restarted,
                 "ambiguous": numbers.ambiguous(),
+                "uncertain": numbers.uncertain,
                 "unique_match": numbers.sure().is_some(),
             }),
         );
@@ -588,22 +642,64 @@ fn take_in(work: &mut Work, request: &Request) -> Result<(), String> {
 
 /// Takes in what sessions of normal play told about the wanted values.
 fn take_played(work: &mut Work, wanted: &Wanted, all: &[PathBuf]) -> Result<(), String> {
+    let mut reports = Vec::new();
     for path in all {
         let learned: Learned = read_json(path)?;
-        if learned.schema != LEARNED_SCHEMA || learned.build != work.state.build {
+        if learned.schema != LEARNED_SCHEMA
+            || learned.build != work.state.build
+            || learned.start == 0
+        {
             return Err(format!("{}: no session of this build", path.display()));
         }
+        reports.push(learned);
+    }
+    reports.sort_by_key(|r| r.start);
+    for learned in reports {
+        let sha256 = file_sha256(&serde_json::to_vec(&learned).map_err(|e| e.to_string())?);
+        let previous = work.state.played.get(&learned.start);
+        if previous.is_some_and(|p| p.sha256 != sha256) {
+            return Err("conflicting reports for one launch. Review the original recording".into());
+        }
+        let mut report = Played {
+            sha256,
+            ..Played::default()
+        };
         for (id, value) in &learned.values {
-            if !wanted.values.contains_key(id) {
-                eprintln!("{id} is not in the list of what is wanted, so it is left out");
-            } else if value.spots.is_empty() {
-                eprintln!("{id}: the session told no way to it");
+            let status = if !wanted.values.contains_key(id) {
+                eprintln!("{id}: unmapped. Retained for review in state.json");
+                "unmapped"
+            } else if let Some(status) = previous
+                .and_then(|r| r.labels.get(id))
+                .filter(|s| *s != "unmapped")
+            {
+                status
+            } else if work
+                .state
+                .played
+                .iter()
+                .any(|(s, r)| *s > learned.start && r.labels.contains_key(id))
+            {
+                "superseded"
             } else {
-                let numbers = value.numbers();
+                let mut numbers = value.numbers();
+                if let Some(old) = work.state.numbers.get(id).and_then(Numbers::sure) {
+                    numbers.uncertain |=
+                        !value.held || !value.spots.iter().any(|new| reviewed::same(old, new));
+                }
+                let status = if numbers.places.is_empty() {
+                    "no_route"
+                } else if numbers.sure().is_some() {
+                    "matched"
+                } else {
+                    "ambiguous"
+                };
                 eprintln!("{id}: {} ways, taken in", numbers.places.len());
                 work.state.numbers.insert(id.clone(), numbers);
-            }
+                status
+            };
+            report.labels.insert(id.clone(), status.to_owned());
         }
+        work.state.played.insert(learned.start, report);
     }
     work.keep()
 }
@@ -658,8 +754,20 @@ fn known(work: &Work) -> Result<Known, String> {
     Ok(known)
 }
 
+fn screen_binding(wanted: &Wanted, answers: &Answers, made: &Made, id: &str) -> Option<String> {
+    let value = wanted.values.get(id)?;
+    let binding = (
+        value,
+        wanted.things.get(&value.of)?,
+        answers.values.get(id)?,
+        answers.things.get(&value.of),
+        made.reads.get(id)?,
+    );
+    Some(file_sha256(&serde_json::to_vec(&binding).ok()?))
+}
+
 fn put_together(
-    work: &Work,
+    work: &mut Work,
     wanted: &Wanted,
     answers: &Answers,
     known: &Known,
@@ -677,18 +785,33 @@ fn put_together(
     } else {
         None
     };
-    Ok(make(Sources {
-        wanted,
-        answers,
-        known,
-        image,
-        classes: classes.as_ref(),
-        readable,
-        other_starts: &other,
-        on_screen: &work.state.on_screen,
-        numbers: &work.state.numbers,
-        walks: &work.state.walks,
-    }))
+    let assemble = |state: &State| {
+        make(Sources {
+            wanted,
+            answers,
+            known,
+            image,
+            classes: classes.as_ref(),
+            readable,
+            other_starts: &other,
+            on_screen: &state.on_screen,
+            numbers: &state.numbers,
+            walks: &state.walks,
+        })
+    };
+    let made = assemble(&work.state);
+    // Replaying a label against a new owner, field, or path starts from zero.
+    // Rebuild on invalidation so old observations cannot survive on pointer IDs.
+    let bindings = &work.state.screen_bindings;
+    let before = work.state.on_screen.len();
+    work.state.on_screen.retain(|id, _| {
+        screen_binding(wanted, answers, &made, id).is_some_and(|key| bindings.get(id) == Some(&key))
+    });
+    if before == work.state.on_screen.len() {
+        return Ok(made);
+    }
+    work.keep()?;
+    Ok(assemble(&work.state))
 }
 
 /// Runs a step that reads the running game, as a program of its own: whatever goes wrong
@@ -902,11 +1025,17 @@ fn compare(
         };
         let Some(has) = place.value(base, &word) else {
             eprintln!("{id}: the way to it does not hold right now");
+            work.state.on_screen.remove(id);
+            work.state.screen_bindings.remove(id);
+            work.state.numbers.remove(id);
             continue;
         };
         let fits = |number: Shown| number.fits(has, place.divide, place.whole());
         if fits(number) {
             eprintln!("{id}: the game has {has} there, as its screen shows");
+            let key = screen_binding(wanted, answers, made, id)
+                .ok_or("screen reading has no bound value")?;
+            work.state.screen_bindings.insert(id.clone(), key);
             let all = work.state.on_screen.entry(id.clone()).or_default();
             // One that says no more than an earlier one is no second proof.
             if !all.iter().filter_map(|s| Shown::parse(s)).any(fits) {
@@ -916,6 +1045,7 @@ fn compare(
             eprintln!("{id}: the game has {has} there, and its screen shows {text}: wrong place");
             // One that does not fit ends what fitted by chance.
             work.state.on_screen.remove(id);
+            work.state.screen_bindings.remove(id);
             work.state.numbers.remove(id);
         }
     }
@@ -1154,7 +1284,7 @@ mod tests {
             screen_matches(&state)["health"],
             json!({
                 "readings": 3, "candidates": 2, "mapped_fields": 1, "paths": 1,
-                "restarted": false, "ambiguous": true, "unique_match": false
+                "restarted": false, "ambiguous": true, "unique_match": false, "uncertain": false
             })
         );
         state.numbers.get_mut("health").unwrap().places.pop();
@@ -1178,6 +1308,11 @@ mod tests {
         let request = parse(&args("game --want w.json --accept money --accept skills")).unwrap();
         assert_eq!(request.accept, ["money", "skills"]);
         for bad in [
+            "game --want w.json --offline --loaded",
+            "game --want w.json --offline --pid 42",
+            "game --want w.json --offline --shown player.gold=42",
+            "game --want w.json --offline --walks player",
+            "game --want w.json --evidence ledger.json --played report.json",
             "game",
             "--want w.json",
             "game other --want w.json",

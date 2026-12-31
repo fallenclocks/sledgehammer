@@ -150,10 +150,10 @@ fn owner<'a>(
 }
 
 /// Makes a value of a label that somebody read from the screen, such as `skill points`, and
-/// returns its ID. It is the player's, or whatever else there is one of.
+/// returns its ID. A new label needs a named owner or one possible singleton.
 ///
 /// # Errors
-/// When the framework wants nothing that there is only one of.
+/// When the owner is unknown or ambiguous.
 pub fn adopt(
     label: &str,
     list: &Vocabulary,
@@ -167,10 +167,15 @@ pub fn adopt(
     if words.is_empty() {
         return Err(format!("'{label}' has no word"));
     }
-    let one = wanted.things.iter().filter(|(_, t)| t.one);
-    let (of, _) = one.min_by_key(|(name, t)| (t.need, *name)).ok_or(format!(
-        "nobody asked for '{label}', and there is no single thing that it could belong to"
-    ))?;
+    let mut one = wanted.things.iter().filter(|(_, t)| t.one);
+    let of = if let Some((owner, field)) = label.split_once('.') {
+        wanted.things.get_key_value(owner)
+            .filter(|(_, thing)| thing.one && !words_of(field).is_empty())
+            .map(|(name, _)| name)
+    } else {
+        let first = one.next();
+        first.filter(|_| one.next().is_none()).map(|(name, _)| name)
+    }.ok_or_else(|| format!("unknown or ambiguous owner for '{label}'. Use a requested ID or <single owner>.<label>"))?;
     let id = match label.contains('.') {
         true => label.to_owned(),
         false => format!("{of}.{}", words.join("_")),

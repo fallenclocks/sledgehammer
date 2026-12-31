@@ -22,9 +22,11 @@ Try this prompt once connected.
 
 The server advertises its tools immediately. The first `game_start({})` begins the offline pass.
 
-- For `preparing`, wait `retry_after_ms` and call again with an empty object.
+- For `preparing`, wait `retry_after_ms` (one second if absent) and call again with an empty object. Use the top-level `status` to decide when to stop polling. The offline phase can finish while the server is opening the indexed project. Show the phase only once per `progress.run` and `progress.seq` pair. A new `updated` heartbeat can arrive with the same `progress_at` and counts. If `attached` is true, the installation already has an offline worker. Keep following it. Send only the redacted progress fields to chat.
 - For `needs_exe`, use the returned `next_offset` to page through choices, for example `game_start({"candidate_offset":12})`. A page request never starts indexing. Choose a listed path with `game_start({"exe":"Example.exe"})`. The choice stays fixed for this connection, including across pauses and retries. Reconnect to switch executables.
 - For `ready`, follow `next_goals` and call `game_start({})` again to refresh after changes. Respect pauses and stops. Leave final decisions to the owner.
+
+An example request is “Start an offline investigation of this folder. Read the available file lists and pick the next open goal. Tell me when the phase changes and which questions still need a recording.” The folder pass launches no game. A file count, a model suggestion and a verified role have different meanings. See the [evidence and rehearsal guide](DISCOVERY-REHEARSAL.md).
 
 After `ready`, use the following example calls one at a time. Substitute a listed native module and an RVA from its search results.
 

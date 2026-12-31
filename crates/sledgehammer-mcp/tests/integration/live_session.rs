@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::common::sim_game::fake_launcher;
+use crate::common::sim_game::{fake_launcher, launcher_id};
 use serde_json::{json, Value};
 use sledgehammer_autopilot::consent::{self, Answer, Clock};
 use sledgehammer_autopilot::harness::{Run, RunOptions};
@@ -201,7 +201,7 @@ fn link(
     s.set_live_link(Box::new(move |req: &Value| {
         let cmd = req["cmd"].as_str().unwrap_or_default().to_owned();
         log.lock().unwrap().push(cmd.clone());
-        let id = fs::read_to_string(control.join(format!("launch-{generation}.id"))).map_err(|_| "launcher not ready")?;
+        let id = launcher_id(&control, generation)?;
         Ok(match cmd.as_str() {
             "status" => json!({
                 "ok": true, "exe_sha256": sha, "pid": 4242, "launch_id": id,
@@ -297,6 +297,22 @@ const SESSION_TOOLS: [&str; 3] = [
     "live_session_status",
     "live_session_end",
 ];
+
+#[test]
+fn a_delayed_fixture_launch_waits_for_its_own_marker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let control = tmp.path();
+    fs::write(control.join("launch-1.id"), "old").unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(60));
+            let staged = control.join("launch-2.pending");
+            fs::write(&staged, "current").unwrap();
+            fs::rename(staged, control.join("launch-2.id")).unwrap();
+        });
+        assert_eq!(launcher_id(control, 2).unwrap(), "current");
+    });
+}
 
 #[test]
 fn live_sessions_start_and_end_through_the_goals_server() {

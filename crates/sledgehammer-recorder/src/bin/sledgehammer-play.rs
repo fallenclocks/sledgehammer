@@ -14,7 +14,7 @@ while the game's world is still loaded. It also ends with the game.
 
   --voice            Record the microphone too, so that you can say what you do
   --screens-only     Keep pictures and marks without a memory copy (requires game.exe)
-  --offload          Cache read-only program data on this drive between checkpoints
+  --offload          Cache read-only data on disk and compress quiet pages under RAM pressure
   --key <F1..F24>    The marker key (default F8)
   --every <seconds>  From one look over the memory to the next (default 10)
   --quick <seconds>  From one glance to the next at the places where numbers changed lately
@@ -163,10 +163,14 @@ fn run(args: &[String]) -> Result<(), String> {
         "unavailable": done.unavailable,
         "blank": done.blank,
         "duplicates": done.duplicates,
+        "missed_heartbeats": done.missed_heartbeats,
         "trouble": done.trouble,
     });
     std::fs::write(options.folder.join("capture.json"), coverage.to_string())
         .map_err(|e| format!("saving the recording summary: {e}"))?;
+    if done.missed_heartbeats > 0 {
+        eprintln!("{} monitor updates could not be published. Picture and memory counts are reported separately.", done.missed_heartbeats);
+    }
     println!(
         "recorded {}:{:02}: {} looks, {} changes, {} pictures, {} marks",
         s.ms / 60_000,

@@ -44,12 +44,29 @@ pub struct State {
     /// Numbers that the screen showed and the game had at the place of an ID.
     #[serde(default)]
     pub on_screen: BTreeMap<String, Vec<String>>,
+    /// Bind direct readings to the exact owner, answer, and read path used.
+    /// Old, unbound readings must be checked again before they can count.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub screen_bindings: BTreeMap<String, String>,
     /// Places of values without a name that had what the screen showed.
     #[serde(default)]
     pub numbers: BTreeMap<String, Numbers>,
+    /// Dispositions for every label, including those the framework did not request.
+    /// Index by process start within this build. A copy is not another trial.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub played: BTreeMap<u64, Played>,
     /// Things that were found by letting them walk and stand, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub walks: BTreeMap<String, Walk>,
+}
+
+/// One private recording. The digest identifies immutable learned content.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Played {
+    /// Digest of the parsed, canonical report.
+    pub sha256: String,
+    /// Raw label to import disposition.
+    pub labels: BTreeMap<String, String>,
 }
 
 /// How a step ended.

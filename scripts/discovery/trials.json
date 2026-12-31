@@ -1,0 +1,72 @@
+{
+  "schema": "sledgehammer.lifecycle-trials/1",
+  "scope": "Offline simulation. This protocol grants no owner approval or release authority.",
+  "criteria": {
+    "before_ms": 100,
+    "after_ms": 300,
+    "min_per_role": 5,
+    "min_score": 0.5,
+    "min_margin": 0.2
+  },
+  "policy": {
+    "label_source": "independent_marker",
+    "ordering": "one completed load before one usable restored world, or a new usable world with no restored state",
+    "duplicates": "reject a second occurrence within the same outcome",
+    "missing": "exclude missing observations and fail closed if any required cohort falls below minimum",
+    "split": "five new independent fixture launches for each split, one outcome of each cohort per launch"
+  },
+  "roles": [
+    {
+      "id": "game.save_game",
+      "hypothesis": "One notification for a committed manual save",
+      "alternative": "A request to save or another write",
+      "falsifier": "A cancelled or failed write also triggers the notification",
+      "positive": [
+        "manual_commit"
+      ],
+      "matched_negative": [
+        "cancel_save"
+      ],
+      "confounder": [
+        "failed_save",
+        "settings_write",
+        "autosave"
+      ]
+    },
+    {
+      "id": "game.load_game",
+      "hypothesis": "An existing save has restored its expected state",
+      "alternative": "Opening a slot or loading any content",
+      "falsifier": "Reading a thumbnail or starting a new world produces the same event",
+      "positive": [
+        "restored_state"
+      ],
+      "matched_negative": [
+        "browse_slot"
+      ],
+      "confounder": [
+        "thumbnail",
+        "cancel_load",
+        "start_new"
+      ]
+    },
+    {
+      "id": "game.world_loaded",
+      "hypothesis": "A restored or new world accepts normal play",
+      "alternative": "A loading overlay finished or a menu closed",
+      "falsifier": "An unusable world, menu exit or ordinary streaming also emits a ready event",
+      "positive": [
+        "usable_restored",
+        "usable_new"
+      ],
+      "matched_negative": [
+        "exit_menu"
+      ],
+      "confounder": [
+        "overlay",
+        "streaming",
+        "failed_world"
+      ]
+    }
+  ]
+}

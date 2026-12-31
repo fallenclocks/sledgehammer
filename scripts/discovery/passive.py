@@ -12,6 +12,7 @@ import time
 import snapshot_progress as progress
 from bridge import HERE, fingerprint, plan, read, write
 from knowledge import baseline, catalog, load
+from review_cache import analysis_inputs
 from timeline import entries, page, review
 
 ROOT = HERE.parents[1]
@@ -20,7 +21,7 @@ TOOLS = ROOT / "target/release"
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def command(args, log, *, display=None):
+def command(args, log, *, display=None, question=None):
     if not Path(args[0]).is_file():
         raise FileNotFoundError(f"Build the release tools first. Missing {args[0]}")
     with log.open("x", encoding="utf-8") as output:
@@ -29,6 +30,15 @@ def command(args, log, *, display=None):
             if log.name == "recorder.log":
                 while result.poll() is None:
                     if (log.parent / "session.json").exists():
+                        if question is not None:
+                            from questions import monitor_prompt
+                            try:
+                                prompt = monitor_prompt(question, read(log.parent / "session.json"))
+                                write(log.parent / "advice.json", prompt)
+                                if not prompt["quiet"]:
+                                    print(f'Optional. {prompt["title"]}. {prompt["detail"]}', flush=True)
+                            except (OSError, ValueError, AttributeError):
+                                print("Could not display the suggestion. Recording continues.", flush=True)
                         status(log.parent, "recording", recorder=result.pid)
                         break
                     time.sleep(0.25)
@@ -176,14 +186,15 @@ def earlier_match(root, folder, session, notes):
                 info = read(receipt)
                 if (info["schema"] == "sledgehammer.passive-analysis/1" and info["build"] == session["build"]
                         and info["start"] == candidate["start"] and wanted.intersection(info["labels"])
-                        and info["learned_sha256"] == fingerprint(learned)):
+                        and info["learned_sha256"] == fingerprint(learned)
+                        and info.get("inputs") == analysis_inputs(receipt.parent)):
                     return learned
         except (KeyError, OSError, ValueError, TypeError):
             continue
     return None
 
 
-def analyze(discover, folder, learn, earlier, *, auto_compare=False):
+def analyze(discover, folder, learn, earlier, *, auto_compare=False, scanner=None, metrics=None):
     output = folder / "review"
     index = 1
     while output.exists():
@@ -197,7 +208,10 @@ def analyze(discover, folder, learn, earlier, *, auto_compare=False):
             raise ValueError("expected a different start of the same build")
     if not (folder / "visual.jsonl").is_file():
         raise RuntimeError("no game frames captured, check foreground and borderless mode")
-    totals = review(folder, output)
+    began = time.perf_counter()
+    totals = review(folder, output, scanner) if scanner else review(folder, output)
+    if metrics is not None:
+        metrics["cold_review_s"] = round(time.perf_counter() - began, 3)
     print(output / "index.html", flush=True)
     print(json.dumps(totals), flush=True)
     if not totals["frames"]:
@@ -213,6 +227,8 @@ def analyze(discover, folder, learn, earlier, *, auto_compare=False):
     if earlier:
         print(f"Comparing with {earlier}", flush=True)
         args.extend(["--earlier", earlier])
+    inputs = analysis_inputs(output)
+    earlier_sha256 = fingerprint(earlier) if earlier else None
     command(args, output / "learn.log")
     learned = folder / "learned.json"
     result = read(learned)
@@ -223,6 +239,7 @@ def analyze(discover, folder, learn, earlier, *, auto_compare=False):
     write(output / "questions.json", questions)
     info = dict(schema="sledgehammer.passive-analysis/1", build=session["build"], start=session["start"],
                 earlier=str(earlier) if earlier else None, labels=sorted(result["values"]),
+                inputs=inputs, earlier_sha256=earlier_sha256,
                 learned_sha256=fingerprint(learned),
                 unique_held=sum(q["held"] and q["places"] == q["routes"] == 1 for q in questions["questions"]))
     write(output / "analysis.json", info)
@@ -250,10 +267,11 @@ def execute(args, folder, *, display=None):
             catalog(folder, {}, dict(snapshot="no list detected", **progress.copied(log)))
         else:
             status(folder, "checking for a matching file scan", display=display)
-            earlier = args.compare or baseline(PRIVATE, load(path)["build"])
+            parsed = {path: load(path)}
+            earlier = args.compare or baseline(PRIVATE, parsed[path]["build"], reports=parsed)
             phase = "comparing reports and writing the inventory" if earlier else "writing the inventory"
             status(folder, phase, display=display)
-            catalog(folder, {"snapshot": path}, progress.copied(log), earlier)
+            catalog(folder, {"snapshot": path}, progress.copied(log), earlier, parsed=parsed)
     elif args.mode == "review":
         analyze(discover, folder, args.learn, args.earlier)
     else:
@@ -271,7 +289,8 @@ def execute(args, folder, *, display=None):
             cmd.append("--voice")
         if args.earlier:
             cmd.extend(["--follow", args.earlier])
-        command(cmd, folder / "recorder.log")
+        question = read(args.questions) if args.questions else {} if args.no_suggestions else None
+        command(cmd, folder / "recorder.log", **({"question": question} if question is not None else {}))
         outcome = folder / "capture.json"
         if outcome.is_file() and read(outcome).get("low_memory"):
             print("Saved early because available RAM was low. Review after closing the game.")
@@ -285,6 +304,15 @@ def parse(argv):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--tools", type=Path, default=TOOLS)
     modes = p.add_subparsers(dest="mode", required=True)
+    imports = modes.add_parser("combine", help="review completed sessions together without opening a game")
+    imports.add_argument("reviews", type=Path, nargs="+", help="all review directories for this build")
+    imports.add_argument("--want", type=Path, required=True)
+    imports.add_argument("--build", required=True, help="exact SHA-256 in the session report")
+    imports.add_argument("--out", type=Path, required=True, help="private directory for this evidence set")
+    imports.add_argument("--game", type=Path, help="also assemble a private offline library from this folder")
+    imports.add_argument("--skip", action="store_true", help="dismiss the current suggestion until evidence changes")
+    imports.add_argument("--no-suggestions", action="store_true")
+    imports.add_argument("--no-capture", action="store_true", help="suggest only offline observations")
     watch = modes.add_parser("watch", help="follow a snapshot or open a play monitor")
     watch.add_argument("folder", type=Path, nargs="?", help="run folder, defaults to the newest snapshot")
     watch.add_argument("--once", action="store_true", help="show the current state and exit")
@@ -313,9 +341,12 @@ def parse(argv):
                         help="record the default microphone locally and monitor its signal")
     record.add_argument("--screens-only", action="store_true")
     record.add_argument("--offload", action="store_true",
-                        help="cache read-only pages on the recording drive between saves")
+                        help="cache read-only pages on disk and compress quiet pages when RAM runs low")
     record.add_argument("--save-minutes", type=int, help="minutes between memory checkpoints (default 20)")
     record.add_argument("--capture-only", action="store_true")
+    suggestions = record.add_mutually_exclusive_group()
+    suggestions.add_argument("--questions", type=Path, help="optional questions.json from combine for this build")
+    suggestions.add_argument("--no-suggestions", action="store_true", help="only show recorder status and warnings")
     record.add_argument("--watch", action="store_true",
                         help="start a background recording with a separate live monitor")
     offline = modes.add_parser("review")
@@ -383,6 +414,9 @@ def watch_run(args):
     folder = args.folder
     if args.demo:
         return monitor(args.tools, None, once=args.once)
+    if folder and (folder / "status.json").is_file() and (folder / "status.json").stat().st_size <= 8192:
+        if read(folder / "status.json").get("schema") == "sledgehammer.offline-status/1":
+            return monitor(args.tools, folder.resolve(strict=True), once=args.once)
     if args.play or (folder and folder.name.startswith("passive-play-")):
         if folder is None:
             runs = (p for p in PRIVATE.glob("passive-play-*") if (p / "status.json").is_file())
@@ -399,6 +433,9 @@ def watch_run(args):
 
 def main(argv):
     args = parse(argv)
+    if args.mode == "combine":
+        import ledger
+        return ledger.run(args)
     if args.mode == "watch":
         return watch_run(args)
     if args.mode == "review":

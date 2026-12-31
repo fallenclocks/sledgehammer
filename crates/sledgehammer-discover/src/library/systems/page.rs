@@ -89,6 +89,12 @@ fn one(out: &mut String, s: &System) {
         s.all_values,
     );
     let code = |all: &[String]| all.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>();
+    row(
+        out,
+        "Matched on screen",
+        &code(&s.observed_values),
+        s.observed_values.len(),
+    );
     row(out, "Functions", &code(&s.functions), s.all_functions);
     row(out, "Choices", &code(&s.choices), s.choices.len());
     if s.texts > 0 {
@@ -109,7 +115,7 @@ pub fn page(systems: &Systems) -> String {
         "# The systems of this game\n\n\
          Found by the game's own names and by what its data does. Nobody said what to look for. \
          **Names of the game: keep this private.**\n\n\
-         *Proven*: the running game had numbers of it that its screen showed. *Sure*: several \
+         *Matched on screen* lists individual values only. *Sure*: several \
          names say so. *Likely*: a clear name with another sign, or several weak ones. *A hint only*: look \
          before you rely on it. To take a system's values into the table, run `library` with \
          `--accept` and its short name.\n\n",

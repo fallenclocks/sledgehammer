@@ -16,15 +16,55 @@ const HEAP: u64 = 0x2_0000_0000;
 const EVERY: u32 = 1000;
 
 #[test]
+fn pressure_and_an_interrupted_checkpoint_leave_a_recoverable_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let checkpoint = dir.path().join("memory.bin");
+    let mut keeper = Keeper::default();
+    keeper.most = Some(CHUNK as u64);
+    let game = Game::new();
+    let (_, stats) = keeper.look(
+        &game,
+        &[],
+        &Pace {
+            now: &|| 0,
+            over: Duration::ZERO,
+            threads: 1,
+            glance: None,
+            stop: &|| false,
+        },
+    );
+    assert!(stats.left_out > 0);
+    keeper.checkpoint(&checkpoint).unwrap();
+    let last = std::fs::read(&checkpoint).unwrap();
+    let low = keeper
+        .checkpoint_with_space(&checkpoint, Some(keeper.checkpoint_space() - 1))
+        .unwrap_err();
+    assert_eq!(low.kind(), std::io::ErrorKind::StorageFull);
+    assert_eq!(std::fs::read(&checkpoint).unwrap(), last);
+    assert!(!checkpoint.with_extension("part").exists());
+    // A failed staging write must not truncate the only recoverable file.
+    let scratch = dir.path().join("memory.part");
+    std::fs::create_dir(&scratch).unwrap();
+    assert!(keeper.checkpoint(&checkpoint).is_err());
+    assert_eq!(std::fs::read(&checkpoint).unwrap(), last);
+    Saved::open(&checkpoint).unwrap();
+    std::fs::remove_dir(&scratch).unwrap();
+    std::fs::write(&scratch, b"interrupted").unwrap();
+    keeper.checkpoint(&checkpoint).unwrap();
+    assert_eq!(std::fs::read(&checkpoint).unwrap(), last);
+}
+
+#[test]
 fn memory_cache_and_offload_replay_identical_pages_and_changes() {
     let dir = tempfile::tempdir().unwrap();
     let mut checkpoints = Vec::new();
     let mut changes = Vec::new();
-    for disk in [false, true] {
+    for (disk, compress) in [(false, false), (true, false), (true, true)] {
         let game = Game::new();
         let page = PAGE as u64;
         let images = [(BASE, BASE + 3 * page)];
         let mut keeper = Keeper::default();
+        keeper.compress_quiet = compress;
         if disk {
             keeper.offload_fixed(dir.path()).unwrap();
         }
@@ -56,13 +96,17 @@ fn memory_cache_and_offload_replay_identical_pages_and_changes() {
             assert_eq!(keeper.word(HEAP), Some(0));
             let (ram, scratch) = keeper.payload_bytes();
             let live = u64::from(step >= LEARNS) + u64::from(step == LEARNS);
-            assert_eq!(ram, (live + u64::from(!disk)) * page);
+            assert_eq!(
+                ram + keeper.compressed_savings(),
+                (live + u64::from(!disk)) * page
+            );
             assert_eq!(scratch, u64::from(disk) * page);
             assert!(!keeper.offload_fallback());
         }
         assert!(keeper.offload_fixed(dir.path()).is_err());
         assert_eq!(keeper.word(BASE + 2 * page - 4), Some(21_u64 << 32));
-        let file = dir.path().join(format!("checkpoint-{disk}"));
+        assert_eq!(keeper.compressed_savings() > 0, compress);
+        let file = dir.path().join(format!("checkpoint-{disk}-{compress}"));
         keeper.save(&file).unwrap();
         keeper.save(&file).unwrap();
         drop(keeper);
@@ -80,8 +124,10 @@ fn memory_cache_and_offload_replay_identical_pages_and_changes() {
         checkpoints.push(std::fs::read(file).unwrap());
     }
     assert_eq!(checkpoints[0], checkpoints[1]);
+    assert_eq!(checkpoints[0], checkpoints[2]);
     assert_eq!(changes[0], changes[1]);
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    assert_eq!(changes[0], changes[2]);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
 }
 
 /// A program with a page each of code, tables and data, and a heap.

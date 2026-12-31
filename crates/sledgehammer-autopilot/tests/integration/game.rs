@@ -7,6 +7,118 @@ use sledgehammer_autopilot::{
 use std::{fs, path::Path};
 
 #[test]
+fn offline_sources_are_bound_and_observers_cannot_start_another_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Private Title");
+    let base = tmp.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    // Only the generated test program contains these clues. An installation
+    // may suggest a social system without proving any individual relationship.
+    let mut bytes = common::rich_exe().bytes;
+    let marker = b"LoadGameArchive_Unique";
+    let at = bytes
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .unwrap()
+        + 128;
+    let names = b"RelationshipOne\0RelationshipTwo\0RelationshipThree\0RelationshipFour\0RelationshipFive\0RelationshipSix\0RelationshipSeven\0RelationshipEight\0";
+    assert!(bytes[at..at + names.len()].iter().all(|&b| b == 0));
+    bytes[at..at + names.len()].copy_from_slice(names);
+    fs::write(root.join("Game.exe"), bytes).unwrap();
+    let start = || prepare(&root, None, Some(&base)).unwrap();
+    let first = start();
+    assert_eq!(first.summary["files"]["cached"], 0);
+    assert_eq!(first.summary["files"]["recording"], false);
+    let discovery = first
+        .ready
+        .unwrap()
+        .mission
+        .game
+        .project
+        .join("autopilot/discovery");
+    assert!(discovery.join("files.md").is_file());
+    assert!(discovery.join("program.json").is_file());
+    let systems = discovery.join("systems.json");
+    let summary = discovery.join("systems.md");
+    let found: serde_json::Value = serde_json::from_slice(&fs::read(&systems).unwrap()).unwrap();
+    assert_eq!(found["build"], first.summary["build"]);
+    assert_eq!(found["schema"], "sledgehammer.library-systems/1");
+    assert!(found["systems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["id"] == "relationships" && s["trust"] == "hint"));
+    assert_eq!(first.summary["files"]["verified_roles"], 0);
+    assert!(!first.summary.to_string().contains("RelationshipOne"));
+    assert_eq!(
+        first.summary["files"]["systems"]["program"]["cached"],
+        false
+    );
+    assert_eq!(
+        first.summary["progress"]["suggestions"],
+        found["systems"].as_array().unwrap().len()
+    );
+    assert!(fs::read_to_string(&summary)
+        .unwrap()
+        .contains("keep this private"));
+    let warm = start();
+    assert_eq!(warm.summary["files"]["cached"], 2);
+    assert_eq!(warm.summary["files"]["systems"]["program"]["cached"], true);
+    let log = discovery.join("events.jsonl");
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(
+        !text.contains("Game.exe")
+            && !text.contains("Private Title")
+            && !text.contains("RelationshipOne")
+    );
+    let events: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(events.iter().filter(|s| s["finished"] == true).count(), 2);
+    assert!(events
+        .windows(2)
+        .all(|p| p[0]["run"] != p[1]["run"] || p[0]["seq"].as_u64().unwrap() + 1 == p[1]["seq"]));
+    let lock = sledgehammer_autopilot::rundir::try_lock_at(&discovery.join("owner.lock"))
+        .unwrap()
+        .unwrap();
+    let other = start();
+    assert!(other.ready.is_none());
+    assert_eq!(other.summary["attached"], true);
+    assert_eq!(fs::read_to_string(&log).unwrap(), text);
+    drop(lock);
+    for file in [&systems, &summary] {
+        let before = fs::read(file).unwrap();
+        fs::write(file, b"corrupt").unwrap();
+        let rebuilt = start();
+        assert_eq!(rebuilt.summary["files"]["cached"], 2);
+        assert_eq!(
+            rebuilt.summary["files"]["systems"]["program"]["cached"],
+            false
+        );
+        assert_eq!(fs::read(file).unwrap(), before);
+    }
+    fs::write(discovery.join("data.json"), b"corrupt").unwrap();
+    assert_eq!(start().summary["files"]["cached"], 1);
+    fs::remove_file(discovery.join("program.receipt.json")).unwrap();
+    assert_eq!(start().summary["files"]["cached"], 1);
+    let path = discovery.join("data.receipt.json");
+    let mut receipt: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    receipt["counts"]["fields"] = serde_json::json!(1_000_000);
+    fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    let repaired = start();
+    assert_eq!(repaired.summary["files"]["cached"], 1);
+    assert_eq!(
+        repaired.summary["progress"]["fields"],
+        warm.summary["progress"]["fields"]
+    );
+    let current: serde_json::Value =
+        serde_json::from_slice(&fs::read(discovery.join("status.json")).unwrap()).unwrap();
+    assert_eq!(current["phase"], "ready");
+    assert_eq!(current["finished"], true);
+}
+
+#[test]
 fn prepare_reuse_and_update() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("First Game Ω");
