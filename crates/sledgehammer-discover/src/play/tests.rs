@@ -783,10 +783,13 @@ fn a_page_that_is_noted_several_times_is_found_together() {
 /// A game whose rounds change while a look goes on.
 struct Fast {
     game: Game,
-    reads: AtomicU32,
+    samples: Mutex<usize>,
+    finished: std::sync::Condvar,
 }
 
 const ROUNDS: u64 = HEAP + 0x7010;
+// Quiet, two shots, then a reload. The sweep alone sees the same value at both ends.
+const BURST: [u32; 6] = [5, 5, 5, 4, 3, 5];
 
 impl Source for Fast {
     fn regions(&self) -> &[Region] {
@@ -795,10 +798,25 @@ impl Source for Fast {
 
     fn read(&self, address: u64, into: &mut [u8]) -> bool {
         if (address..address + into.len() as u64).contains(&ROUNDS) {
-            let n = self.reads.fetch_add(1, Ordering::Relaxed);
-            // Most of the time nobody shoots.
-            let rounds = if n % 8 < 5 { 6 } else { 14 - n % 8 };
-            self.game.put(ROUNDS, &rounds.to_le_bytes());
+            let mut samples = self.samples.lock().unwrap();
+            if into.len() == PAGE {
+                // Only the quick reader requests this page on its own.
+                if let Some(rounds) = BURST.get(*samples) {
+                    self.game.put(ROUNDS, &rounds.to_le_bytes());
+                    *samples += 1;
+                    if *samples == BURST.len() {
+                        self.finished.notify_one();
+                    }
+                }
+            } else {
+                // Keep the ordinary sweep open until the quick reader has seen the burst.
+                // The timeout only guards against a missing reader on a regression.
+                let (count, _) = self
+                    .finished
+                    .wait_timeout_while(samples, Duration::from_secs(10), |n| *n < BURST.len())
+                    .unwrap();
+                assert_eq!(*count, BURST.len(), "quick reader did not finish");
+            }
         }
         self.game.read(address, into)
     }
@@ -814,41 +832,45 @@ impl Source for Fast {
 
 #[test]
 fn numbers_that_change_are_looked_at_in_between() {
-    let fast = Fast {
+    let mut fast = Fast {
         game: Game::new(),
-        reads: AtomicU32::new(0),
+        samples: Mutex::new(0),
+        finished: std::sync::Condvar::new(),
     };
-    let start = std::time::Instant::now();
-    let now = || start.elapsed().as_millis() as u32;
+    let time = AtomicU32::new(0);
+    let pace = Pace {
+        now: &|| time.fetch_add(1, Ordering::Relaxed),
+        over: Duration::ZERO,
+        threads: 1,
+        glance: Some(Duration::from_millis(1)),
+        stop: &|| false,
+    };
     let images = [(BASE, BASE + 3 * PAGE as u64)];
     let mut keeper = Keeper::default();
-    let mut seen: Vec<(u32, u32, u32, u32)> = Vec::new();
-    let mut looks = Vec::new();
-    for look in 0..LEARNS + 14 {
-        let learning = !keeper.has_learned();
-        let pace = Pace {
-            now: &now,
-            over: Duration::from_millis(if learning { 0 } else { 60 }),
-            threads: 1,
-            glance: Some(Duration::from_millis(5)),
-            stop: &|| false,
-        };
-        if look < LEARNS {
-            // The first looks shall not think that it changes all the time.
-            fast.reads.store(0, Ordering::Relaxed);
-        }
-        let (found, told) = keeper.look(&fast, &images, &pace);
-        looks.push(told);
-        for c in found {
-            let word = |w: &&(u16, u32, u32)| c.chunk + u64::from(w.0) * 4 == ROUNDS;
-            seen.extend((c.words.iter().find(word)).map(|w| (c.before, c.after, w.1, w.2)));
-        }
+    // Learn a quiet page, then make it eligible for quick reads.
+    fast.game.put(ROUNDS, &6_u32.to_le_bytes());
+    for _ in 0..LEARNS {
+        keeper.look(&fast.game, &images, &pace);
     }
-    let quick = looks.iter().filter(|l| l.quick.1 > 2 && l.quick.0 == 1);
-    assert!(quick.count() > 5, "{looks:?}");
-    assert!(seen.len() > looks.len(), "{seen:?}");
-    // Each change goes on from the one before, and none is told twice.
-    for two in seen.windows(2) {
-        assert!(two[0].3 == two[1].2 && two[0].1 <= two[1].1, "{two:?}");
+    fast.game.put(ROUNDS, &5_u32.to_le_bytes());
+    keeper.look(&fast.game, &images, &pace);
+
+    let mut last = 0;
+    for _ in 0..13 {
+        *fast.samples.get_mut().unwrap() = 0;
+        let (found, told) = keeper.look(&fast, &images, &pace);
+        assert_eq!(told.quick.0, 1);
+        assert!(told.quick.1 as usize >= BURST.len(), "{told:?}");
+        let mut seen = Vec::new();
+        for c in found {
+            for (index, before, after) in c.words {
+                if c.chunk + u64::from(index) * 4 == ROUNDS {
+                    assert!(last <= c.after && c.before <= c.after);
+                    last = c.after;
+                    seen.push((before, after));
+                }
+            }
+        }
+        assert_eq!(seen, [(5, 4), (4, 3), (3, 5)]);
     }
 }

@@ -1001,9 +1001,9 @@ fn honest_once(world: &World, pristine: &Path, cut: Option<CrashAt>) -> (RunResu
 }
 
 fn honest_run_cut_after_any_journal_line_resumes_to_the_same_result() {
-    // Run every interrupted journal against the same portable set of tools.
-    const SETTINGS: &str = "redact = false\nskip_auto_decompile = true";
+    const SETTINGS: &str = "redact = false";
     let world = World::new(Mode::Honest.model(), "", SETTINGS);
+    assert!(world.mission().settings.skip_auto_decompile);
     let pristine = world.root.join("pristine");
     copy_dir(&world.project(), &pristine);
 

@@ -343,6 +343,20 @@ fn ask(req: &Value) -> Value {
 
 #[test]
 fn a_health_watchpoint_names_the_class_field_and_override() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    // A private marker lets the fixture confirm that its new thread is being
+    // observed before either of the two changes under test. Only that thread
+    // writes the marker. The deadline bounds a failure, not the test sequence.
+    static READY: AtomicU32 = AtomicU32::new(0);
+    fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !ready() {
+            assert!(start.elapsed() < Duration::from_secs(30), "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     let _watchdog = Watchdog::arm(
         "a_health_watchpoint_names_the_class_field_and_override",
         std::time::Duration::from_secs(120),
@@ -353,12 +367,25 @@ fn a_health_watchpoint_names_the_class_field_and_override() {
     let player = health - offset as u64;
 
     let mut server = LiveServer::start(PIPE, std::env::current_exe().unwrap()).unwrap();
-    ask(&json!({ "cmd": "watch", "specs": [{ "addr": health, "len": 4 }] }));
-    // The maintenance thread arms every thread on its first pass; the hurting thread is
-    // started after it, so it is armed on the next one.
-    std::thread::sleep(Duration::from_millis(1500));
+    ask(&json!({ "cmd": "watch", "specs": [
+        { "addr": health, "len": 4 },
+        { "addr": READY.as_ptr() as u64, "len": 4 }
+    ] }));
+    // Exercise a thread created after the initial pass, even on a busy host.
+    wait_for("first pass did not finish", || {
+        ask(&json!({ "cmd": "hits" }))["state"]["threads"]
+            .as_u64()
+            .unwrap()
+            > 0
+    });
     let hurt = std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_millis(1500));
+        wait_for("fixture worker was not observed", || {
+            READY.fetch_add(1, Ordering::Relaxed);
+            ask(&json!({ "cmd": "hits" }))["state"]["totals"][1]
+                .as_u64()
+                .unwrap()
+                > 0
+        });
         // SAFETY: The player outlives this thread.
         unsafe {
             ffi::ka_hurt_player(10.0);
@@ -382,7 +409,14 @@ fn a_health_watchpoint_names_the_class_field_and_override() {
         resolve(c.primary().unwrap().slots[TAKE_DAMAGE].0)
     };
     let player_take_damage = slot_of(PLAYER);
-    for hit in h["hits"].as_array().unwrap() {
+    let mut writes = 0;
+    for hit in h["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|hit| hit["slot"] == 0)
+    {
+        writes += hit["count"].as_u64().unwrap();
         let access = &hit["access"];
         assert_eq!(access["form"], "field", "{h}");
         assert_eq!(access["offset"], offset as u64, "{h}");
@@ -400,4 +434,5 @@ fn a_health_watchpoint_names_the_class_field_and_override() {
         );
         assert!(insn - player_take_damage < 0x100, "{h}");
     }
+    assert_eq!(writes, 2, "{h}");
 }
