@@ -1001,7 +1001,9 @@ fn honest_once(world: &World, pristine: &Path, cut: Option<CrashAt>) -> (RunResu
 }
 
 fn honest_run_cut_after_any_journal_line_resumes_to_the_same_result() {
-    let world = World::new(Mode::Honest.model(), "", "redact = false");
+    // Run every interrupted journal against the same portable set of tools.
+    const SETTINGS: &str = "redact = false\nskip_auto_decompile = true";
+    let world = World::new(Mode::Honest.model(), "", SETTINGS);
     let pristine = world.root.join("pristine");
     copy_dir(&world.project(), &pristine);
 
@@ -1030,7 +1032,7 @@ fn honest_run_cut_after_any_journal_line_resumes_to_the_same_result() {
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
-                let worker_world = world.clone_shell(Mode::Honest.model(), "", "redact = false");
+                let worker_world = world.clone_shell(Mode::Honest.model(), "", SETTINGS);
                 let pristine = &pristine;
                 let want = &want;
                 let cases = &cases;

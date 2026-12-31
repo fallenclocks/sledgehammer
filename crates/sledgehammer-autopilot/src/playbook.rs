@@ -44,6 +44,7 @@
 //! Inputs of a step name what the step works on (goal, candidate RVA, build, sources),
 //! never what it changes, so they are the same before and after the step ran.
 
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
@@ -726,7 +727,9 @@ enum Decision {
 /// What the decisions of S4 read besides the goal.
 struct Context<'a> {
     build: &'a str,
-    toolchain: bool,
+    // None when the mission opts out. Probe at most once per pass and only
+    // for a verified function that still needs decompilation.
+    toolchain: Option<&'a OnceCell<bool>>,
     replications: &'a [ReplicationAttempt],
 }
 
@@ -811,9 +814,9 @@ fn verify_decision(goal: &Goal) -> Decision {
 }
 
 fn decompile_decision(goal: &Goal, verified: bool, ctx: &Context<'_>) -> Decision {
-    if !ctx.toolchain {
-        return Decision::Skip("no cached Ghidra toolchain");
-    }
+    let Some(installed) = ctx.toolchain else {
+        return Decision::Skip("the mission skips automatic decompilation");
+    };
     if goal.kind != TargetKind::Function || candidate_rva(goal).is_none() {
         return Decision::Skip("only a function candidate with an RVA is decompiled");
     }
@@ -822,6 +825,9 @@ fn decompile_decision(goal: &Goal, verified: bool, ctx: &Context<'_>) -> Decisio
     }
     if has_ghidra_evidence(goal) {
         return Decision::Skip("the goal has Ghidra evidence already");
+    }
+    if !*installed.get_or_init(|| toolchain::status(None).is_ok_and(|s| s.installed)) {
+        return Decision::Skip("no cached Ghidra toolchain");
     }
     Decision::Run
 }
@@ -1167,7 +1173,7 @@ fn solve(run: &Run, recon: &ReconReport) -> Result<Option<RunEnd>, String> {
         Ok(ws) => ws,
         Err(e) => return fatal(run, "opening the project", &e),
     };
-    let toolchain = toolchain::status(None).is_ok_and(|s| s.installed);
+    let toolchain = (!mission.settings.skip_auto_decompile).then(OnceCell::new);
     let build = recon.exe_sha256.as_str();
     let order: Vec<String> = {
         let cat = ws.catalog_mut();
@@ -1184,7 +1190,7 @@ fn solve(run: &Run, recon: &ReconReport) -> Result<Option<RunEnd>, String> {
         if !is_open(&goal) {
             continue;
         }
-        solve_goal(run, &mut ws, &fence, build, toolchain, &goal)?;
+        solve_goal(run, &mut ws, &fence, build, toolchain.as_ref(), &goal)?;
     }
     Ok(None)
 }
@@ -1194,7 +1200,7 @@ fn solve_goal(
     ws: &mut GoalWorkspace,
     fence: &Fence,
     build: &str,
-    toolchain: bool,
+    toolchain: Option<&OnceCell<bool>>,
     goal: &Goal,
 ) -> Result<(), String> {
     let id = goal.id.as_str();
@@ -1498,9 +1504,10 @@ pub fn plan(mission: &Mission, recon: Option<&ReconReport>) -> Value {
         }
     };
     let replications = read_replications(project).unwrap_or_default();
+    let toolchain = (!mission.settings.skip_auto_decompile).then(OnceCell::new);
     let ctx = Context {
         build: &recon.exe_sha256,
-        toolchain: toolchain::status(None).is_ok_and(|s| s.installed),
+        toolchain: toolchain.as_ref(),
         replications: &replications,
     };
     let fence = Fence::new(mission, recon, project);

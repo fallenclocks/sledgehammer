@@ -18,6 +18,34 @@ fn parse(extra: &str) -> Result<Mission, String> {
 }
 
 #[test]
+fn absolute_folder_guids_round_trip_literally_without_accepting_unknown_tokens() {
+    use sledgehammer_autopilot::saves::{expand, KnownFolders};
+    let guid = "{01234567-89AB-cdef-0123-456789abcdef}";
+    let base = base().join(format!("package.{guid}"));
+    let text = format!("{BASE}[live]\nsave_dirs = ['saves']\n");
+    let first = Mission::parse(text.as_bytes(), &base).unwrap();
+    let reloaded = Mission::parse(first.to_toml().unwrap().as_bytes(), &base).unwrap();
+    assert_eq!(reloaded.live.save_dirs, first.live.save_dirs);
+    let resolve = |entry: &str| expand(entry, &KnownFolders::default(), &|_| None, &base);
+    assert_eq!(
+        resolve(&reloaded.live.save_dirs[0]).unwrap(),
+        base.join("saves")
+    );
+    for bad in [
+        "{NotAFolder}",
+        "{01234567-89ab-cdef-0123-456789abcdez}",
+        "{0123456789abcdef0123456789abcdef}",
+        "{01234567-89ab-cdef-0123-456789abcdef",
+        "{01234567-89ab-cdef-0123-456789abcdef}{Other}",
+    ] {
+        let path = format!("C:/game/{bad}/saves");
+        let text = format!("{BASE}[live]\nsave_dirs = ['{path}']\n");
+        assert!(Mission::parse(text.as_bytes(), &base).is_err(), "{path}");
+        assert!(resolve(&path).is_err(), "{path}");
+    }
+}
+
+#[test]
 fn defaults_are_the_safe_ones() {
     let m = parse("").unwrap();
     assert_eq!(m.schema, MISSION_SCHEMA);
@@ -29,6 +57,7 @@ fn defaults_are_the_safe_ones() {
     assert!(m.settings.save_backup);
     assert!(!m.settings.input_pause);
     assert!(m.settings.redact);
+    assert!(!m.settings.skip_auto_decompile);
     assert_eq!(m.package.sync, SyncMode::Preview);
     assert!(!m.package.push_branch);
     assert_eq!(

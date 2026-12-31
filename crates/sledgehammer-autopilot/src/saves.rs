@@ -199,6 +199,11 @@ pub fn expand(
     while let Some(start) = rest.find(['{', '}']) {
         text.push_str(&expand_env(&rest[..start], env)?);
         let token = &rest[start..];
+        if let Some(guid) = crate::mission::literal_folder_guid(entry, token) {
+            text.push_str(guid);
+            rest = &token[guid.len()..];
+            continue;
+        }
         let end = token
             .find('}')
             .ok_or_else(|| format!("unclosed placeholder in {entry:?}"))?;
