@@ -7,11 +7,14 @@
 # every third save; every 5 frames it writes and reads logs\host.log, the decoy. The
 # test core must find the host's save and load functions from the call paths at those
 # opens, and not the decoy.
+#
+# The harvest runs on a lowest-priority thread. It takes 5 to 7 s on most CI machines and
+# can take over 10 s on a slow one, so the host stays open for about 20 s (1800 frames).
 @{
     Name          = 'dummy-dx12-host (save fixtures)'
     ExeRel        = 'dummy-dx12-host.exe'
     LaunchVia     = 'exe'
-    Args          = @('--mode', 'present', '--frames', '900', '--frame-ms', '10', '--save-every', '20', '--log-every', '5')
+    Args          = @('--mode', 'present', '--frames', '1800', '--frame-ms', '10', '--save-every', '20', '--log-every', '5')
     SaveDirs      = @('{GameDir}\saves')
     ClosesItself        = $true
     ExpectGameFileOpens = $false

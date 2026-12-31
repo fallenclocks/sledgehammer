@@ -287,12 +287,15 @@ impl World {
     /// Writes `autopilot.toml`.
     pub fn write_mission(&self, model: &str, model_extra: &str, settings: &str) {
         let claude = std::env::current_exe().unwrap();
+        // These fixtures check the model's decisions and journal, including the
+        // number of failed calls. A locally installed decompiler must not add
+        // steps or timeouts to either the original run or its recovery workers.
         fs::write(
             self.root.join("autopilot.toml"),
             format!(
                 "schema = \"sledgehammer.autopilot-mission/1\"\n[game]\nexe = {:?}\nproject = {:?}\n\
                  [model]\nbackend = \"claude-code\"\nlead = {model:?}\nclaude = {:?}\n{model_extra}\n\
-                 [settings]\n{settings}\n",
+                 [settings]\nskip_auto_decompile = true\n{settings}\n",
                 self.exe().to_str().unwrap(),
                 self.project().to_str().unwrap(),
                 claude.to_str().unwrap(),

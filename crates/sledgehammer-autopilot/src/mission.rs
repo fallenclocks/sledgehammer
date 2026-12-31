@@ -330,6 +330,9 @@ pub struct Settings {
     pub input_pause: bool,
     /// Strip paths and user names before any model call.
     pub redact: bool,
+    /// Keep the automatic first pass independent of a locally installed decompiler.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_auto_decompile: bool,
 }
 
 /// `[package]`: what the package step may do.
@@ -512,6 +515,8 @@ struct SettingsFile {
     input_pause: bool,
     #[serde(default = "yes")]
     redact: bool,
+    #[serde(default)]
+    skip_auto_decompile: bool,
 }
 
 impl Default for SettingsFile {
@@ -521,6 +526,7 @@ impl Default for SettingsFile {
             save_backup: true,
             input_pause: false,
             redact: true,
+            skip_auto_decompile: false,
         }
     }
 }
@@ -842,6 +848,7 @@ impl Mission {
                 save_backup: file.settings.save_backup,
                 input_pause: file.settings.input_pause,
                 redact: file.settings.redact,
+                skip_auto_decompile: file.settings.skip_auto_decompile,
             },
             package: Package {
                 sync: file.package.sync,
@@ -993,6 +1000,7 @@ breadth = \"claude-haiku-5-5\"\n\
 model_usd = 0                      # spending cap per run; 0 = no cap, spend is always reported\n\
 save_backup = true                 # back up saves before live play\n\
 input_pause = false                # pause when a person touches the controls\n\
+# skip_auto_decompile = true       # skip automatic Ghidra work in the first pass\n\
 redact = true                      # strip paths and user names before any model call\n\
 \n\
 [package]\n\
@@ -1168,6 +1176,23 @@ pub fn looks_absolute(s: &str) -> bool {
         || Path::new(s).is_absolute()
 }
 
+/// Windows places literal braced GUIDs in some absolute folder paths. A relative
+/// entry becomes absolute when saved with a run, so both readers have to agree.
+pub(crate) fn literal_folder_guid<'a>(entry: &str, tail: &'a str) -> Option<&'a str> {
+    if !looks_absolute(entry) {
+        return None;
+    }
+    let token = tail.get(..38)?;
+    let body = token.strip_prefix('{')?.strip_suffix('}')?;
+    body.bytes()
+        .enumerate()
+        .all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+        .then_some(token)
+}
+
 /// One `[live] save_dirs` entry, checked: no placeholder in angle brackets and no `TODO`,
 /// only the known `{...}` placeholders, and a plain relative path resolved against
 /// `base`. An entry that starts with a placeholder, holds `%VAR%` or is absolute stays as
@@ -1191,6 +1216,10 @@ fn save_dir_entry(raw: &str, base: &Path) -> Result<String, String> {
     let mut rest = entry;
     while let Some(open) = rest.find(['{', '}']) {
         let tail = &rest[open..];
+        if let Some(guid) = literal_folder_guid(entry, tail) {
+            rest = &tail[guid.len()..];
+            continue;
+        }
         match SAVE_DIR_PLACEHOLDERS.iter().find(|p| tail.starts_with(**p)) {
             Some(p) => rest = &tail[p.len()..],
             None => {

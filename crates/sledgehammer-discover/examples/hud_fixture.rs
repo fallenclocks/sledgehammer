@@ -21,6 +21,9 @@ struct Run {
     rows: Vec<Vec<u32>>,
     #[serde(default)]
     installed: bool,
+    /// Put the row in an object behind two pointers that relocate on every launch.
+    #[serde(default)]
+    indirect: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -46,6 +49,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     fs::create_dir(dir)?;
     let base = 0x1_4000_0000 + (run.start % 256) * CHUNK as u64;
+    let heap = 0x1_9000_0000 + (run.start % 256) * CHUNK as u64;
+    let row_at = if run.indirect { heap } else { base };
+    let row_offset = if run.indirect {
+        0x4000 + (run.start as usize % 8) * 0x400
+    } else {
+        0
+    };
     let mut writer = Writer::create(&dir.join(files::CHANGES))?;
     let mut session = Session {
         schema: PLAY_SCHEMA.into(),
@@ -69,18 +79,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .zip(&pair[1])
             .enumerate()
             .filter(|(_, (a, b))| a != b)
-            .map(|(j, (&a, &b))| (j as u16, a, b))
+            .map(|(j, (&a, &b))| ((row_offset / 4 + j) as u16, a, b))
             .collect();
         session.changes += words.len() as u64;
         writer.look(&[Changed {
-            chunk: base,
+            chunk: row_at,
             before: after - 100,
             after,
             words,
         }])?;
     }
     let mut bytes = vec![0; CHUNK];
-    for (dst, word) in bytes
+    for (dst, word) in bytes[row_offset..]
         .as_chunks_mut::<4>()
         .0
         .iter_mut()
@@ -95,15 +105,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         executable: false,
         private: false,
     };
-    log::save(
-        &dir.join(files::MEMORY),
-        &[region],
-        &[(session.base, base + CHUNK as u64)],
-        &[Piece {
+    let mut regions = vec![region];
+    let mut pieces = Vec::new();
+    let mut data;
+    if run.indirect {
+        data = vec![0; CHUNK];
+        data[0x20..0x28].copy_from_slice(&(heap + 0x100).to_le_bytes());
+        bytes[0x128..0x130].copy_from_slice(&(heap + row_offset as u64).to_le_bytes());
+        regions.push(Region {
+            start: heap,
+            len: CHUNK as u64,
+            writable: true,
+            executable: false,
+            private: true,
+        });
+        pieces.push(Piece {
             at: base,
             pages: u16::MAX,
-            bytes: &bytes,
-        }],
+            bytes: &data,
+        });
+    }
+    pieces.push(Piece {
+        at: row_at,
+        pages: u16::MAX,
+        bytes: &bytes,
+    });
+    log::save(
+        &dir.join(files::MEMORY),
+        &regions,
+        &[(session.base, base + CHUNK as u64)],
+        &pieces,
     )?;
     fs::write(dir.join(files::SESSION), serde_json::to_vec(&session)?)?;
     Ok(())

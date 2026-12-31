@@ -162,7 +162,7 @@ One run is a small sample. The proven rate compares two runs only when they trie
 | `[goals]` | `sources` (`framework_wish`, `framework_table_key`, `framework_screen_value`, `starter_pack`, `engine_pack`; by default all five with a framework, otherwise the last two), `starter_packs` (`["core_framework"]`), `breadth` (`false`) |
 | `[live]` | `consent` (`never`, `ask` or `standing`; the fence decides what they allow), `quiet_hours` (`HH:MM-HH:MM`, local time, required for `standing`), how the driver starts the game: `selftest` (the folder with `selftest.ps1` and `bin\`) with `game_profile` (`cyberpunk`, `rdr2`, `dummy` or a `.psd1` path), or `launcher` (a program), not both; `directions` (run directions for the MCP server), `save_dirs` (the game's save folders), `session_minutes` (`20`, at most `240`), `ask_wait_seconds` (`600`), `boot_seconds` (`300`) and `check_keys` (`true`: preflight compares the keys the run directions press for menus, reload, jump and crouch with the bindings in the game's own files, and stops the run before a launch when they differ; it reads the shipped bindings, not the player's own, so set it to `false` if you rebound them). `ask` and `standing` need `selftest` or `launcher`, and `save_dirs` while `save_backup` is on. See [Live sessions](#live-sessions). |
 | `[model]` | `backend` (`none`, or `claude-code`; `api` and `local` parse, but `run` refuses them until they are built), `lead`, `effort` (optional: `low`, `medium`, `high`, `xhigh` or `max`, passed to the lead session as `claude --effort`; left out, `claude` uses its own default; helper calls take none), `screens`, `breadth`, and for `claude-code`: `claude` (the program: a path, or a name found on `PATH`; default `claude`), `session_seconds` (wall-clock limit of one lead session, `28800`) and `max_sessions` (lead sessions one run may start, `40`) |
-| `[settings]` | `model_usd` (`0`, no cap; spend is always reported), `save_backup` (`true`), `input_pause` (`false`), `redact` (`true`) |
+| `[settings]` | `model_usd` (defaults to `0` for unlimited reported spend), `save_backup` (`true`), `input_pause` (`false`), `redact` (`true`), `skip_auto_decompile` (`false`) |
 | `[package]` | `sync` (`preview`, `off` or `apply-local`), `push_branch` (`false`) |
 | `[policy]` | Optional. The keys of the framework's `[profiles.autopilot]`, each only stricter than the framework's value. See [Policy](#policy). |
 
@@ -312,6 +312,13 @@ Each call is journaled (step `helper_call`, the helper's name as the tool) with 
 
 ## The `none` backend and the first pass
 
+For a repeatable first pass independent of the installed Ghidra toolchain, add
+`skip_auto_decompile = true` under `[settings]` in the mission. The plan shows the reason for
+skipping automatic decompilation. Saving and resuming the mission preserves the setting. Verification,
+replication and judging still run, and a separate explicit decompilation request is unaffected.
+By default, the first pass checks the local installation once it has a verified function that still
+needs that evidence. A pass with no such functions need not start Java.
+
 Backend `none` runs Autopilot with no model: the cheap, deterministic first pass that CI can run. Backend `claude-code` runs the same first pass before the lead model's first session, so a model run starts from it, and a new game's project needs no indexing by hand. It chains what the CLI does by hand, in the order below, and calls the same library code the CLI calls. It opens no game, makes no model call and spends nothing. Its code is `crates/sledgehammer-autopilot/src/playbook.rs`.
 
 | Stage | Step | What it does |
@@ -450,6 +457,11 @@ A question is `<run>/consent-request.json` (`sledgehammer.autopilot-consent-requ
 `<run>/live/session-<n>.json` (`sledgehammer.autopilot-live-session/1`) is written once the backup is done and again at the launch, when the link answers and at the end: `n`, `kind`, `consent` (`basis`, `request_id`, `answer`, `by`), `preflight` (every finding), `backup` (`id` or null, and why), `launcher` (`kind` `selftest`, `program` or `attach`, and its `command` with absolute paths masked), `selftest_out` (the launcher's output folder relative to the run folder, where the recorder writes its pictures; null on attach), `launch_conditions`, `started_ms`, `link_up_ms`, `ended_ms`, `end_reason` (`ended`, `end_unconfirmed` (check whether the game is still open because its recorder did not acknowledge shutdown), `time_limit`, `crash`, `boot_timeout`, `wrong_build`, `launch_failed`, `harvest_finished`, `interrupted`, `server_closed`, `hazard` (`read_screen` saw a hazard on screen), `foreign_input` or `input_guard_unavailable`: see [the user-input guard](#the-user-input-guard); `restore_failed`: a [mutation check](#mutation-check) could not put its value back), `crashed`, and `reason` (masked), `end_note`, `exit_code` and `game_pid`. The newest record is the current session. A start refused before the backup writes no record; its refusal is in the journal.
 
 ### Save backups
+
+Windows can put a GUID in an absolute folder name, for example
+`C:\Games\Package.{01234567-89ab-cdef-0123-456789abcdef}\Saves`. The mission and backup
+reader both keep that exact GUID as path text when resuming a run. An unknown placeholder
+or malformed GUID still fails validation.
 
 Before every launch or attach with `save_backup = true`, each `[live] save_dirs` folder is copied into `<run>/saves/<backup-id>/<i>/`, with `manifest.json` (`sledgehammer.autopilot-save-backup/1`: each folder as given and as expanded and whether it was there, every file's relative path, size and SHA-256, the totals and the time). Placeholders expand as the self-test's `Resolve-SaveDirs` does: `{Documents}` (the shell's Documents folder, read from the registry on Windows, so one moved to OneDrive is found), `{LocalAppData}`, `{SavedGames}`, `{GameDir}` (the install root) and `%VAR%`. A missing folder is recorded as absent. Unresolved paths, unreadable entries, links or reparse points, overlapping save trees, overlap with the run folder, and backups over 4 GiB block launch.
 

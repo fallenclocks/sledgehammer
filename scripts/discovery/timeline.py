@@ -10,7 +10,7 @@ from urllib.parse import quote
 
 from bridge import fingerprint, frames, powershell, read, write
 from review_cache import Frames, digest
-from roles import unit_of
+from roles import paired_position, unit_of
 
 AMOUNT = r"(?:\d{1,3}(?:,\d{3}){1,3}|\d{1,10})(?:\.\d{1,2})?"
 # Preserve short localized labels verbatim in observations. Matching a requested
@@ -20,21 +20,55 @@ LABEL = re.compile(rf"([^\W\d_]{{2,24}}(?: [^\W\d_]{{2,16}})?)(?:\s*:\s*|\s+|(?=
 MONEY = re.compile(rf"[$€£]\s*({AMOUNT})", re.ASCII)
 CLOCK = re.compile(r"([01]?\d|2[0-3]):([0-5]\d)(?:\s*([ap])\.?m\.?)?", re.I | re.ASCII)
 PAIR = re.compile(r"(?:(\w{2,18})\s+)?([0-9]{1,5})\s*/\s*([0-9]{1,5})", re.ASCII)
+COUNTER = re.compile(r"(?:(?:player|npc) (?:health|hp|vitality|gold|cash|money|coins|currency)|price):?", re.I)
+DETACHED = re.compile(rf"[$€£]?\s*{AMOUNT}%?", re.ASCII)
 SCENES = {
     "map": ("index", "marker", "zoom", "waypoint", "legend"),
     "inventory": ("satchel", "provisions", "tonics", "inventory", "discard", "ingredients"),
     "shop": ("buy", "sell", "price", "purchase", "stock"),
     "pause": ("resume", "settings", "progress", "player", "story"),
     "controls": ("key mapping", "mouse mode", "sensitivity", "keyboard", "bindings"),
+    "saves": ("empty slot", "manual save", "save game", "load game", "autosave", "overwrite"),
+    "character": ("attributes", "skill points", "abilities", "perks", "resistance"),
 }
 
 
+def clues(rows):
+    """Phrases must occur on one line. Repetition of a term is still one clue."""
+    hits = defaultdict(lambda: defaultdict(list))
+    for row in rows:
+        words = " " + re.sub("[^a-z0-9]+", " ", row["text"].lower()) + " "
+        for name, terms in SCENES.items():
+            for term in terms:
+                if f" {term} " in words:
+                    hits[name][term].append(row)
+    return hits
+
+
+def leaders(hits):
+    best = max(map(len, hits.values()), default=0)
+    return {name for name, terms in hits.items() if len(terms) == best and best >= 2}
+
+
 def scene(rows):
-    words = " " + re.sub("[^a-z0-9]+", " ", " ".join(r["text"] for r in rows).lower()) + " "
-    scores = {name: sum(f" {term} " in words for term in terms) for name, terms in SCENES.items()}
-    best = max(scores.values())
-    winners = [name for name, n in scores.items() if n == best]
-    return winners[0] if best >= 2 and len(winners) == 1 else "unknown"
+    winners = leaders(clues(rows))
+    return winners.pop() if len(winners) == 1 else "unknown"
+
+
+def paired_scene(passes):
+    """Break a tie on one scale only with two independent, co-located clues on both."""
+    a, b = map(clues, passes)
+    first, second = leaders(a), leaders(b)
+    if not first and not second:
+        return "unknown", True
+    common = first & second
+    if len(common) == 1 and min(len(first), len(second)) == 1:
+        winner = common.pop()
+        stable = sum(any(paired_position(l, r) for l in left for r in b[winner].get(term, ()))
+                     for term, left in a[winner].items())
+        if stable >= 2:
+            return winner, True
+    return "unknown", False
 
 
 def readings(row, context):
@@ -73,6 +107,43 @@ def readings(row, context):
     return {}
 
 
+def aligned(rows):
+    """Link a whole, explicit label to a single nearby numeric block on the same line."""
+    # Never concatenate digit runs, invent owners, or use row order to break a tie.
+    candidates = {}
+    uses = Counter()
+    for i, label in enumerate(rows):
+        if not COUNTER.fullmatch(label["text"].strip()):
+            continue
+        end = label.get("right", 0)
+        height = label.get("bottom", 0) - label["y"]
+        if end <= label["x"] or height <= 0:
+            continue
+        neighbors = []
+        for j, other in enumerate(rows):
+            if (i != j and 0 <= other["x"] - end <= 160
+                    and abs(other["y"] - label["y"]) <= min(12, height // 2)):
+                neighbors.append(j)
+                uses[j] += 1
+        if len(neighbors) == 1:
+            candidates[i] = neighbors[0]
+    joined = {}
+    for i, j in candidates.items():
+        value = rows[j]
+        # A digit or decimal fragment just across the label's distance cut-off
+        # can still be part of this amount. Never accept the truncated prefix.
+        end = value.get("right", value["x"])
+        split = any(k != j and value["x"] <= token["x"] <= end + 40
+                    and abs(token["y"] - value["y"]) <= 12
+                    and re.match(r"[\d.,%/]", token["text"].strip())
+                    for k, token in enumerate(rows))
+        if not split and uses[j] == 1 and DETACHED.fullmatch(value["text"].strip()):
+            joined[i] = dict(rows[i], text=rows[i]["text"].strip() + " " + value["text"].strip(),
+                             amount=dict(x=value["x"], y=value["y"]))
+    used = {candidates[i] for i in joined}
+    return [joined.get(i, row) for i, row in enumerate(rows) if i not in used]
+
+
 def disagreement(key, copies, same_scene):
     """First reason a proposed label cannot become a note. Each label counts once."""
     if not same_scene:
@@ -86,7 +157,7 @@ def disagreement(key, copies, same_scene):
         return "different_values"
     if unit_of(key, left["text"]) != unit_of(key, right["text"]):
         return "different_units"
-    if any(abs(left[axis] - right[axis]) > 50 for axis in ("x", "y")):
+    if not paired_position(left, right):
         return "different_positions"
     return None
 
@@ -95,16 +166,15 @@ def interpret(passes, details=None, issues=None):
     """Require the same label and value in both scales, and no duplicate on either."""
     if len(passes) != 2:
         raise ValueError("expected two OCR scales")
-    scenes = [scene(rows) for rows in passes]
-    context = scenes[0] if scenes[0] == scenes[1] else "unknown"
+    context, consistent = paired_scene(passes)
     seen = defaultdict(list)
     for i, rows in enumerate(passes):
-        for row in rows:
+        for row in aligned(rows):
             for key, value in readings(row, context).items():
                 seen[key].append((i, value, row))
     agreed = {}
     for key, copies in seen.items():
-        reason = disagreement(key, copies, scenes[0] == scenes[1])
+        reason = disagreement(key, copies, consistent)
         if reason is None:
             agreed[key] = copies[0][1]
         elif issues is not None:
@@ -112,8 +182,9 @@ def interpret(passes, details=None, issues=None):
     if details is not None:
         for key, instances in seen.items():
             # Keep both scales for audit. The pair is one observation.
-            details[key] = [dict(scale=i, x=row["x"], y=row["y"], raw=row["text"][:160],
-                                 value=value) for i, value, row in instances]
+            details[key] = [dict(scale=i, x=row["x"], y=row["y"], raw=row["text"][:160], value=value,
+                                 **({"amount": row["amount"]} if "amount" in row else {}))
+                            for i, value, row in instances]
     return context, agreed, sorted(seen.keys() - agreed.keys())
 
 

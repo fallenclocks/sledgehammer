@@ -6,6 +6,56 @@ It is one command that you run again and again. Each time it does everything tha
 
 It starts no game and writes nothing into it. Developer only: nothing here ships to players.
 
+## Prepare a private FableExt library
+
+On Windows, keep the trusted Sledgehammer and FableExt checkouts outside the installation. From Sledgehammer, build the two tools once. Omit `--watch` for terminal-only progress. The [optional Blood viewer](PASSIVE.md#build-once) can be built separately.
+
+```powershell
+$game = 'D:\Games\Example'
+$fx = 'C:\dev\fable-ext'
+cargo build --release --locked -p sledgehammer-discover -p sledgehammer-autopilot --bins
+Push-Location $fx
+try { cargo build --release --locked -p fablex-cli --bin fablex } finally { Pop-Location }
+python scripts/discovery/prepare.py $game --framework $fx --watch
+```
+
+With the companion script installed in FableExt, `pwsh -NoProfile -File scripts/addrlib/prepare.ps1 $game -Watch` from that checkout builds both tools and runs the same procedure. The script expects a sibling Sledgehammer checkout unless you give it `-Sledgehammer`.
+
+The first run selects a supported executable, inventories the installation and checks FableExt's wanted IDs and engine pack. It runs `library --offline`, then `fablex addrlib validate` and `readiness` against that exact executable. It never starts or attaches to a game, records, sends input, contacts a model, approves an ID or changes the consumer's shipped table. If the selection is ambiguous, pass `--exe` with the intended executable inside the installation.
+
+When several programs look equally likely, the terminal lists relative paths. In JSON, use `candidates` and `candidate_count`. If `next_offset` is a number, rerun with `--candidate-offset <number>` to see the next page. Supply `--exe <relative-path>` by itself to make a selection. No candidate is selected simply because it appears first.
+
+### Add evidence you already have
+
+The following are separate invocations. Skip any stage where the reports are unavailable. A folder path by itself gives no permission to capture a snapshot or play.
+
+```powershell
+python scripts/discovery/prepare.py $game --framework $fx --menu $menuFolder
+python scripts/discovery/prepare.py $game --framework $fx --idle $idleFolder
+python scripts/discovery/prepare.py $game --framework $fx --review $firstReview --review $secondReview
+python scripts/discovery/prepare.py $game --framework $fx --recordings $chosenFolder --json
+```
+
+- `--menu` and `--idle` take saved snapshot folders or `types.json` reports. Supply them for the matching build only. Matching report bytes count once. A changed report requires an explicit replacement.
+- `--review` takes a completed review directory containing `sources.json`. `--recordings` opts a specific directory into scanning for finished `passive-play-*` sessions with the matching build and one unambiguous review. Explicit review paths and selected roots are remembered for that build. Later calls check them again even without options. Avoid choosing a folder that contains unrelated experiments.
+- `--json` emits one result to stdout on completion. Progress goes to stderr. Use `--workspace` for a separate private evaluation. For other consumers use `--want` with the manifest, any additional `--pack` options and a compatible `--fablex` validator.
+
+### Read the result
+
+Use `current.json` in the printed private workspace. The `requests` map identifies every requested role, its acceptable IDs, the IDs present and a reason for any gap. `required` and `covered` count mandatory roles once, even when a getter and a field could both satisfy a request. System suggestions have a separate count. `verified` stays zero. A valid table can be empty and the consumer's readiness check can still reject it.
+
+For a moving object, `supporting_ids` lists the root and intervening pointers needed to reach a field. Each read must reproduce the same complete path on a restart and a holdout. Support IDs never increase coverage or establish that a root is the player. The reader checks the field type and offset, each pointer offset, the getter and its numeric scale. Automatic drafts omit item-changing recipes.
+
+| Status | Meaning | Exit |
+| --- | --- | --- |
+| `empty` | The tools completed, with no supported private reads. | 0 |
+| `private` | `table` names a private draft relative to the workspace. Check its build and digest before reviewing it. | 0 |
+| `blocked` or `unavailable` | Restore inconsistent evidence or supply the validator. No active draft is available. | 2 |
+| `needs_exe`, `no_exe`, `paused`, `stopped` or `preparing` | Resolve selection, respect the owner decision or follow the active scan. | 2 |
+| `failed` | Check the diagnostics. A second writer cannot replace an active run's result. | 1 |
+
+The default home is `.sledgehammer-local/preparation/<installation>`. Treat earlier build directories and table files as history. A patch starts fresh, and a conflicting or missing launch withdraws the active table. Keep `kickoff.json`, the review ledger, `questions.json`, validator logs and all paths local. The monitor reads counts, phase names and one optional check from `status.json`. Candidate reads and supporting IDs appear separately. Executable paths stay out of the viewer. For a reproducible test without a real game, use the [two-build comparison](DISCOVERY-REHEARSAL.md#repeat-the-folder-test).
+
 ## Use it
 
 For a first look without a manifest, use [folder discovery](AUTOPILOT.md#start-with-a-game-folder). With an existing manifest, `library <folder> --want wanted.json --offline --json` limits the command to files and supplied reports even when the game is open. Options that would observe a running process are refused in this mode. The JSON result includes `next.do` and `next.text`. A suggested follow-up can require later live access.

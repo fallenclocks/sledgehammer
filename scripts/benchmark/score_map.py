@@ -185,9 +185,10 @@ def same_function_edited(
 
 
 def score(
-    report: dict, old_map: dict[int, set[Identity]], new_map: dict[int, set[Identity]]
+    report: dict, old_map: dict[int, set[Identity]], new_map: dict[int, set[Identity]],
+    *, fixed_names: set[int] | None = None,
 ) -> dict[str, collections.Counter]:
-    """Outcome counts per match reason."""
+    """Outcome counts per match reason. A fixture can pin names at specific old RVAs."""
     everything_new: set[Identity] = set().union(*new_map.values()) if new_map else set()
     everything_old: set[Identity] = set().union(*old_map.values()) if old_map else set()
     rows: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
@@ -201,6 +202,8 @@ def score(
             outcome = "missed" if old & everything_new else "rightly_unmatched"
         elif old & new_map.get(int(new_rva), set()):
             outcome = "correct"
+        elif fixed_names and int(entry["old_rva"]) in fixed_names:
+            outcome = "wrong"
         elif same_function_edited(
             old, new_map.get(int(new_rva), set()), everything_new, everything_old
         ):
@@ -219,6 +222,8 @@ def wrong_examples(
     new_map: dict[int, set[Identity]],
     limit: int = 20,
     per_reason: int = 0,
+    *,
+    fixed_names: set[int] | None = None,
 ) -> list[dict]:
     """Wrong matches, with the names on both sides, for the log: the first `limit`, or
     with `per_reason`, up to that many of each reason spread over the whole report."""
@@ -231,9 +236,10 @@ def wrong_examples(
         if not old or new_rva is None:
             continue
         new = new_map.get(int(new_rva), set())
-        if (
-            old & new
-            or same_function_edited(old, new, everything_new, everything_old)
+        if old & new:
+            continue
+        if (not fixed_names or int(entry["old_rva"]) not in fixed_names) and (
+            same_function_edited(old, new, everything_new, everything_old)
             or only_hashed(old)
             or only_hashed(new)
         ):

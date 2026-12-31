@@ -1,13 +1,14 @@
 """Exercise Windows OCR and the real play learner on a toy economy, offline."""
 import argparse
 from collections import Counter
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 from pathlib import Path
 import random
 import tempfile
 
-from bridge import HERE, analyze, invoke, powershell, read, write
+from bridge import HERE, analyze, fingerprint, invoke, powershell, read, write
 
 ROOT = HERE.parents[1]
 ACTIONS = "ABCD"
@@ -172,22 +173,96 @@ def signatures(predictions):
                         for values in changes.values() if values[key]) for key in keys}
 
 
-def transfer(directory):
-    """Freeze guesses from first sessions, then grade against the simulator's roles."""
-    left, right = [signatures(read(directory / f"variant-{i}/first/discovery/evidence.json")
-                              ["predictions"]) for i in range(2)]
+def shape_guesses(left, right):
     guesses = {}
     for key, shape in sorted(left.items()):
         matches = [k for k, other in right.items() if other == shape]
         if shape and len(matches) == 1 and list(left.values()).count(shape) == 1:
             guesses[key] = matches[0]
+    return guesses
+
+
+def isolated_change(rounds, probe, withheld):
+    """Require a unique repeated deviation from this game's own stable restart predictions."""
+    first, restart, challenge = rounds
+    if (any(r["schema"] != "sledgehammer.hud-evidence/1" for r in rounds)
+            or not first["build"] or len({r["build"] for r in rounds}) != 1
+            or [r["start"] for r in rounds] != [1, 2, 3]):
+        return None
+
+    def index(rows):
+        by_key = {(p["action"], p["id"]): p for p in rows}
+        return by_key if len(by_key) == len(rows) else {}
+
+    training, repeated, fresh = [index(r["predictions"]) for r in rounds]
+    a, b = index(restart["checks"]), index(challenge["checks"])
+    keys = {(button, field) for button in ACTIONS for _, field in training}
+    observed = {k for k in keys if k[0] != withheld}
+    if (len(keys) != 3 * len(ACTIONS) or training.keys() != repeated.keys() or fresh.keys() != observed
+            or a.keys() != b.keys() or a.keys() != training.keys() or a.keys() != keys):
+        return None
+    deviations = []
+    for key in sorted(keys):
+        base = Decimal(training[key]["delta"])
+        if (not base.is_finite() or a[key]["status"] != "reproduced" or a[key]["observations"] < 2
+                or any(Decimal(items[key]["delta"]) != base for items in (a, b, repeated))):
+            return None
+        if key[0] == withheld:
+            if b[key]["status"] != "unresolved" or b[key]["observations"] != 0:
+                return None
+            continue
+        value = Decimal(fresh[key]["delta"])
+        if not value.is_finite() or b[key]["observations"] < 2:
+            return None
+        if value == base:
+            if b[key]["status"] != "reproduced":
+                return None
+        elif key[0] == probe and b[key]["status"] == "contradicted":
+            deviations.append((key[1], value > base))
+        else:
+            return None
+    return deviations[0] if len(deviations) == 1 else None
+
+
+def challenged_guesses(guesses, variants):
+    """The simulator pairs one rule change across variants. Never equate ordinary controls by name."""
+    try:
+        left, right = variants
+        if left[0]["build"] != right[0]["build"]:
+            a, b = [isolated_change(rounds, "A", "D") for rounds in variants]
+            if (a and b and a[1] == b[1] and guesses.get(a[0]) == b[0]
+                    and list(guesses.values()).count(b[0]) == 1):
+                return {a[0]: b[0]}
+    except (KeyError, TypeError, IndexError, ValueError, InvalidOperation):
+        pass
+    return {}
+
+
+def transfer(directory):
+    """Freeze shape guesses before inspecting the two held-out sessions. Score both methods."""
+    def evidence(i, phase):
+        root = directory / f"variant-{i}" / phase
+        data = read(root / "discovery/evidence.json")
+        if data["learned_sha256"] != fingerprint(root / "learned.json"):
+            raise ValueError("changed HUD session")
+        return data
+
+    first = [evidence(i, "first") for i in range(2)]
+    guesses = shape_guesses(*(signatures(r["predictions"]) for r in first))
     write(directory / "transfer-guesses.json", guesses)
+    variants = [[start, evidence(i, "restart"), evidence(i, "challenge")] for i, start in enumerate(first)]
+    supported = challenged_guesses(read(directory / "transfer-guesses.json"), variants)
+    write(directory / "transfer-challenged.json", supported)
     roles = {"hud.gold": "hud.coins", "hud.health": "hud.life", "hud.energy": "hud.power"}
-    correct = sum(roles.get(k) == v for k, v in guesses.items())
-    score = dict(correct=correct, wrong=len(guesses)-correct,
-                 abstained=len(roles.keys() - guesses.keys()))
-    write(directory / "transfer-score.json", score)
-    return score
+
+    def grade(proposals):
+        correct = sum(roles.get(k) == v for k, v in proposals.items())
+        return dict(correct=correct, wrong=len(proposals)-correct, abstained=len(roles.keys() - proposals.keys()))
+
+    baseline, tested = grade(guesses), grade(supported)
+    write(directory / "transfer-score.json", baseline)
+    write(directory / "transfer-challenge-score.json", tested)
+    return baseline, tested
 
 
 if __name__ == "__main__":
@@ -223,5 +298,7 @@ if __name__ == "__main__":
     results = [trial(directory / f"variant-{i}", args.tools, args.seed+i, i, player) for i in range(2)]
     write(directory / "score.json", results)
     print(json.dumps(results, indent=2))
-    print("Experimental role transfer", transfer(directory))
-    raise SystemExit(0 if all(map(passed, results)) else 1)
+    baseline, tested = transfer(directory)
+    print("Experimental role transfer (shape only)", baseline)
+    print("After the paired rule change", tested)
+    raise SystemExit(0 if all(map(passed, results)) and tested == dict(correct=1, wrong=0, abstained=2) else 1)

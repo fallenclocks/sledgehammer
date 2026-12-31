@@ -1,4 +1,5 @@
 """Portable contract tests. Real OCR is exercised by scripts/discovery/benchmark.py."""
+from copy import deepcopy
 import json
 from pathlib import Path
 import sys
@@ -9,7 +10,66 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "discovery"))
 import bridge
 import evidence
-from benchmark import Game, choose, signatures
+from benchmark import ACTIONS, Game, challenged_guesses, choose, shape_guesses, signatures
+
+
+def toy_rounds(seed, variant, names, probes=(3, 0, 0)):
+    """Use the simulator's shuffled rules, anonymous labels and arbitrary units."""
+    game = Game(seed, variant)
+    rounds = []
+    for start in (1, 2, 3):
+        samples = {}
+        for action in ACTIONS:
+            if start == 3 and action == "D":
+                continue
+            for i, label in enumerate(names):
+                delta = game.moves[action][i] + (probes[i] if start == 3 and action == "A" else 0)
+                samples[action, label] = [delta * (1 + 7 * variant)] * 3
+        checks = evidence.verify(rounds[0]["predictions"], samples) if rounds else []
+        rounds.append(dict(schema="sledgehammer.hud-evidence/1", build=game.build, start=start,
+                           predictions=evidence.predict(samples), checks=checks))
+    return rounds
+
+
+class TransferTest(unittest.TestCase):
+    def test_paired_probe_preserves_the_negative_baseline_across_seeds_units_and_names(self):
+        for seed in range(30):
+            left = toy_rounds(seed, 0, ["z", "y", "x"])
+            right = toy_rounds(seed+1, 1, ["s", "u", "t"])
+            for row in right:
+                row["predictions"].reverse()
+                row["checks"].reverse()
+            guesses = shape_guesses(*(signatures(r[0]["predictions"]) for r in (left, right)))
+            self.assertEqual(guesses, {"z": "s", "y": "t", "x": "u"})
+            self.assertEqual(challenged_guesses(guesses, [left, right]), {"z": "s"})
+
+    def test_probe_is_never_used_to_invent_a_match_or_force_the_remaining_pair(self):
+        left = toy_rounds(12, 0, ["a", "b", "c"])
+        guesses = {"a": "q", "b": "p", "c": "r"}
+        for effect in ((0, 0, 0), (3, 0, 2), (-3, 0, 0), (0, 3, 0)):
+            right = toy_rounds(23, 1, ["q", "r", "p"], effect)
+            self.assertFalse(challenged_guesses(guesses, [left, right]))
+        right = toy_rounds(23, 1, ["q", "r", "p"])
+        self.assertEqual(challenged_guesses(guesses, [left, right]), {"a": "q"})
+        self.assertFalse(challenged_guesses({}, [left, right]))
+        self.assertFalse(challenged_guesses(dict(guesses, c="q"), [left, right]))
+        for change in (lambda r: r[1].update(start=1),
+                       lambda r: r[2].update(build=left[0]["build"]),
+                       lambda r: r[1]["checks"][1].update(status="contradicted"),
+                       lambda r: r[2]["checks"][0].update(observations=1),
+                       lambda r: r[2]["checks"][-1].update(observations=1),
+                       lambda r: r[2]["predictions"].pop(),
+                       lambda r: r[2]["predictions"][0].update(delta="NaN"),
+                       lambda r: r[1]["predictions"].append(r[1]["predictions"][0]),
+                       lambda r: r[2]["predictions"][4].update(delta="invalid")):
+            edited = deepcopy(right)
+            change(edited)
+            self.assertFalse(challenged_guesses(guesses, [left, edited]))
+
+    def test_matching_perturbation_can_be_on_a_different_channel(self):
+        left = toy_rounds(5, 0, ["i", "j", "k"], (0, -6, 0))
+        right = toy_rounds(10, 1, ["m", "o", "n"], (0, 0, -10))
+        self.assertEqual(challenged_guesses({"i": "m", "j": "n"}, [left, right]), {"j": "n"})
 
 
 class PlayerTest(unittest.TestCase):

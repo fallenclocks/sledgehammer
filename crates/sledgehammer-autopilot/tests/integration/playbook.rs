@@ -321,6 +321,8 @@ fn a_second_run_on_an_unchanged_project_changes_nothing() {
 /// number of replication records, and the journal's last sequence number.
 fn cut_and_resume(cut: Option<CrashAt>) -> (String, usize, u64) {
     let (w, _) = world_with_leads();
+    // Every journal cut must have the same steps on hosts with and without Ghidra.
+    w.write_mission("[settings]\nskip_auto_decompile = true\n");
     let mut o = opts(&w.root, "r1");
     o.crash_at = cut;
     match Run::create(&w.mission(), &o) {
@@ -334,12 +336,41 @@ fn cut_and_resume(cut: Option<CrashAt>) -> (String, usize, u64) {
         o.crash_at = None;
         let dir = resumable_run(&w.project).unwrap().expect("a resumable run");
         let run = Run::open(dir, &o).unwrap();
+        assert!(run.mission().settings.skip_auto_decompile);
         assert_eq!(run.drive().unwrap(), RunEnd::Finished);
     }
     let dir = RunDir::open_id(&w.project, "r1").unwrap();
     let s = journal::Summary::of(&journal::read(&dir.journal_path()).unwrap());
     assert!(s.open_steps().is_empty(), "{cut:?}: {:?}", s.open_steps());
     (goals_text(&w), replications(&w).lines().count(), s.last_seq)
+}
+
+#[test]
+fn skipping_automatic_decompilation_keeps_verification_and_judging() {
+    let (w, _) = world_with_leads();
+    w.write_mission("[settings]\nskip_auto_decompile = true\n");
+    let mission = w.mission();
+    let recon = recon::recon(&mission, &recon::load_packs(&mission, &[]).unwrap()).unwrap();
+    let plan = playbook::plan(&mission, Some(&recon));
+    let goal = plan["goals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == "core.asset_loader")
+        .unwrap();
+    let step = goal["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["step"] == "decompile")
+        .unwrap();
+    assert_eq!(step["runs"], false);
+    assert_eq!(step["why_not"], "the mission skips automatic decompilation");
+    let run = finish(&w, "r1");
+    assert!(run.mission().settings.skip_auto_decompile);
+    assert!(steps(&run, "decompile").is_empty());
+    assert_eq!(steps(&run, "verify").len(), 4);
+    assert!(!steps(&run, "judge").is_empty());
 }
 
 #[test]

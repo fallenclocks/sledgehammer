@@ -1,6 +1,7 @@
 """Tests for the generated two-build fixture and its scorer (N8 stage B)."""
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -209,6 +210,58 @@ class ScorerTests(unittest.TestCase):
         self.assertEqual(result["coverage"]["method/leaf"], {"not_listed": 1})
         self.assertEqual(result["coverage"]["constant/frame"], {"listed": 3})
         self.assertEqual(result["failing_wrong"], 1)  # the exact_rtti_slot one
+
+    def test_folded_symbols_share_one_match_and_only_their_common_attributes(self):
+        old = {16: {"fx00001", "fx00002"}, 32: {"fx00003", "?fx00004@Node0@@UEAAHH@Z"}}
+        report = {"matches": [
+            {"old_rva": 16, "new_rva": 64, "reason": "call_graph_wave"},
+            {"old_rva": 32, "reason": "ambiguous"},
+        ]}
+        result = score.score_match(report, old, {64: {"fx00002"}}, ORACLE)
+        self.assertEqual(result["by_label"], {
+            "constant/mixed/frame": {"correct": 1},
+            "mixed/mixed/mixed": {"rightly_unmatched": 1},
+        })
+        self.assertEqual(result["coverage"]["constant/frame"], {"listed": 3})
+        self.assertEqual(result["coverage"]["method/leaf"], {"listed": 1})
+        self.assertEqual(result["by_fixture_reason"]["ambiguous"], {"rightly_unmatched": 1})
+
+    def test_removed_token_is_never_a_rename_or_rescued_by_a_linker_alias(self):
+        report = {"matches": [
+            {"old_rva": 16, "new_rva": 64, "reason": "exact_fingerprint"},
+            {"old_rva": 32, "new_rva": 80, "reason": "call_graph_wave"},
+            {"old_rva": 48, "new_rva": 96, "reason": "layout_order"},
+        ]}
+        old = {16: {"fx00003"}, 32: {"fx00001", "helper"}, 48: {"other1"}}
+        new = {64: {"fx00002"}, 80: {"helper"}, 96: {"other2"}}
+        result = score.score_match(report, old, new, ORACLE)
+        self.assertEqual(result["failing_wrong"], 1)
+        self.assertEqual(result["by_fixture_reason"], {
+            "exact_fingerprint": {"wrong": 1}, "call_graph_wave": {"wrong": 1},
+        })
+        self.assertEqual(result["by_reason"]["layout_order"], {"renamed": 1})
+        self.assertEqual([r["old_rva"] for r in result["wrong_examples"]], ["0x10", "0x20"])
+
+    def test_folded_cli_score_is_independent_of_python_hash_seed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for version in ("v1", "v2"):
+                path = root / "private" / version
+                path.mkdir(parents=True)
+                (path / "fixture.map").write_text(map_text([
+                    ("fx00001", 16, True), ("fx00002", 16, True), ("fx00003", 16, True)
+                ]), encoding="utf-8")
+            (root / "private/oracle.json").write_text(json.dumps(ORACLE), encoding="utf-8")
+            report = root / "report.json"
+            report.write_text(json.dumps({"matches": [
+                {"old_rva": 16, "new_rva": 16, "reason": "exact_fingerprint"},
+            ]}), encoding="utf-8")
+            cmd = [sys.executable, str(BENCH / "score_fixture.py"), "match", str(root), str(report)]
+            scores = [subprocess.check_output([*cmd, "--json"], env={**os.environ, "PYTHONHASHSEED": seed})
+                      for seed in ("1", "2", "83")]
+            self.assertEqual(len(set(scores)), 1)
+            self.assertEqual(json.loads(scores[0])["by_label"], {"constant/mixed/frame": {"correct": 1}})
+            self.assertIn("rightly_unmatched", subprocess.check_output(cmd, text=True))
 
     def test_reflection_clusters_and_entries(self):
         at = score.load_publics(map_text([("fx00010", 0x5000, False), ("fx00011", 0x5020, False)]))

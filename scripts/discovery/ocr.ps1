@@ -55,10 +55,14 @@ foreach ($image in $images) {
                     if ($rows.Count -ge 100) { break }
                     foreach ($word in $line.Words) {
                         $first = $word.BoundingRect
+                        # WinRT exposes Count as an enumerable on some PowerShell 5.1 hosts.
+                        $last = @($line.Words)[-1].BoundingRect
                         $rows += @{
                             text = $line.Text
                             x = [int](1000 * $first.X / $transform.ScaledWidth)
                             y = [int](1000 * $first.Y / $transform.ScaledHeight)
+                            right = [int][Math]::Min(1000.0, 1000 * ($last.X + $last.Width) / $transform.ScaledWidth)
+                            bottom = [int][Math]::Min(1000.0, 1000 * ($first.Y + $first.Height) / $transform.ScaledHeight)
                         }
                         break
                     }

@@ -97,17 +97,31 @@ priv fn draw_files(page: Offline, tip: Advice, now: u64) needs { Window } {
     label(53, 66, 290, 48, 26, 600, hue, 0, tip.label)
     label(332, 72, 166, 39, 16, 600, INK, 2, "Step ${page.seq}")
     Window.rect(30, 124, 468, 5, 2, RULE)
-    metric(30, "Types", count(page.types))
-    metric(198, "Fields", count(page.fields))
-    metric(366, "Open goals", count(page.goals))
+    if page.library {
+        metric(30, "Saved launches", count(page.launches))
+        metric(198, "Candidate reads", count(page.ids))
+        metric(366, "Required covered", "${page.covered}/${page.required}")
+    } else {
+        metric(30, "Types", count(page.types))
+        metric(198, "Fields", count(page.fields))
+        metric(366, "Open goals", count(page.goals))
+    }
     Window.rect(174, 164, 1, 52, 0, RULE)
     Window.rect(342, 164, 1, 52, 0, RULE)
     Window.rect(30, 241, 468, 1, 0, RULE)
     let beat = if now > page.updated { now - page.updated } else { 0 }
     let progress = if now > page.progress_at { now - page.progress_at } else { 0 }
     row(256, "Heartbeat", if page.finished { "Ended" } else { "$beat s ago" }, tip.label == "No signal")
-    row(293, "Last change", "$progress s ago", false)
-    row(330, "Reports reused", count(page.cached), false)
+    if page.library && page.finished {
+        row(293, "Supporting IDs", count(page.supporting), false)
+    } else {
+        row(293, "Last change", "$progress s ago", false)
+    }
+    if page.library {
+        row(330, "Release", "Withheld", true)
+    } else {
+        row(330, "Reports reused", count(page.cached), false)
+    }
     row(367, "Recording", "Off   /   files only", false)
     Window.rect(24, 423, 480, 163, 12, CARD)
     label(44, 436, 285, 28, 13, 700, hue, 0, "SESSION")

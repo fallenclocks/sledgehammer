@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 
 from bridge import fingerprint, unique, write
-from ledger import document, require
+from ledger import document, private_reads, require
 
 
 def invoke(command, log, *, codes=(0,), as_json=False, timeout=180):
@@ -20,19 +20,21 @@ def invoke(command, log, *, codes=(0,), as_json=False, timeout=180):
     return result
 
 
-def required(wanted):
-    """One requested role may require a different root or a second read ID."""
+def request_index(wanted):
+    """A role can use a root or an alternative getter. System names are a separate inventory."""
     requests = {}
     for group in ("things", "values", "functions"):
         for role, spec in wanted.get(group, {}).items():
-            if spec.get("need") != "must":
-                continue
             require(role not in requests, "duplicate_request")
             ids = [spec.get("root", role)] if group == "things" else [role]
             if spec.get("reads"):
                 ids.append(spec["reads"])
-            requests[role] = dict(group=group, ids=ids)
+            requests[role] = dict(group=group, need=spec.get("need", "should"), ids=ids)
     return requests
+
+
+def required(wanted):
+    return {key: row for key, row in request_index(wanted).items() if row["need"] == "must"}
 
 
 def current_table(root, build, want):
@@ -52,6 +54,9 @@ def current_table(root, build, want):
     entries = [d for d in evidence["decisions"] if d["eligible"]]
     ids = [d["role"] for d in entries]
     table = document(path)
+    if any("location_sha256" in row for row in entries):
+        private_reads(table, build, entries)
+        return path
     require(set(table["builds"]) == {build} and len(set(ids)) == len(ids)
             and set(table["ids"]) == set(ids) == set(table["builds"][build]["offsets"])
             and all(d["reason"] == "reviewable" and len(set(d["starts"])) >= 3 for d in entries),
@@ -69,6 +74,10 @@ def inspect_recipes(rows, build):
         if row["kind"] == "function":
             require(row["offset"] not in functions, "duplicate_function")
             functions.add(row["offset"])
+        elif row["kind"] == "field_offset":
+            require(row.get("field", {}).get("type") in {
+                "ptr", "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64"
+            } and not row.get("calls") and 0 <= row["offset"] < 2**32, "invalid_field_recipe")
         else:
             require(row["kind"] == "data" and not row.get("calls"), "conflicting_recipe")
 
@@ -78,8 +87,10 @@ def hold(wanted, table, build, readiness, events):
     require(set(table["builds"]) == {build} and readiness["exe_sha256"] == build
             and events["build"] == build, "different_build")
     offsets = table["builds"][build]["offsets"]
+    require(set(offsets) == set(table["ids"]), "missing_id_or_offset")
     inspect_recipes([dict(build=build, role=name, offset=int(str(offset), 0),
-                          kind=table["ids"][name]["kind"]) for name, offset in offsets.items()], build)
+                          kind=table["ids"][name]["kind"], field=table["ids"][name].get("field", {}))
+                     for name, offset in offsets.items()], build)
     review = {}
     for role, spec in required(wanted).items():
         present = sorted(set(spec["ids"]) & offsets.keys())

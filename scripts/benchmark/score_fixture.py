@@ -9,6 +9,8 @@ neither of which the tools under test ever read:
       Outcomes per match reason as in score_map.py, the same outcomes per kind of
       function and per edit (unchanged, changed, shifted, removed, added), and
       coverage: how many of the oracle's functions the report lists at all.
+      Folded aliases count as one match. Conflicting label columns are marked mixed.
+      Generated function names never rotate, so a different token cannot be a rename.
       Exits 1 when any exact_* match is wrong.
 
   score_fixture.py carry ROOT CARRY.json [--json]
@@ -41,7 +43,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import score_map  # noqa: E402
+import score_map
 
 PUBLIC = re.compile(
     r"^\s*[0-9A-Fa-f]{4}:[0-9A-Fa-f]{8}\s+(?P<name>\S+)\s+(?P<va>[0-9A-Fa-f]{16})"
@@ -52,6 +54,7 @@ METHOD = re.compile(r"^\?(?P<token>fx\d{5})@(?P<owner>\w+)@@")
 
 Key = tuple[str, str]
 BUILDS = ("v1", "v2")
+FIXTURE_OUTCOMES = ("correct", "wrong", "missed", "rightly_unmatched")
 
 
 def load_publics(text: str) -> dict[int, set[str]]:
@@ -88,35 +91,43 @@ def oracle_index(oracle: dict) -> dict[Key, dict]:
     return {(f["token"], f.get("owner", "") if f["kind"] == "method" else ""): f for f in oracle["functions"]}
 
 
-def label(row: dict) -> str:
-    return f"{row['kind']}/{row['edit']}/{'leaf' if row['leaf'] else 'frame'}"
+def label(rows: list[dict]) -> str:
+    """One row per address. Only report attributes that all folded symbols share."""
+    parts = [(r["kind"], r["edit"], "leaf" if r["leaf"] else "frame") for r in rows]
+    return "/".join(values[0] if len(set(values)) == 1 else "mixed" for values in zip(*parts))
 
 
 def score_match(report: dict, old: dict[int, set[str]], new: dict[int, set[str]], oracle: dict) -> dict:
     as_ids = lambda at: {rva: {(n, "") for n in names} for rva, names in at.items()}  # noqa: E731
     old_ids, new_ids = as_ids(old), as_ids(new)
-    by_reason = score_map.score(report, old_ids, new_ids)
     index = oracle_index(oracle)
     everything_new = set().union(*new_ids.values())
 
     by_label: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    by_fixture_reason: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    fixed_names: set[int] = set()
     listed: set[Key] = set()
     for entry in report["matches"]:
-        names = old.get(int(entry["old_rva"]), set())
-        rows = [index[k] for k in map(key_of, names) if k in index]
-        listed.update(k for k in map(key_of, names) if k in index)
-        if not rows:
+        address = int(entry["old_rva"])
+        names = {n: key for n in old.get(address, ()) if (key := key_of(n)) in index}
+        if not names:
             continue
-        new_rva = entry.get("new_rva")
+        listed.update(names.values())
+        fixed_names.add(address)
+        # A shared, unrelated linker symbol cannot stand in for the generated identity.
         ids = {(n, "") for n in names}
+        old_ids[address] = ids
+        new_rva = entry.get("new_rva")
         if new_rva is None:
             outcome = "missed" if ids & everything_new else "rightly_unmatched"
         elif ids & new_ids.get(int(new_rva), set()):
             outcome = "correct"
         else:
             outcome = "wrong"
-        by_label[label(rows[0])][outcome] += 1
+        by_label[label([index[k] for k in names.values()])][outcome] += 1
+        by_fixture_reason[str(entry.get("grade", entry["reason"]))][outcome] += 1
 
+    by_reason = score_map.score(report, old_ids, new_ids, fixed_names=fixed_names)
     # Coverage: oracle functions present in the old build, listed by the report or not.
     in_old = {k for names in old.values() for k in map(key_of, names) if k in index}
     coverage: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
@@ -127,10 +138,11 @@ def score_match(report: dict, old: dict[int, set[str]], new: dict[int, set[str]]
         ] += 1
     return {
         "by_reason": {r: dict(c) for r, c in sorted(by_reason.items())},
+        "by_fixture_reason": {r: dict(c) for r, c in sorted(by_fixture_reason.items())},
         "by_label": {r: dict(c) for r, c in sorted(by_label.items())},
         "coverage": {r: dict(c) for r, c in sorted(coverage.items())},
         "failing_wrong": score_map.failing(by_reason, None),
-        "wrong_examples": score_map.wrong_examples(report, old_ids, new_ids),
+        "wrong_examples": score_map.wrong_examples(report, old_ids, new_ids, fixed_names=fixed_names),
     }
 
 
@@ -260,7 +272,9 @@ def main(argv: list[str] | None = None) -> int:
             by_reason = {k: collections.Counter(v) for k, v in result["by_reason"].items()}
             print(score_map.render(by_reason))
             print()
-            print(render_counts("kind/edit/frame", result["by_label"], score_map.OUTCOMES[:4]))
+            print(render_counts("fixture functions by reason", result["by_fixture_reason"], FIXTURE_OUTCOMES))
+            print()
+            print(render_counts("kind/edit/frame", result["by_label"], FIXTURE_OUTCOMES))
             print()
             print(render_counts("coverage (old build)", result["coverage"], ("listed", "not_listed")))
             for ex in result["wrong_examples"]:

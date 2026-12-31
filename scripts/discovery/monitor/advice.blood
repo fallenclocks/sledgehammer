@@ -42,6 +42,35 @@ priv fn idea(n: u64, rdr2: bool) -> Advice {
 }
 
 priv fn offline_advice(page: Offline, now: u64) -> Advice {
+    if page.library && page.finished {
+        if page.phase == "private" {
+            if !page.hint.is_empty() {
+                return note(.Caution, "Private draft", "Next optional check", page.hint)
+            }
+            return note(.Caution, "Private draft", "Candidate checks finished",
+                "Matching readings still need verification. Review current.json before using any candidate. Release is on hold.")
+        }
+        if page.phase == "empty" {
+            if !page.hint.is_empty() {
+                return note(.Quiet, "No IDs yet", "Next optional check", page.hint)
+            }
+            return note(.Quiet, "No IDs yet", "Review the remaining questions",
+                "No supported IDs in this pass. The reports list missing requests and any conflicting observations.")
+        }
+        if page.phase == "failed" || page.phase == "blocked" {
+            return note(.Bad, "Withheld", page.title,
+                "No active table. Check the local report and restore missing or inconsistent inputs before retrying.")
+        }
+        if page.phase == "needs_exe" {
+            return note(.Caution, "Choose a file", page.title,
+                "See the candidates in the terminal. Pass the intended relative path with -Exe in FableExt or --exe in Python.")
+        }
+        if page.phase == "no_exe" {
+            return note(.Caution, "Check the folder", page.title,
+                "Choose the installation containing the Windows x64 game executable. Nothing was launched.")
+        }
+        return note(.Caution, "On hold", page.title, "No active table. See the local run folder for details.")
+    }
     if page.phase == "ready" {
         if page.suggestions > 0 {
             return note(.Good, "Complete", "Review the system suggestions",
@@ -58,6 +87,10 @@ priv fn offline_advice(page: Offline, now: u64) -> Advice {
     }
     if page.updated == 0 || (now > page.updated && now - page.updated > 6) {
         return note(.Caution, "No signal", "Worker updates are late", "These are the last known counts. Check the worker before starting another run.")
+    }
+    if page.library {
+        return note(.Quiet, "Checking", page.title,
+            "Offline review of files and saved observations. Counts describe private candidates. No IDs have been approved.")
     }
     note(.Quiet, "Investigating", page.title, "Only local files are being read. You can close this monitor and reconnect later.")
 }

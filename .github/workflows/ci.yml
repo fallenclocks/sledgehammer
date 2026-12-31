@@ -400,6 +400,12 @@ jobs:
             }
           }
           if ($failed.Count -gt 0) { throw "exact_* matches were wrong in: $($failed -join ', ')" }
+      # This pair has same-shaped dispatchers that call different helpers. Check
+      # ID migration both with and without the old image, twice on frozen inputs.
+      - name: Replay dispatcher and address ID regression
+        run: python scripts/benchmark/replay_fixture.py --seed 85 --variant thunked
+      - name: Check confidence margins with scrambled type names
+        run: python scripts/benchmark/replay_fixture.py --seed 1101 --variant scrambled-rtti
       - name: Name zlib in a generated game by library subtraction (E12)
         shell: pwsh
         run: |
@@ -500,7 +506,7 @@ jobs:
           $out = Join-Path $env:RUNNER_TEMP "selftest-record"
           # Markers and waits only: a hosted runner's window may not have focus, and
           # input steps wait for it. The wait at the end is part of the script (the
-          # recording goes on through it) and ends about 3 s before the host does.
+          # recording goes on through it) and ends well before the host does.
           $play = Join-Path $env:RUNNER_TEMP "play.json"
           '{"name":"ci","steps":[{"marker":"a"},{"wait_ms":1000},{"repeat":3,"steps":[{"marker":"b"},{"wait_ms":300}]},{"wait_ms":2000}]}' | Set-Content $play
           # Harvest 1 s after the first frame; the script starts 3 s after it.

@@ -61,6 +61,49 @@ class ReadingTest(unittest.TestCase):
                               (["Resume", "Resume"], "unknown"), (["Resume", "Story", "Buy", "Sell"], "unknown")]:
             self.assertEqual(timeline.scene([row(t) for t in words]), wanted)
 
+    def test_one_tied_scale_needs_two_shared_clues_in_place(self):
+        tied = [row("index"), row("zoom"), row("Buy", 100), row("Price $81", 200)]
+        shop = [row("index"), row("BUY", 101), row("Price $81", 201)]
+        for passes in ([tied, shop], [shop, tied], [tied[::-1], shop[::-1]]):
+            self.assertEqual(timeline.interpret(passes), ("shop", {"shop.price": "81"}, []))
+        for second in (tied, [*shop, row("waypoint")], [row("Sell"), shop[2]],
+                       [row("Buy", 190), shop[2]], [row("Buy"), row("Zoom"), row("Index"), shop[2]]):
+            with self.subTest(second=second):
+                self.assertEqual(timeline.interpret([tied, second]), ("unknown", {}, ["hud.price"]))
+        disagreement = [row("Buy", 100), row("Price $18", 200)]
+        self.assertEqual(timeline.interpret([tied, disagreement]), ("shop", {}, ["shop.price"]))
+
+    def test_menu_terms_and_repetitions_do_not_establish_an_action(self):
+        self.assertEqual(timeline.paired_scene(both("Save Game", "Overwrite")), ("saves", True))
+        self.assertEqual(timeline.paired_scene(both("Perks", "Attributes")), ("character", True))
+        self.assertEqual(timeline.paired_scene(both("Load", "Game", "Overwrite")), ("unknown", True))
+        self.assertEqual(timeline.paired_scene(both("Buy", "BUY", "Buy")), ("unknown", True))
+        self.assertEqual(timeline.paired_scene([both("Buy", "Price")[0], both("Zoom", "Index")[0]]),
+                         ("unknown", False))
+
+    def test_detached_amount_needs_one_label_and_one_number_at_both_scales(self):
+        label = dict(row("Player Gold:", 100), right=260, bottom=124)
+        amount = row("$127", 308, 92)
+        details = {}
+        passes = [[label, amount], [dict(amount, x=312), label]]
+        self.assertEqual(timeline.interpret(passes, details), ("unknown", {"hud.player_gold": "127"}, []))
+        self.assertEqual(details["hud.player_gold"][0]["amount"], dict(x=308, y=92))
+        misplaced = [label, dict(amount, x=400)]
+        self.assertEqual(timeline.interpret([passes[0], misplaced])[1:], ({}, ["hud.player_gold"]))
+        for bad in ([label, amount, row("12", 353)], [label, dict(label, text="Price"), amount],
+                    [label, dict(amount, y=200)], [label, dict(amount, x=421)], [label, row("8 2", 308)],
+                    [label, row("1", 308), row("0", 319)], [row("Player Gold", 100), amount],
+                    [label, dict(amount, x=415, right=445), row(".05", 448, 92)],
+                    [label, dict(amount, x=418), row("0", 425, 92)]):
+            with self.subTest(bad=bad):
+                self.assertNotIn("hud.player_gold", timeline.interpret([bad, bad])[1])
+        inline = [row("Player Gold: $127", 100)]
+        self.assertFalse(timeline.interpret([passes[0], inline])[1])
+
+    def test_bad_bounding_box_is_not_reused(self):
+        for bad in (dict(right="12"), dict(bottom=-1), dict(right=True), dict(bottom=1040)):
+            self.assertFalse(review_cache.valid([[dict(row("Price"), **bad)], []]))
+
     def test_flag_one_explanation_per_uncertain_reading(self):
         for reason, passes in [
             ("one_scale_only", [[row("Gold 14")], []]),

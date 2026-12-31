@@ -108,6 +108,22 @@ class ConsumerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate_request"):
             acceptance.required(wanted)
 
+    def test_hold_counts_a_moving_field_once_and_rejects_unknown_field_types(self):
+        wanted = dict(values={"health": dict(need="must", reads="get_hp")})
+        ids = dict(health=dict(kind="field_offset", field=dict(type="i32")),
+                   health_root=dict(kind="data"), health_root_way_1=dict(kind="field_offset", field=dict(type="ptr")))
+        table = dict(ids=ids, builds={"a": dict(offsets=dict(health="0x4", health_root=44, health_root_way_1=8))})
+        readiness = dict(exe_sha256="a", passed=False, blockers=["example"], canary=False)
+        events = dict(build="a", events={})
+        report = acceptance.hold(wanted, table, "a", readiness, events)
+        self.assertEqual((report["table_ids"], report["covered_requests"], report["verified_requests"]), (3, 1, 0))
+        ids["health"]["field"]["type"] = "unknown"
+        with self.assertRaisesRegex(ValueError, "invalid_field_recipe"):
+            acceptance.hold(wanted, table, "a", readiness, events)
+        del ids["health_root"]
+        with self.assertRaisesRegex(ValueError, "missing_id_or_offset"):
+            acceptance.hold(wanted, table, "a", readiness, events)
+
     def test_duplicate_roles_function_collision_and_conflicting_recipe(self):
         item = dict(role="save", kind="function", offset=9, build="a")
         for changed, reason in [(dict(offset=12), "duplicate_role"), (dict(role="load"), "duplicate_function"),

@@ -95,6 +95,10 @@ The live trial reached the Controls page. The strip was visible and OCR detected
 
 The experimental comparison drops label names and units. It matches readings by the sign of their changes and the number of other readings changing with them. It writes guesses before scoring them. On seed 178931, one of three guesses was correct. Energy resembled life and health resembled power. These guesses stay separate from the discovery results. Transfer of meaning needs an independent behavioral test.
 
+The benchmark keeps this shape-only score in `transfer-score.json`. It also tests the frozen guesses against one known, paired change to the rules of the two simulators. Every original prediction must repeat on restart. In each challenge, button D is absent. For button A, exactly one reading must depart from its usual change in the same direction in both variants, with repeated observations. All other observed effects must match their own predictions. Missing or tied evidence, a second deviation or an untested correspondence cannot support a match.
+
+Read `transfer-challenged.json` for the surviving hypothesis and `transfer-challenge-score.json` for its score. One correct match and two abstentions are expected. The benchmark fails if the challenge supports a wrong match. It never assigns the remaining roles by elimination. This tests a known intervention shared by two toys. A pair of arbitrary games has no such guarantee, and no match authorizes an address.
+
 ## Research and next experiments
 
 | Paper | Relevant idea | Test in Sledgehammer |
