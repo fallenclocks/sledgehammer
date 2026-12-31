@@ -18,11 +18,14 @@
 //! What comes out are leads. That a function changes health in the copy is strong
 //! evidence of what it does, and still not a test in the game.
 
+pub mod disk;
 pub mod effects;
+mod float;
 mod handed;
 pub mod hunt;
 mod library;
 mod run;
+pub mod saves;
 mod space;
 pub mod survey;
 pub mod types;

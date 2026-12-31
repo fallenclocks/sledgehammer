@@ -4,6 +4,8 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind};
 
 use crate::cpu::{Cpu, Stop, R8, R9, RAX, RCX, RDX, RSP};
 
+use super::disk;
+use super::float::Float;
 use super::library;
 use super::space::Space;
 use super::world::World;
@@ -69,6 +71,8 @@ struct Away {
 
 /// Instructions a library call may take before it counts as stuck.
 const MAX_AWAY: u64 = 20_000;
+/// The same for runs with files.
+const MAX_AWAY_WITH_FILES: u64 = 2_000_000;
 
 impl<'w> Runner<'w> {
     /// A runner for `world`.
@@ -142,19 +146,39 @@ impl<'w> Runner<'w> {
         self.space.write(cpu.gpr[RSP], &stack);
 
         let mut steps = 0;
+        let mut float = Float::default();
         let mut away: Option<Away> = None;
+        // What reads and writes files does more in the libraries.
+        let max_away = match self.space.files {
+            Some(_) => MAX_AWAY_WITH_FILES,
+            None => MAX_AWAY,
+        };
+        if let Some(files) = &mut self.space.files {
+            files.enter(function, cpu.gpr[RSP]);
+        }
         on_call(function, &cpu);
         let (end, at) = loop {
             if cpu.rip == DONE {
                 break (End::Returned, None);
             }
-            if steps >= budget {
+            if steps >= budget && steps >= budget + self.space.more_time() {
                 break (End::Budget, None);
             }
             if world.in_code(cpu.rip) {
                 // Back from a library, unless the library called the game.
                 away = away.filter(|a| cpu.gpr[RSP] != a.cpu.gpr[RSP] + 8);
             } else {
+                let about_files = self.space.files.is_some().then(|| world.file_call(cpu.rip));
+                if let Some(call) = about_files.flatten() {
+                    let Some(cost) = disk::answer(call, &mut cpu, &mut self.space) else {
+                        break (End::Fault, None);
+                    };
+                    steps += cost;
+                    if self.give_back(&mut cpu).is_none() {
+                        break (End::Fault, None);
+                    }
+                    continue;
+                }
                 if let Some(known) = world.library(cpu.rip) {
                     let Some(cost) = library::answer(known, &mut cpu, &mut self.space) else {
                         break (End::GaveUp, None);
@@ -174,7 +198,7 @@ impl<'w> Runner<'w> {
             }
 
             let at = cpu.rip;
-            let stuck = away.as_ref().is_some_and(|a| steps - a.since > MAX_AWAY);
+            let stuck = away.as_ref().is_some_and(|a| steps - a.since > max_away);
             let ins = if stuck { None } else { self.fetch(at) };
             let stop = match ins {
                 Some(ins) => {
@@ -184,6 +208,13 @@ impl<'w> Runner<'w> {
                     match cpu.step(ins, &mut self.space) {
                         Ok(()) => None,
                         Err(Stop::Unsupported) if system(ins, &mut cpu) => None,
+                        // Only code about files needs it, to write numbers as text.
+                        Err(Stop::Unsupported)
+                            if self.space.files.is_some()
+                                && float.step(ins, &mut cpu, &mut self.space).is_some() =>
+                        {
+                            None
+                        }
                         Err(Stop::Unsupported) => Some(End::Unsupported),
                         Err(Stop::Fault) => Some(End::Fault),
                     }
@@ -210,6 +241,9 @@ impl<'w> Runner<'w> {
                 _ => false,
             };
             if entered && world.in_code(cpu.rip) {
+                if let Some(files) = &mut self.space.files {
+                    files.enter(cpu.rip, cpu.gpr[RSP]);
+                }
                 on_call(cpu.rip, &cpu);
             }
         };

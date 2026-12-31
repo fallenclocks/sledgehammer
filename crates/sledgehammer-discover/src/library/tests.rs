@@ -11,12 +11,13 @@ use super::ids::{make, Made, Sources, Trust};
 use super::join::{Known, NamedFunction};
 use super::numbers::{Found, Numbers, Shown, Where};
 use super::state::{
-    report, Do, Now, Outcome, State, NAMES_IN_DATA, TYPES_IN_MEMORY, WORLD, WORLD_AGAIN,
+    report, Do, Now, Outcome, State, NAMES_IN_DATA, SAVES, TYPES_IN_MEMORY, WORLD, WORLD_AGAIN,
 };
-use super::{fits, words_of, Answers, ValueAnswer, Wanted};
+use super::{fits, words_of, Answers, Function, FunctionAnswer, Role, ValueAnswer, Wanted};
 use crate::living::map::Map;
 use crate::living::tests::{look, world, World, PEOPLE_GLOBAL, PLAYER_GLOBAL, PROGRAM};
 use crate::living::ways::{Entries, Length, Slots};
+use crate::saves::{FileFunction, ReadyFunction, SavesFound};
 
 fn wanted() -> Wanted {
     let wanted: Wanted = serde_json::from_value(json!({
@@ -850,4 +851,117 @@ fn a_pool_is_read_with_its_free_places() {
         (&part("flags"), &json!(0x80))
     );
     assert_eq!(list["stride"], 0x2100);
+}
+
+fn function(words: &[&str]) -> Function {
+    Function {
+        words: words.iter().map(|w| (*w).to_owned()).collect(),
+        ..wanted().functions["game.save_game"].clone()
+    }
+}
+
+#[test]
+fn the_words_tell_what_a_function_does_with_saves() {
+    for (words, role) in [
+        (&["save game", "write save"][..], Some(Role::Save)),
+        (&["load game", "read save"], Some(Role::Load)),
+        (&["world loaded", "finish load"], Some(Role::Ready)),
+        (&["give gold"], None),
+    ] {
+        assert_eq!(function(words).role(), role, "{words:?}");
+    }
+}
+
+fn saves(proven: bool) -> SavesFound {
+    let one = |rva, proven| FileFunction {
+        rva,
+        path: Some("C:\\Users\\somebody\\1.sav".into()),
+        bytes: 9,
+        numbers: vec!["player.gold".into(); usize::from(proven)],
+        on_disk: true,
+        proven,
+    };
+    SavesFound {
+        save: vec![one(0x1300, proven), one(0x1200, false)],
+        load: vec![one(0x1400, proven)],
+        ready: vec![ReadyFunction {
+            rva: 0x1500,
+            itself: false,
+            callers: 2,
+        }],
+        ..SavesFound::default()
+    }
+}
+
+#[test]
+fn what_a_function_did_with_the_save_beats_its_name() {
+    let wanted = wanted();
+    let mut known = known(None);
+    let first = |known: &Known, answers: &Answers| {
+        let all = known.candidates(&wanted, answers, &BTreeMap::new(), "b");
+        let all = all.functions.get("game.save_game")?;
+        Some((all[0].rva.clone(), all[0].score, all[0].from.clone()))
+    };
+    let mut answers = Answers::default();
+    let (named, by_name, _) = first(&known, &answers).unwrap();
+    assert_eq!(named, "0x1200");
+
+    // Only a lead: it adds to the name.
+    known.saves = Some(saves(false));
+    let (rva, score, from) = first(&known, &answers).unwrap();
+    assert_eq!(rva, "0x1200");
+    assert!(score > by_name && from.contains("a test, and in a copy"));
+
+    known.saves = Some(saves(true));
+    let (rva, _, from) = first(&known, &answers).unwrap();
+    assert_eq!(rva, "0x1300");
+    assert!(from.contains("player.gold") && !from.contains("somebody"));
+
+    // An answer that only had the name to go by is asked for again, and is in no table.
+    let answer = |rva: &str| FunctionAnswer {
+        rva: rva.into(),
+        why: "its name".into(),
+    };
+    let save = "game.save_game".to_owned();
+    answers.functions.insert(save.clone(), answer("0x1200"));
+    assert_eq!(
+        known.contradicted(&wanted, &answers),
+        std::slice::from_ref(&save)
+    );
+    assert_eq!(first(&known, &answers).unwrap().0, "0x1300");
+    answers.functions.insert(save, answer("0x1300"));
+    assert!(known.contradicted(&wanted, &answers).is_empty());
+    assert!(first(&known, &answers).is_none());
+}
+
+#[test]
+fn functions_get_to_save_after_the_second_start_when_nobody_named_them() {
+    let wanted = wanted();
+    let mut answers = Answers::default();
+    let mut state = State {
+        starts: vec![1, 2],
+        ..State::default()
+    };
+    for step in [NAMES_IN_DATA, TYPES_IN_MEMORY, WORLD, WORLD_AGAIN] {
+        state.ended(step, Outcome::Found, String::new(), 1.0);
+    }
+    let now = Now {
+        pid: Some(2),
+        loaded: true,
+    };
+    let made = Made::default();
+    let what =
+        |state: &State, answers: &Answers, now| state.next(&wanted, answers, &made, now).what;
+    assert_eq!(what(&state, &answers, now), Do::Run(SAVES));
+    let menu = Now {
+        loaded: false,
+        ..now
+    };
+    assert_ne!(what(&state, &answers, menu), Do::Run(SAVES));
+    state.scrambled = true;
+    assert_ne!(what(&state, &answers, now), Do::Run(SAVES));
+    state.scrambled = false;
+    let none = "game.save_game".to_owned();
+    answers.none.insert(none, "it has no saves".into());
+    assert_ne!(what(&state, &answers, now), Do::Run(SAVES));
 }

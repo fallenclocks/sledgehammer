@@ -45,6 +45,9 @@ pub struct Proof {
     /// Numbers that the running game had there while its screen showed the same.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on_screen: Vec<String>,
+    /// What the function did with the save when it ran in a copy of the game.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_copy: Option<String>,
     /// Why somebody thinks that it is what the ID says.
     pub why: String,
 }
@@ -679,6 +682,7 @@ impl Maker<'_> {
         let proof = Proof {
             need: value.need,
             function: false,
+            in_copy: None,
             named: place.named,
             seen: seen.is_some_and(|f| can_be(f, place.value)),
             signatures: signatures.len(),
@@ -820,9 +824,14 @@ impl Maker<'_> {
     }
 
     fn function(&mut self, id: &str, answer: &super::FunctionAnswer) -> Result<(), String> {
-        let hex = answer.rva.trim_start_matches("0x").trim_start_matches("0X");
-        let rva = u32::from_str_radix(hex, 16).map_err(|_| "its address is no hex number")?;
+        let rva = answer.at().ok_or("its address is no hex number")?;
         let wanted = &self.from.wanted.functions[id];
+        if let Some(other) = self.from.known.contradicts(wanted, rva) {
+            return Err(format!(
+                "the answer is another function than 0x{other:X}, which did this with the \
+                 game's own save in a copy of the game"
+            ));
+        }
         if !self.from.readable {
             return Err(
                 "the code cannot be read, so nothing tells whether a function starts there".into(),
@@ -839,6 +848,7 @@ impl Maker<'_> {
             function: true,
             named,
             signatures: signatures.len(),
+            in_copy: self.from.known.did_in_copy(wanted, rva),
             why: answer.why.clone(),
             ..Proof::default()
         };

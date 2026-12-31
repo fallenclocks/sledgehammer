@@ -9,6 +9,7 @@ use sledgehammer_index::leaf;
 use sledgehammer_scan::pe::{CodeState, PeImage};
 use sledgehammer_scan::rva::Rva;
 
+use super::disk;
 use super::library::{self, Library};
 use super::{FastMap, FastSet};
 
@@ -81,6 +82,7 @@ pub struct World<'s> {
     read_only: Vec<(u64, u64)>,
     writable: Vec<(u64, u64)>,
     libraries: FastMap<u64, Library>,
+    file_calls: FastMap<u64, disk::Call>,
     /// Start of an address range the game does not use, for the stack and new memory.
     pub(super) scratch: u64,
 }
@@ -137,6 +139,7 @@ impl<'s> World<'s> {
             read_only,
             writable,
             libraries: FastMap::default(),
+            file_calls: FastMap::default(),
             scratch: free_range(regions),
             image,
         };
@@ -407,6 +410,20 @@ impl<'s> World<'s> {
         self.libraries.get(&address).copied()
     }
 
+    /// The system function about files that starts at `address`.
+    pub(super) fn file_call(&self, address: u64) -> Option<disk::Call> {
+        self.file_calls.get(&address).copied()
+    }
+
+    fn know(&mut self, found: Vec<(u64, Known)>) {
+        for (at, known) in found {
+            match known {
+                Known::Library(library) => drop(self.libraries.insert(at, library)),
+                Known::File(call) => drop(self.file_calls.insert(at, call)),
+            }
+        }
+    }
+
     fn text(&self, address: u64) -> Option<String> {
         const MAX_NAME: usize = 64;
         let mut out = String::new();
@@ -438,7 +455,7 @@ impl<'s> World<'s> {
             let mut found = Vec::new();
             for i in 0..u64::from(count) {
                 let name = self.u32(module + u64::from(names) + i * 4)?;
-                let Some(library) = library::by_name(&self.text(module + u64::from(name))?) else {
+                let Some(library) = known(&self.text(module + u64::from(name))?) else {
                     continue;
                 };
                 let mut ordinal = [0; 2];
@@ -454,7 +471,7 @@ impl<'s> World<'s> {
             }
             Some(found)
         })();
-        self.libraries.extend(found.unwrap_or_default());
+        self.know(found.unwrap_or_default());
     }
 
     /// The same for what the program imports, whose addresses the loader has filled in: a
@@ -463,7 +480,7 @@ impl<'s> World<'s> {
         let mut found = Vec::new();
         if let Some(table) = self.image().imports() {
             for import in &table.slots {
-                let Some(library) = library::by_name(&import.symbol) else {
+                let Some(library) = known(&import.symbol) else {
                     continue;
                 };
                 if let Some(at) = self.u64(self.base + u64::from(import.iat_rva)) {
@@ -471,8 +488,19 @@ impl<'s> World<'s> {
                 }
             }
         }
-        self.libraries.extend(found);
+        self.know(found);
     }
+}
+
+/// A function outside the program that the runs do not enter.
+enum Known {
+    Library(Library),
+    File(disk::Call),
+}
+
+fn known(name: &str) -> Option<Known> {
+    let library = library::by_name(name).map(Known::Library);
+    library.or_else(|| disk::by_name(name).map(Known::File))
 }
 
 fn read_image(source: &dyn Source, base: u64) -> Result<Vec<u8>, String> {

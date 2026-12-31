@@ -11,18 +11,19 @@ use sledgehammer_discover::library::ids::{make, Made, Sources};
 use sledgehammer_discover::library::join::{Known, NamedFunction};
 use sledgehammer_discover::library::numbers::{Found, Numbers, Shown, Where};
 use sledgehammer_discover::library::state::{
-    report, Do, Now, Outcome, Played, State, NAMES_IN_DATA, NAMES_IN_PROGRAM, STATE_SCHEMA,
+    report, Do, Now, Outcome, Played, State, NAMES_IN_DATA, NAMES_IN_PROGRAM, SAVES, STATE_SCHEMA,
     TYPES_IN_MEMORY, WORLD, WORLD_AGAIN,
 };
 use sledgehammer_discover::library::systems::{summary, Trust};
 use sledgehammer_discover::library::traces::{self, Moved, Sizes, Traces};
-use sledgehammer_discover::library::{Answers, Wanted};
+use sledgehammer_discover::library::{Answers, Role, Wanted};
 use sledgehammer_discover::living::map::{Map, LIVING_WORLD_SCHEMA};
 use sledgehammer_discover::living::trace::{Does, Eyes};
 use sledgehammer_discover::living::Moment;
 use sledgehammer_discover::naming::file_sha256;
 use sledgehammer_discover::play::learn::{Learned, LEARNED_SCHEMA};
 use sledgehammer_discover::program_types;
+use sledgehammer_discover::saves::{FileFunction, SavesFound};
 use sledgehammer_emu::frozen::Source;
 use sledgehammer_index::classes::Classes;
 use sledgehammer_index::{self_names, type_list};
@@ -355,6 +356,11 @@ fn run(mut request: Request) -> Result<ExitCode, String> {
         if !request.moves.is_empty() {
             break next;
         }
+        if step == SAVES {
+            let pid = pid.ok_or("the game does not run")?;
+            find_saves(&mut work, pid, request.copy.as_deref(), &[])?;
+            continue;
+        }
         with_game(
             &mut work,
             step,
@@ -374,6 +380,10 @@ fn run(mut request: Request) -> Result<ExitCode, String> {
             &open_game(pid.ok_or("--shown needs the running game")?)?,
             &image,
         )?;
+        if can_prove_saves(&work, &wanted, &answers, &request.shown) {
+            let pid = pid.ok_or("--shown needs the running game")?;
+            find_saves(&mut work, pid, request.copy.as_deref(), &request.shown)?;
+        }
         let known = known(&work)?;
         made = put_together(&mut work, &wanted, &answers, &known, &image)?;
     }
@@ -385,6 +395,7 @@ fn run(mut request: Request) -> Result<ExitCode, String> {
     let mut known = known(&work)?;
     let found = systems::name(&work, &wanted, &mut known, &made)?;
     let candidates = known.candidates(&wanted, &answers, &work.state.walks, &work.state.build);
+    let next = next.asking_again(known.contradicted(&wanted, &answers));
     let next = next.sorted(&candidates, &wanted, &work.state.numbers, &work.state.walks);
     write_json(&work.file("candidates.json"), &candidates)?;
     write_text(
@@ -758,7 +769,84 @@ fn known(work: &Work) -> Result<Known, String> {
                 from: "its own logs",
             }));
     }
+    let saves = work.file(SAVES_FILE);
+    if saves.exists() {
+        known.saves = Some(read_json(&saves)?);
+    }
     Ok(known)
+}
+
+/// What functions did with files in a copy of the game.
+const SAVES_FILE: &str = "saves.json";
+
+/// Whether the search for the save functions is worth doing with these numbers.
+fn can_prove_saves(
+    work: &Work,
+    wanted: &Wanted,
+    answers: &Answers,
+    shown: &[(String, String)],
+) -> bool {
+    const TELLING: f64 = 50.0;
+    const TRIES: u32 = 2;
+    let open = |role| {
+        let mut all = wanted.functions.iter();
+        all.any(|(id, f)| f.role() == Some(role) && !answers.has(id))
+    };
+    let done: Option<SavesFound> = read_json(&work.file(SAVES_FILE)).ok();
+    let proven = |all: &[FileFunction]| all.iter().any(|f| f.proven);
+    let left = done.is_none_or(|d| {
+        open(Role::Save) && !proven(&d.save) || open(Role::Load) && !proven(&d.load)
+    });
+    let telling = shown.iter().any(|(_, text)| match Shown::parse(text) {
+        Some(Shown::Number(n) | Shown::Cents(n)) => n.abs() >= TELLING,
+        _ => false,
+    });
+    left && telling
+        && (open(Role::Save) || open(Role::Load))
+        && !work.state.scrambled
+        && work.state.live_refused.is_none()
+        && work.state.saves_tried < TRIES
+}
+
+/// Lets functions save and load in a copy of the game.
+fn find_saves(
+    work: &mut Work,
+    pid: u32,
+    copy: Option<&str>,
+    shown: &[(String, String)],
+) -> Result<(), String> {
+    let new = work.file("saves-new.json");
+    let mut args: Vec<String> = vec![SAVES.into(), "--pid".into(), pid.to_string()];
+    for (id, number) in shown {
+        args.extend(["--shown".into(), format!("{id}={number}")]);
+    }
+    if let Some(copy) = copy.filter(|c| *c != "live") {
+        args.extend(["--copy".into(), copy.into()]);
+    }
+    args.extend(["--out".into(), new.to_string_lossy().into_owned()]);
+    work.state.saves_tried += u32::from(!shown.is_empty());
+    work.step(SAVES, |work| {
+        if new.exists() {
+            std::fs::remove_file(&new).map_err(|e| format!("{}: {e}", new.display()))?;
+        }
+        child(&args, &work.file(&format!("{SAVES}.log")), LONGEST[1])?;
+        let found: SavesFound = read_json(&new)?;
+        let proven = |f: &SavesFound| f.save.iter().chain(&f.load).filter(|f| f.proven).count();
+        let to = work.file(SAVES_FILE);
+        let old: Option<SavesFound> = read_json(&to).ok();
+        // A later try with other numbers takes away nothing that an earlier one proved.
+        let best = old
+            .filter(|old| proven(old) > proven(&found))
+            .unwrap_or(found);
+        write_json(&to, &best)?;
+        let note = format!(
+            "{} functions write a file and {} read the save, {} proven",
+            best.save.len(),
+            best.load.len(),
+            proven(&best)
+        );
+        Ok((!best.save.is_empty(), note))
+    })
 }
 
 fn screen_binding(wanted: &Wanted, answers: &Answers, made: &Made, id: &str) -> Option<String> {

@@ -148,6 +148,35 @@ pub struct Function {
     pub need: Need,
 }
 
+/// What a function does with the saves of a game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// It writes the save.
+    Save,
+    /// It reads it.
+    Load,
+    /// It runs when the world is there.
+    Ready,
+}
+
+impl Function {
+    /// What the words say that it does with saves, if anything.
+    #[must_use]
+    pub fn role(&self) -> Option<Role> {
+        let has = |all: &[&str]| {
+            let mut words = self.words.iter().flat_map(|w| w.split(' '));
+            words.any(|w| all.contains(&w.to_lowercase().as_str()))
+        };
+        if has(&["loaded", "ready"]) {
+            Some(Role::Ready)
+        } else if has(&["load"]) {
+            Some(Role::Load)
+        } else {
+            has(&["save"]).then_some(Role::Save)
+        }
+    }
+}
+
 impl Wanted {
     /// Whether the list makes sense.
     ///
@@ -264,6 +293,15 @@ pub struct FunctionAnswer {
     pub rva: String,
     /// Why.
     pub why: String,
+}
+
+impl FunctionAnswer {
+    /// The address as a number.
+    #[must_use]
+    pub fn at(&self) -> Option<u32> {
+        let hex = self.rva.trim_start_matches("0x").trim_start_matches("0X");
+        u32::from_str_radix(hex, 16).ok()
+    }
 }
 
 impl Answers {

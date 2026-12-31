@@ -13,6 +13,7 @@ use crate::living::map::{KindSeen, Map};
 use crate::living::names::ValueType;
 use crate::living::values::{Field, Role};
 use crate::living::ways::Way;
+use crate::saves::{FileFunction, SavesFound};
 
 /// Schema of [`Candidates`].
 pub const CANDIDATES_SCHEMA: &str = "sledgehammer.library-candidates/1";
@@ -153,6 +154,8 @@ pub struct Known {
     shapes: HashMap<usize, usize>,
     /// The ways of another map of the same build, when there is one.
     pub again: Option<Vec<Way>>,
+    /// What functions did with files in a copy of the running game.
+    pub saves: Option<SavesFound>,
 }
 
 /// How a name is compared: without the namespace, in small letters.
@@ -470,7 +473,9 @@ impl Known {
         let open = |name: &String| !answers.has(name);
         let things = wanted.things.iter().filter(|(n, _)| open(n));
         let values = wanted.values.iter().filter(|(n, _)| open(n));
-        let functions = wanted.functions.iter().filter(|(n, _)| open(n));
+        let wrong = self.contradicted(wanted, answers);
+        let functions = wanted.functions.iter();
+        let functions = functions.filter(|(n, _)| open(n) || wrong.contains(n));
         Candidates {
             schema: CANDIDATES_SCHEMA.into(),
             build: build.into(),
@@ -676,10 +681,98 @@ impl Known {
             })
         });
         let mut out: Vec<_> = found.collect();
+        for (rva, score, from) in self.with_saves(function) {
+            let rva = format!("0x{rva:X}");
+            // A name for the same function makes both stronger.
+            let named = out.iter().position(|c| c.rva == rva).map(|i| out.remove(i));
+            out.push(match named {
+                Some(named) => FunctionCandidate {
+                    score: score + named.score,
+                    from: format!("{}, and {from}", named.from),
+                    ..named
+                },
+                None => FunctionCandidate {
+                    score,
+                    name: "no name".into(),
+                    rva,
+                    from,
+                },
+            });
+        }
         out.sort_by(|a, b| (-a.score, &a.rva, &a.name).cmp(&(-b.score, &b.rva, &b.name)));
         out.dedup_by(|a, b| a.rva == b.rva);
         out.truncate(TOLD);
         out
+    }
+
+    /// The function that did this in a copy of the game, when it is proven to be another one
+    /// than the answer says.
+    pub(super) fn contradicts(&self, function: &super::Function, answer: u32) -> Option<u32> {
+        let saves = self.saves.as_ref()?;
+        let all = match function.role()? {
+            super::Role::Save => &saves.save,
+            super::Role::Load => &saves.load,
+            super::Role::Ready => return None,
+        };
+        let proven = all.iter().find(|f| f.proven)?.rva;
+        (proven != answer).then_some(proven)
+    }
+
+    /// The IDs whose answer the copy contradicts.
+    #[must_use]
+    pub fn contradicted(&self, wanted: &Wanted, answers: &Answers) -> Vec<String> {
+        let all = wanted.functions.iter().filter(|(name, function)| {
+            let answer = answers.functions.get(*name).and_then(|a| a.at());
+            answer.is_some_and(|rva| self.contradicts(function, rva).is_some())
+        });
+        all.map(|(name, _)| name.clone()).collect()
+    }
+
+    /// What a function did with the save in a copy of the game, when it is proven there.
+    pub(super) fn did_in_copy(&self, function: &super::Function, rva: u32) -> Option<String> {
+        let saves = self.saves.as_ref()?;
+        let role = function.role()?;
+        let all = match role {
+            super::Role::Save => &saves.save,
+            super::Role::Load => &saves.load,
+            super::Role::Ready => return None,
+        };
+        let found = all.iter().find(|f| f.proven && f.rva == rva)?;
+        Some(found.did(role == super::Role::Save))
+    }
+
+    /// Functions that did something with the save in a copy of the game: address, how much
+    /// speaks for it, and what it did.
+    fn with_saves(&self, function: &super::Function) -> Vec<(u32, i32, String)> {
+        /// More than any name can give.
+        const PROVEN: i32 = 70;
+        /// Less than a good name.
+        const LEAD: i32 = 30;
+        let (Some(saves), Some(role)) = (&self.saves, function.role()) else {
+            return Vec::new();
+        };
+        let lead = |i: usize| LEAD - i as i32;
+        let files = |all: &[FileFunction]| {
+            let all = all.iter().take(TOLD).enumerate();
+            all.map(|(i, f)| {
+                let score = if f.proven { PROVEN } else { lead(i) };
+                (f.rva, score, f.did(role == super::Role::Save))
+            })
+            .collect()
+        };
+        match role {
+            super::Role::Save => files(&saves.save),
+            super::Role::Load => files(&saves.load),
+            super::Role::Ready => (saves.ready.iter().take(TOLD).enumerate())
+                .map(|(i, r)| {
+                    let why = match r.itself {
+                        true => "it loads the save, and the world may be there when it returns",
+                        false => "called beside the function that loads the save",
+                    };
+                    (r.rva, lead(i), why.into())
+                })
+                .collect(),
+        }
     }
 }
 

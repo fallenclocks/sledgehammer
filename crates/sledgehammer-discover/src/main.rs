@@ -19,6 +19,7 @@ mod marked_cli;
 mod pack_cli;
 mod pieces_cli;
 mod play_cli;
+mod saves_cli;
 mod self_names_cli;
 mod trace_cli;
 mod trials_cli;
@@ -356,6 +357,11 @@ A running single-player game (Windows; the game is only read):
                                         call every function in a frozen copy of the game's
                                         memory and list the ones that change these numbers
                                         from the screen (sledgehammer.frozen-hunt/1)
+  saves --process <game.exe> [--shown <name>=<number>...] [--copy auto|clone|pause]
+        [--minutes N] [--out <report.json>] [--json]
+                                        find the functions that save the game and load it, by
+                                        letting them do it in a frozen copy, where no save on
+                                        the disk is changed (sledgehammer.saves/1)
   living-world --process <game.exe> [--copies N] [--gap S] [--copy auto|clone|pause]
         [--no-names] [--counts] [--out <map.json>]
                                         watch the game's world run by itself in a few copies
@@ -602,6 +608,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     if command == "frozen" {
         return frozen_cli::run_frozen(rest);
+    }
+    if command == "saves" {
+        return saves_cli::run_saves(rest);
     }
     if command == "living-world" {
         return living_cli::run_living(rest);

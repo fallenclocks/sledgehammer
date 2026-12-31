@@ -113,9 +113,10 @@ Everything it writes stays on your PC. `candidates.md` holds names from the game
 2. **The names.** At the main menu it reads the game's own list of classes and members, [from its data alone](GAME-TYPES.md#from-the-games-data-alone) and then with its code. A game with scrambled code only gets the first.
 3. **The world.** With a save loaded, it [maps the world](LIVING-WORLD.md): the kinds of things, what each value does, who belongs to whom, and the [way from the program to each of them](LIVING-WORLD.md#ways-from-the-program).
 4. **The candidates.** It joins the names with the map. A kind of thing without a class name gets one when its size and places fit one of the game's types clearly better than any other. The page says so, because that is a guess. For each wanted entry it lists what it could be, best first, and why.
-5. **The systems.** It names [the systems that the game has](SYSTEMS.md), such as money or relationships, without being asked for any, and says how sure it is.
-6. **The table.** Your answers become IDs: a global for each way, a field for each step and value, a signature where the program's code surely uses the place, and the recipes that say how to read it.
-7. **The proof.** A number from the screen has to stand at the place that the table says. After a restart, the way has to lead there again.
+5. **Saving and loading.** It lets the game's functions [save and load in a copy](SAVES.md), as soon as a number of the player is passed or after the second start. No save on the disk is changed.
+6. **The systems.** It names [the systems that the game has](SYSTEMS.md), such as money or relationships, without being asked for any, and says how sure it is.
+7. **The table.** Your answers become IDs: a global for each way, a field for each step and value, a signature where the program's code surely uses the place, and the recipes that say how to read it.
+8. **The proof.** A number from the screen has to stand at the place that the table says. After a restart, the way has to lead there again.
 
 ## When a step finds nothing
 
@@ -126,6 +127,7 @@ A step that found nothing does not end the work. The command says what it means 
 | No types in the program file | Usual. The list in the running game's memory comes later and often has more |
 | Names such as `#1A2B3C4D` | The game keeps only a hash of each name. Judge those by the type and by what the value did. The hash stays the same after an update |
 | No list of names in the running game | Things have no names. Look at them with `living-world show`, and find the player's values by `--shown` |
+| No function saves or loads in the copy | The game may do it on another thread, or only from its menu. [Follow it in the running game](MARKED-SAVES.md) |
 | A step failed twice | The command goes on without it. The log with its name says why. When the cause is gone, use `--again` |
 | The gate refused to look at the running game | The work goes on with the files only. Nothing here goes around the gate |
 | No kind fits a wanted thing | Load a save where it is there. For people that is a town, not a cave |
@@ -248,7 +250,7 @@ In another version the people are in a pool with 700 places, and the player is o
 
 ## Limits
 
-- **Functions are not found by this command.** It lists functions by the names that the game gives them. Without such names, saving and loading have to come from [marked saves](MARKED-SAVES.md), [a frozen copy](FROZEN.md) or [Autopilot goals](AUTOPILOT.md), and go into `answers.json` by hand.
+- **Only functions about saves are found without names**: the one that saves, the one that loads, and leads for when the world is ready ([how, and what it misses](SAVES.md#limits)). All others are listed by the names that the game gives them. Without a name, they have to come from [marked saves](MARKED-SAVES.md), [a frozen copy](FROZEN.md) or [Autopilot goals](AUTOPILOT.md), and go into `answers.json` by hand.
 - **Somebody has to start the game and load a save**, once and then once more after a restart. The command only watches.
 - **The right name does not prove the meaning.** `health` can be the health of the thing that the player last hit. That is why the screen is asked.
 - **Values that the game keeps scrambled in memory** are not found by the screen's number. Nor are those that only a long way leads to: more than three objects for a number, more than two for the player.

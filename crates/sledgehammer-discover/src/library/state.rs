@@ -41,6 +41,9 @@ pub struct State {
     /// Process IDs of the starts of the game that a map was made of.
     #[serde(default)]
     pub starts: Vec<u32>,
+    /// How often functions were let save with numbers from the screen at hand.
+    #[serde(default)]
+    pub saves_tried: u32,
     /// Numbers that the screen showed and the game had at the place of an ID.
     #[serde(default)]
     pub on_screen: BTreeMap<String, Vec<String>>,
@@ -108,6 +111,8 @@ pub const TYPES_IN_MEMORY: &str = "types-in-memory";
 pub const WORLD: &str = "world";
 /// The map after another start.
 pub const WORLD_AGAIN: &str = "world-again";
+/// The step that lets functions save and load in a copy of the running game.
+pub const SAVES: &str = "saves";
 
 /// How the game is right now, as far as the caller tells.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -175,6 +180,10 @@ fn help(step: &str) -> &'static str {
         NAMES_IN_PROGRAM => "Usual. Most games only make the list when they start",
         "class-names" => "Usual for a program that was built without them",
         "own-names" => "Usual. Functions then come from `goals`, see the skill",
+        SAVES => {
+            "The game may save on another thread, or only the menu can. Then follow it in the \
+             running game, see docs/MARKED-SAVES.md"
+        }
         TYPES_IN_MEMORY => "Usual. The list in the data is enough when that step found one",
         NAMES_IN_DATA => {
             "This game keeps no list of names that the tool knows. Things then have no names: take them \
@@ -264,6 +273,16 @@ impl State {
         if live && map && now.loaded && again && !self.is_over(WORLD_AGAIN) {
             return run(WORLD_AGAIN);
         }
+        // Numbers from the screen prove more, so this waits for them until the second start.
+        let asked = wanted.functions.iter();
+        let asked = asked
+            .filter(|(id, f)| f.role().is_some() && !answers.has(id))
+            .count()
+            > 0;
+        let looked = now.loaded && self.is_over(WORLD_AGAIN) && !self.is_over(SAVES);
+        if live && map && asked && looked && !self.scrambled {
+            return run(SAVES);
+        }
         let open = open(wanted, answers);
         if !open.is_empty() {
             return Next {
@@ -320,6 +339,22 @@ impl State {
 }
 
 impl Next {
+    /// Asks again for the answers that a copy of the game contradicts.
+    #[must_use]
+    pub fn asking_again(mut self, wrong: Vec<String>) -> Self {
+        if wrong.is_empty() || !matches!(self.what, Do::Answer | Do::Merge) {
+            return self;
+        }
+        if self.what == Do::Merge {
+            self.what = Do::Answer;
+            self.text = "In a copy of the game another function did this with the save than your \
+                         answer says. Read candidates.md and correct answers.json."
+                .into();
+        }
+        self.about.extend(wrong);
+        self
+    }
+
     /// Tells what can be decided now from what has to wait.
     #[must_use]
     pub fn sorted(
@@ -481,6 +516,7 @@ pub fn report(state: &State, wanted: &Wanted, made: &Made) -> String {
             if proof.seen {
                 on.push("seen in memory".into());
             }
+            on.extend(proof.in_copy.clone());
             match (proof.function, proof.signatures) {
                 (_, 0) => on.push("no signature, so for this version only".into()),
                 (true, n) => on.push(format!("{n} signature(s), which prove no meaning")),

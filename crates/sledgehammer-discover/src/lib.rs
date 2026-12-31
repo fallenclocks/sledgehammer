@@ -64,6 +64,8 @@
 //!   and indexed batch provider.
 //! * [`frozen`] reports which functions change the numbers on the screen in a frozen copy
 //!   of the running game, where `sledgehammer-emu` calls them all.
+//! * [`saves`] reports which functions save the game and load it, found by letting them do it
+//!   in such a copy.
 //! * [`frozen_types`] reports the game's own list of types, found in such a copy: what the
 //!   game calls the fields of its objects, and which members its script functions return.
 //! * [`program_types`] reports the same list as far as the program file holds it, with no
@@ -142,6 +144,7 @@ pub mod play;
 pub mod program_types;
 pub mod propagate;
 pub mod readers;
+pub mod saves;
 pub mod snapshot;
 pub mod worker;
 

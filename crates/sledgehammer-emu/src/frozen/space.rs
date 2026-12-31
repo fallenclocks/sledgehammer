@@ -2,6 +2,7 @@
 
 use crate::cpu::Memory;
 
+use super::disk::{Disk, FileUse, Files};
 use super::world::{Page, World, PAGE, SCRATCH_LEN};
 use super::FastMap;
 
@@ -36,6 +37,11 @@ pub(super) const fn page_of(address: u64) -> u64 {
     address / PAGE as u64
 }
 
+/// Address of blank writable memory number `n` of every run.
+pub(super) fn blank_of(world: &World<'_>, n: usize) -> u64 {
+    world.scratch + n as u64 % 16 * (BLANK_LEN / 16)
+}
+
 /// The memory of one run at a time. [`Space::reset`] goes back to the frozen moment.
 pub struct Space<'w> {
     world: &'w World<'w>,
@@ -55,6 +61,8 @@ pub struct Space<'w> {
     pub(super) locked: bool,
     /// Cells that the run counted up or down in a way that is safe between threads.
     counted: Vec<(u64, u8)>,
+    /// The files that a run finds, when somebody lets it have any.
+    pub(super) files: Option<Box<Files<'w>>>,
 }
 
 impl<'w> Space<'w> {
@@ -74,7 +82,25 @@ impl<'w> Space<'w> {
             log: None,
             locked: false,
             counted: Vec::new(),
+            files: None,
         }
+    }
+
+    /// From now on, runs find the files of this disk. Nothing is ever written there.
+    pub fn use_files(&mut self, disk: &'w dyn Disk) {
+        self.files = Some(Box::new(Files::new(disk)));
+    }
+
+    /// Instructions that the run gets on top, because it is at work with files.
+    pub(super) fn more_time(&self) -> u64 {
+        let files = self.files.as_ref();
+        files.map_or(0, |f| f.more_time())
+    }
+
+    /// What the last run did with files.
+    #[must_use]
+    pub fn files(&self) -> &[FileUse] {
+        self.files.as_ref().map_or(&[], |f| &f.uses)
     }
 
     /// The frozen moment.
@@ -119,11 +145,14 @@ impl<'w> Space<'w> {
         self.counted.clear();
         self.allocated = 0;
         self.sizes.clear();
+        if let Some(files) = &mut self.files {
+            files.reset();
+        }
     }
 
     /// Address of blank writable memory number `n`, 64 KiB each.
     pub(super) fn blank(&self, n: usize) -> u64 {
-        self.world.scratch + n as u64 % 16 * (BLANK_LEN / 16)
+        blank_of(self.world, n)
     }
 
     /// Where a run's stack pointer starts.
@@ -305,7 +334,13 @@ impl<'w> Space<'w> {
             log.extend(pieces.map(|at| (from + at, (bytes - at).min(8) as u8)));
         }
         let mut block = vec![0; bytes as usize];
-        self.read(from, &mut block) && self.write(to, &block)
+        if !self.read(from, &mut block) {
+            return false;
+        }
+        if let Some(files) = self.files.as_mut().filter(|f| own && f.seeks(false)) {
+            files.meet_block(from, &block);
+        }
+        self.write(to, &block)
     }
 
     pub(super) fn fill(&mut self, to: u64, byte: u8, bytes: u64) -> bool {
@@ -361,7 +396,11 @@ impl Memory for Space<'_> {
             log.push((address, size as u8));
         }
         let mut b = [0; 16];
-        Space::read(self, address, &mut b[..size]).then(|| u128::from_le_bytes(b))
+        let read = Space::read(self, address, &mut b[..size]).then(|| u128::from_le_bytes(b));
+        if let Some(files) = self.files.as_mut().filter(|f| own && f.seeks(false)) {
+            files.meet(address, size, read.unwrap_or(0) as u64);
+        }
+        read
     }
     fn write(&mut self, address: u64, size: usize, value: u128) -> Option<()> {
         if self.locked && !self.is_scratch(address) {
@@ -372,6 +411,11 @@ impl Memory for Space<'_> {
             if by(value, old) == by(1, 0) || by(old, value) == by(1, 0) {
                 self.counted.push((address, size as u8));
             }
+        }
+        // Values on the way through the stack have not arrived anywhere.
+        let stack = address.wrapping_sub(self.stack_top() - STACK_LEN / 2) < STACK_LEN;
+        if let Some(files) = self.files.as_mut().filter(|f| !stack && f.seeks(true)) {
+            files.meet(address, size, value as u64);
         }
         Space::write(self, address, &value.to_le_bytes()[..size]).then_some(())
     }
