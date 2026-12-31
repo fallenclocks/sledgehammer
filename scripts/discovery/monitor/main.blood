@@ -32,7 +32,10 @@ pub fn main() -> u8 {
             let tip = advise(run, now, skip)
             if once && run.status == "offline" {
                 let p = run.offline
-                std.sys.Stdio.write_out("[offline] ${tip.label}  ${p.types} types, ${p.fields} fields, ${p.goals} open goals\n${tip.title}\n${tip.detail}\n") ?? ()
+                let counts = if p.library {
+                    "${p.launches} launches, ${p.ids} IDs, ${p.covered}/${p.required} required covered, release withheld"
+                } else { "${p.types} types, ${p.fields} fields, ${p.goals} open goals" }
+                std.sys.Stdio.write_out("[offline] ${tip.label}  $counts\n${tip.title}\n${tip.detail}\n") ?? ()
                 if tip.tone == .Bad { return 1 }
                 return 0
             }

@@ -192,11 +192,17 @@ class LossOfEvidence(unittest.TestCase):
         sources = []
         for launch in range(1, 4):
             value = dict(shown=["91", "83"], held=launch != 1, places=1,
-                         spots=[{"global": 48, "moved": True}])
+                         spots=[{"global": 48, "type": "i32", "moved": True}])
             label = dict(role="player.gold", status="mapped", label="shop.player_gold")
             sources.append(dict(start=launch, labels=[label], earlier="1" if launch > 1 else None,
                                 learned_sha256=str(launch), values={"shop.player_gold": value}))
         self.assertTrue(evaluate(sources)[0]["eligible"])
+        incomplete = copy.deepcopy(sources)
+        for launch in incomplete:
+            del launch["values"]["shop.player_gold"]["spots"][0]["type"]
+        decision = evaluate(incomplete)[0]
+        self.assertFalse(decision["eligible"])
+        self.assertEqual(decision["reason"], "incomplete_representation")
         missing = copy.deepcopy(sources[-1])
         missing.update(start=4, labels=[], values={}, learned_sha256="4")
         decision = evaluate([*sources, missing])[0]

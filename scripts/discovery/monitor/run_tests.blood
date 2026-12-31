@@ -1,5 +1,25 @@
 namespace monitor
 
+test "a structurally valid table does not mean the library is ready" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("status.json", r#"{"schema":"sledgehammer.offline-status/1","library":true,"phase":"empty","required":6,"finished":true}"#)?
+        let run = read_run(".")
+        assert run.offline.library
+        assert run.offline.required == 6
+        assert advise(run, 100, 0).label == "No IDs yet"
+        run.offline.phase = "private"
+        assert advise(run, 100, 0).label == "Private draft"
+        run.offline.phase = "blocked"
+        assert advise(run, 100, 0).tone == .Bad
+        run.offline.phase = "unavailable"
+        assert advise(run, 100, 0).label == "On hold"
+        run.offline.phase = "needs_exe"
+        assert advise(run, 100, 0).label == "Choose a file"
+        run.offline.phase = "no_exe"
+        assert advise(run, 100, 0).label == "Check the folder"
+    }
+}
+
 test "offline views separate the last step from heartbeat and close cleanly" {
     provide { std.sys.MemFs } {
         std.sys.write_text("status.json", r#"{"schema":"sledgehammer.offline-status/1","phase":"program","updated":100,"progress_at":50,"fields":16}"#)?

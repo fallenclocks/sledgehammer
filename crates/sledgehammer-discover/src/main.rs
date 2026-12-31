@@ -3581,26 +3581,13 @@ fn read_json_input<T: serde::de::DeserializeOwned>(path: &str, what: &str) -> Re
     serde_json::from_slice(&bytes).map_err(|e| format!("{path}: invalid {what} JSON: {e}"))
 }
 
-fn write_pretty_json_atomic<T: Serialize>(out_file: &str, value: &T) -> Result<(), String> {
-    use std::io::Write;
-    let out_p = Path::new(out_file);
-    let parent = out_p
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).map_err(|e| format!("{out_file}: {e}"))?;
+fn write_pretty_json_atomic<T: Serialize>(
+    out_file: impl AsRef<Path>,
+    value: &T,
+) -> Result<(), String> {
     let mut bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
-    let mut tmp =
-        tempfile::NamedTempFile::new_in(parent).map_err(|e| format!("{out_file}: {e}"))?;
-    tmp.write_all(&bytes)
-        .map_err(|e| format!("{out_file}: {e}"))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|e| format!("{out_file}: {e}"))?;
-    tmp.persist(out_p)
-        .map_err(|e| format!("{out_file}: {}", e.error))?;
-    Ok(())
+    write_bytes_atomic(out_file, &bytes)
 }
 
 fn run_compile_runtime(args: &[String]) -> Result<ExitCode, String> {
@@ -3944,9 +3931,10 @@ fn run_shrt_dump(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn write_bytes_atomic(out_file: &str, bytes: &[u8]) -> Result<(), String> {
+fn write_bytes_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
-    let out_p = Path::new(out_file);
+    let out_p = path.as_ref();
+    let out_file = out_p.display();
     let parent = out_p
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -3959,9 +3947,60 @@ fn write_bytes_atomic(out_file: &str, bytes: &[u8]) -> Result<(), String> {
     tmp.as_file()
         .sync_all()
         .map_err(|e| format!("{out_file}: {e}"))?;
-    tmp.persist(out_p)
-        .map_err(|e| format!("{out_file}: {}", e.error))?;
-    Ok(())
+    persist_report(tmp, out_p, std::thread::sleep).map_err(|e| format!("{out_file}: {e}"))
+}
+
+/// A Windows reader can briefly deny replacement even after a complete write.
+/// Retry only the rename of the same staged bytes. Never remove the old checkpoint.
+fn persist_report(
+    mut tmp: tempfile::NamedTempFile,
+    dest: &Path,
+    mut wait: impl FnMut(std::time::Duration),
+) -> std::io::Result<()> {
+    let mut delays = [5, 10, 20, 40, 80, 160].into_iter();
+    loop {
+        match tmp.persist(dest) {
+            Ok(_) => return Ok(()),
+            Err(e) if cfg!(windows) && matches!(e.error.raw_os_error(), Some(5 | 32 | 33)) => {
+                let Some(ms) = delays.next() else {
+                    return Err(e.error);
+                };
+                tmp = e.file;
+                wait(std::time::Duration::from_millis(ms));
+            }
+            Err(e) => return Err(e.error),
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn report_replacement_keeps_the_checkpoint_until_a_reader_releases_it() {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let dest = home.path().join("state.json");
+    std::fs::write(&dest, b"old").unwrap();
+    let mut reader = Some(
+        std::fs::File::options()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ, deny delete/rename
+            .open(&dest)
+            .unwrap(),
+    );
+    let stage = || {
+        let mut file = tempfile::NamedTempFile::new_in(home.path()).unwrap();
+        file.write_all(b"new").unwrap();
+        file
+    };
+    let mut attempts = 0;
+    let result = persist_report(stage(), &dest, |_| attempts += 1);
+    assert!(result.is_err());
+    assert_eq!(attempts, 6);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+    persist_report(stage(), &dest, |_| drop(reader.take())).unwrap();
+    assert!(reader.is_none());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"new");
 }
 
 fn parse_prologue_len(raw: Option<&str>) -> Result<usize, String> {

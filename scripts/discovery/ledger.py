@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 
 from bridge import fingerprint, frames, unique
 from review_cache import analysis_inputs, digest, encode
@@ -21,7 +22,14 @@ def atomic(path, data):
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
             tmp = Path(stream.name)
             stream.write(encode(data) + b"\n")
-        tmp.replace(path)
+        for attempt in range(5):
+            try:
+                tmp.replace(path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
     finally:
         if tmp:
             tmp.unlink(missing_ok=True)
@@ -191,6 +199,68 @@ def combine(reviews, want, build, out):
     return ledger, played, added
 
 
+def private_reads(table, build, decisions):
+    """Project the emitted IDs back into complete reads, rejecting any unaccounted dependencies."""
+    require(set(table["builds"]) == {build}, "different_table_build")
+    offsets, ids = table["builds"][build]["offsets"], table["ids"]
+    require(set(ids) == set(offsets) and not table.get("gameplay", {}).get("items")
+            and not table.get("records"), "unexpected_draft")
+    used, reads = set(), {}
+
+    def take(key, kind, field=None):
+        require(key not in used and key in ids and ids[key]["kind"] == kind, "unexpected_dependency")
+        if field is not None:
+            require(ids[key]["field"]["type"] == field, "unexpected_pointer_type")
+        used.add(key)
+        number = int(str(offsets[key]), 0)
+        require(0 <= number < 2**32, "unexpected_offset")
+        return number
+
+    for decision in decisions:
+        if not decision["eligible"]:
+            continue
+        key = decision["role"]
+        require(decision["reason"] == "reviewable" and len(set(decision["starts"])) >= 3
+                and key in ids and key not in reads, "unexpected_draft_roles")
+        if ids[key]["kind"] == "data":
+            location = take(key, "data")
+        else:
+            root = key + "_root"
+            base = take(root, "data")
+            steps = []
+            while (hop := f"{root}_way_{len(steps)+1}") in ids:
+                steps.append(take(hop, "field_offset", "ptr"))
+            location = dict(root=base, steps=steps, offset=take(key, "field_offset"),
+                            type=ids[key]["field"]["type"])
+        require(digest(encode(location)) == decision["location_sha256"], "changed_read_location")
+        reads[key] = location
+    require(used == set(ids), "unexpected_dependency")
+    return reads
+
+
+def offline_library(tools, game, want, work, log, *, evidence=None, played=(), exe=None, packs=(), types=()):
+    """The only path from reviewed play to a private table. Never attach to a process."""
+    cmd = [tools / "sledgehammer-discover.exe", "library", game, "--offline",
+           "--work", work, "--want", want, "--json"]
+    if exe:
+        cmd.extend(["--exe", exe])
+    for pack in packs:
+        cmd.extend(["--pack", pack])
+    for report in types:
+        cmd.extend(["--types", report])
+    if evidence:
+        cmd.extend(["--evidence", evidence])
+    for path in played:
+        cmd.extend(["--played", path])
+    with log.open("wb") as output:
+        proc = subprocess.run(cmd, stderr=output, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=600)
+    if proc.returncode:
+        raise RuntimeError(f"Library declined the request. See {log}")
+    reply = json.loads(proc.stdout, object_pairs_hook=unique)
+    require(reply["schema"] == "sledgehammer.library-next/1", "unsupported_library")
+    return reply
+
+
 def run(args):
     # Revoke an older pointer before any work that can fail, including
     # parsing a new manifest. Never replace another build's private draft.
@@ -212,18 +282,11 @@ def run(args):
         else:
             snapshot = fingerprint(args.out / "evidence.json")
             work = args.out / "libraries" / snapshot
-            cmd = [args.tools / "sledgehammer-discover.exe", "library", args.game, "--offline",
-                   "--work", work, "--want", args.want, "--evidence", args.out / "evidence.json", "--json"]
-            for path in played:
-                cmd.extend(["--played", path])
-            with (args.out / "library.log").open("wb") as log:
-                proc = subprocess.run(cmd, stderr=log, stdout=subprocess.PIPE, timeout=600)
-            if proc.returncode:
-                raise RuntimeError("library declined the evidence. See the private library.log")
-            reply = json.loads(proc.stdout)
-            require(reply["schema"] == "sledgehammer.library-next/1", "unsupported_library")
+            reply = offline_library(args.tools, args.game, args.want, work, args.out / "library.log",
+                                    evidence=args.out / "evidence.json", played=played)
             summary["library"] = dict(ids=reply["ids"], drafts=reply["drafts"])
             if reply["drafts"]:
+                private_reads(document(work / "ids.json"), args.build, ledger["decisions"])
                 atomic(active, dict(status="private_draft", build=args.build, evidence_sha256=snapshot,
                                     ids_sha256=fingerprint(work / "ids.json"),
                                     table=(work / "ids.json").relative_to(args.out).as_posix()))

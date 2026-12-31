@@ -1,5 +1,6 @@
 """All test launches, images and memory artifacts here are generated placeholders."""
 import json
+from io import StringIO
 from pathlib import Path
 import shutil
 import sys
@@ -11,7 +12,8 @@ from bridge import fingerprint, read, write
 from ledger import combine, document
 from questions import decide, monitor_prompt
 from review_cache import analysis_inputs
-from timeline import entries, review
+from roles import Labels
+from timeline import entries, interpret, review
 
 BUILD = "a" * 64
 WANTED = dict(schema="sledgehammer.wanted/1", game="fixture", things={
@@ -22,7 +24,7 @@ WANTED = dict(schema="sledgehammer.wanted/1", game="fixture", things={
 })
 
 
-class LedgerTest(unittest.TestCase):
+class SyntheticReviews:
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -67,6 +69,33 @@ class LedgerTest(unittest.TestCase):
 
     def merge(self, *reviews, target="result"):
         return combine(reviews, self.want, BUILD, self.root / target)
+
+
+class LedgerTest(SyntheticReviews, unittest.TestCase):
+    def test_npc_is_only_a_counterexample_and_missing_frames_break_the_pair(self):
+        def observations(lines):
+            labels, log = Labels(WANTED), StringIO()
+            source = dict(start=1, session_sha256=BUILD, from_ms=0, until_ms=100)
+            for t, texts in enumerate(lines):
+                tokens = [dict(text=s, x=100, y=100 * i) for i, s in enumerate(texts)]
+                details = {}
+                scene, values, uncertain = interpret([tokens, tokens], details)
+                labels.frame(dict(t_ms=t, values=values, observations=details, uncertain=uncertain,
+                                  image_sha256=BUILD, scene=scene), source, log)
+            return {row["label"]: row for row in labels.finish({})}, list(map(json.loads, log.getvalue().splitlines()))
+
+        frames = [["Player HP 45", "NPC HP 30"], ["Player HP 45", "NPC HP 32"], ["Player HP 43", "NPC HP 32"]]
+        labels, rows = observations(frames)
+        self.assertEqual(labels["hud.player_hp"]["status"], "mapped")
+        self.assertEqual(labels["hud.npc_hp"]["status"], "rejected")
+        self.assertFalse(labels["hud.npc_hp"]["support"])
+        self.assertEqual({r["outcome"] for r in rows if r["label"] == "hud.npc_hp"}, {"control_only"})
+        for interrupted in ([frames[0], [], *frames[1:]],
+                            [frames[0], ["Player HP 45", "NPC HP 30.0"], ["Player HP 43", "NPC HP 30.0"]],
+                            [frames[0], ["Player HP 45", "NPC HP $32"], frames[2]]):
+            with self.subTest(inputs=interrupted):
+                labels, _ = observations(interrupted)
+                self.assertEqual(labels["hud.player_hp"]["reason"], "missing_control")
 
     def test_same_build_discovery_restart_holdout_and_conflict(self):
         a = self.session(1)

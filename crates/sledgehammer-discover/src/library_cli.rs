@@ -219,11 +219,11 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
 }
 
 fn write_json<T: serde::Serialize>(path: &Path, what: &T) -> Result<(), String> {
-    write_pretty_json_atomic(&path.to_string_lossy(), what)
+    write_pretty_json_atomic(path, what)
 }
 
 fn write_text(path: &Path, text: &str) -> Result<(), String> {
-    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+    super::write_bytes_atomic(path, text.as_bytes())
 }
 
 /// The folder of one build, and what is known in it.
@@ -316,7 +316,14 @@ fn run(mut request: Request) -> Result<ExitCode, String> {
         systems::take(&work, &own, &request, &mut known(&work)?)?;
         read_json(&answers_file)?
     };
-    let wanted = systems::wanted(&work, &own)?;
+    let mut wanted = systems::wanted(&work, &own)?;
+    if request.evidence.is_some() {
+        // A reviewed field can establish a read, never permission to change an item.
+        // Keep getter recipes and their supporting IDs, including pointer paths.
+        for value in wanted.values.values_mut() {
+            value.item = None;
+        }
+    }
     answers.check(&wanted, &work.state.build)?;
 
     let pid = match request.pid {

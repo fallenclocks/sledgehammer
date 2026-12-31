@@ -34,6 +34,7 @@ def valid(passes):
             and all(isinstance(rows, list) and all(
                 isinstance(r, dict) and isinstance(r.get("text"), str)
                 and all(type(r.get(k)) is int and 0 <= r[k] <= 1000 for k in ("x", "y"))
+                and all(k not in r or type(r[k]) is int and 0 <= r[k] <= 1000 for k in ("right", "bottom"))
                 for r in rows) for rows in passes))
 
 

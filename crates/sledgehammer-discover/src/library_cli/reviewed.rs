@@ -141,7 +141,10 @@ fn controlled(
                         && row.t_ms == point.t_ms
                         && row.label == name
                         && row.value.as_deref() == Some(value)
-                        && row.outcome == "read"
+                        && (row.outcome == "read"
+                            || (row.outcome == "control_only"
+                                && name == other
+                                && matches!(rival, "npc_hp" | "npc_health" | "npc_vitality")))
                 })
             };
             (source.from_ms..=source.until_ms).contains(&point.t_ms)
@@ -158,6 +161,52 @@ fn controlled(
                 a.value == b.value && changed(&[a.other.clone(), b.other.clone()])
             }
     })
+}
+
+#[cfg(test)]
+#[test]
+fn npc_readings_can_only_support_the_control_side_of_a_health_comparison() {
+    let source: Launch = serde_json::from_value(serde_json::json!({
+        "start":1, "from_ms":0, "until_ms":30, "screens_only":false,
+        "session_sha256":"session", "frame_digest":"frames", "labels":[]
+    }))
+    .unwrap();
+    let mut rows = BTreeMap::new();
+    let mut points = Vec::new();
+    for (t, hp, npc) in [(0, "9", "4"), (10, "9", "5"), (20, "8", "5")] {
+        for (name, value, outcome) in [("player_hp", hp, "read"), ("npc_hp", npc, "control_only")] {
+            let id = format!("{name}-{t}");
+            rows.insert(
+                id.clone(),
+                Observation {
+                    id,
+                    start: 1,
+                    t_ms: t,
+                    label: format!("hud.{name}"),
+                    value: Some(value.into()),
+                    outcome: outcome.into(),
+                },
+            );
+        }
+        points.push(serde_json::json!({
+            "id":format!("player_hp-{t}"), "control":format!("npc_hp-{t}"),
+            "t_ms":t, "value":hp, "other":npc
+        }));
+    }
+    let label: Label = serde_json::from_value(serde_json::json!({
+        "label":"hud.player_hp", "status":"mapped",
+        "controls":{"rival":[points[0], points[1]], "target":[points[1], points[2]]}
+    }))
+    .unwrap();
+    let check = |rows: &BTreeMap<String, Observation>| {
+        controlled(&source, &label, "npc_hp", rows, &["9".into(), "8".into()])
+    };
+    assert!(check(&rows));
+    rows.get_mut("player_hp-0").unwrap().outcome = "control_only".into();
+    assert!(!check(&rows));
+    rows.get_mut("player_hp-0").unwrap().outcome = "read".into();
+    rows.get_mut("npc_hp-10").unwrap().outcome = "ocr_disagreement".into();
+    assert!(!check(&rows));
 }
 
 fn role_control(wanted: &Wanted, decision: &Decision) -> Result<&'static str, String> {

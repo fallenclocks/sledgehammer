@@ -28,6 +28,8 @@ The server advertises its tools immediately. The first `game_start({})` begins t
 
 An example request is “Start an offline investigation of this folder. Read the available file lists and pick the next open goal. Tell me when the phase changes and which questions still need a recording.” The folder pass launches no game. A file count, a model suggestion and a verified role have different meanings. See the [evidence and rehearsal guide](DISCOVERY-REHEARSAL.md).
 
+For “here is the install, build the FableExt library”, use the [offline preparation command](LIBRARY.md#prepare-a-private-fableext-library) with `--json`. Report coverage by requested role, the remaining requirements, the separate consumer checks and one next observation when useful. A folder scan can finish with an empty result. Only a `private` result has a current table, and it carries no release authority. A later recording or live test requires separate authorization.
+
 After `ready`, use the following example calls one at a time. Substitute a listed native module and an RVA from its search results.
 
 ```text

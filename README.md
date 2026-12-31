@@ -54,6 +54,8 @@ if ($run.status -eq 'ready') {
 
 The [folder pass](docs/AUTOPILOT.md#start-with-a-game-folder) starts without a manifest, a running game or an AI account. It looks for systems such as money, health and relationships using names in the files. The private `files.md` links to suggestions and their evidence. To let your AI model investigate, [connect it over MCP](docs/AI-ASSISTANTS.md#start-with-a-game-folder) and ask “How does this game save progress?” See [the rehearsal guide](docs/DISCOVERY-REHEARSAL.md) for what the results establish.
 
+For a private [FableExt address library](docs/LIBRARY.md#prepare-a-private-fableext-library), start with `python scripts/discovery/prepare.py 'D:\Games\Example' --framework 'C:\dev\fable-ext' --watch` after building both tools. The same command can add saved observations, check a candidate against the exact executable and list what remains unverified. It never starts the game.
+
 ## Ask a game a question
 
 | You want to know | Command | Game running? |

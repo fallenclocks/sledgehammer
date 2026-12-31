@@ -35,6 +35,46 @@ Each rehearsal prints a new output folder under `.sledgehammer-local`. Keep the 
 
 The social fixture changes households, shifts, days off and reaction time across paired populations. It scores identified people, ties and transitions separately. Repeated visits are weaker evidence than a household change. A paid shift must withstand customer and commuter controls. A witness reaction must persist without a matching remote reaction. A missing or ambiguous person stays unresolved. The observations include simulated event markers. Finding these events in a real game is a separate problem.
 
+### Repeat the folder test
+
+Use the release binaries above, including `examples/hud_fixture.exe`, and a compatible release build of `fablex.exe`. Start the [private folder workflow](LIBRARY.md#prepare-a-private-fableext-library) with two independently generated copies of each synthetic build.
+
+```powershell
+python scripts/discovery/deterministic.py --framework C:\dev\fable-ext --seed 270 --repeat 2
+python scripts/discovery/deterministic.py --framework C:\dev\fable-ext --seed 270 --repeat 2 --windows-ocr
+```
+
+The seed controls the layout, values and wording. The first command supplies exact labels. The second uses the installed Windows OCR engine on the rendered images. Both create menu and idle type reports and call the real discovery and consumer executables. The second build moves its objects on every launch, so a field must still be reachable through the correct root and intermediate pointer. All inputs are simulated and private.
+
+The test checks the empty folder result, two insufficient launches, a third launch held out for testing, duplicate and reversed imports, an interrupted review, recovery, a contradiction and a patch. It compares the ID set and every offset with the generated layout. Two identical health fields must remain unresolved in the first build. A distinct NPC control and a diverging display copy let the second build identify the player's field. A fourth launch removes the earlier reads in both builds.
+
+Each third-launch draft also goes through FableExt's merge, validation and readiness commands on a fresh private copy. The test checks every requested role separately from support IDs and confirms that a stale canary fails. Any release approval or change to the shipped table fails the rehearsal.
+
+Read `comparison.json` in the printed directory. Each repetition has its own `score.json` with executable, input, evidence and table hashes. Scores must be byte-identical for the same seed, tools, fonts and renderer. Tool changes and other seeds can legitimately change the hashes. A repeatable result on this fixture does not measure accuracy on an unfamiliar Windows title.
+
+Each generated recording contains a `reading-differences.json`. It lists every omitted, mistaken or extra number with the frame time and the reason a reading was withheld, when available. A wrong number fails the test. An omission counts as missed even when there is enough remaining evidence to select the correct address.
+
+The comparison scores two targets after the first and second launches, at holdout with three levels of type names and after a contradiction. That gives 12 decisions per build. The holdout variants reuse observations. They measure sensitivity to type names and cannot count as three independent trials. With both builds, expect nine correct reads across the variants and 15 required abstentions. No manual answers, wrong reads or missed targets should appear. The first two builds exercise three distinct successful reads in total.
+
+### Prepare an independent assessment
+
+Use a separate evaluator to select an authorized recording and fix the expected outcomes before running discovery. Keep the reference and outputs local. For an independent test, the operator running discovery must have access only to the plan, the recording and the ordinary framework inputs. A single operator can rehearse this protocol on generated data. The tool never certifies independence.
+
+1. The evaluator creates a `sledgehammer.trial-reference/1` document with the exact `build` and `wanted_sha256`, a private `nonce` of 64 lowercase hex digits, `exposure` (`synthetic`, `familiar` or `unseen_reported`) and `cases`. Each case has a short opaque key, one of the six required `target` roles, a type-name `profile` and an `expected` value. Use `null` when the correct decision is to withhold an answer. For an address use a nonnegative integer. For a field use an object with `root`, `steps`, `offset` and `type`. The available profiles are `named`, `fields_only`, `partial`, `anonymous` and `unknown`.
+2. Freeze the reference. Share the resulting plan and retain its printed digest. The plan hides expected outcomes. For one profile and one case per target, the operator can run `collect` on the workspace printed by `prepare.py`. Record the actual number of manual interventions. Collection uses the active output only, checks the evidence and exact-build validation, and binds each prediction to its sources. An incomplete, failed or stale run must be investigated before scoring.
+3. The operator submits predictions. The evaluator retains the printed submission digest before opening the outcomes. Score against that digest. Each output must be a new file.
+
+```powershell
+python scripts/discovery/assessment.py freeze --reference $reference --out $plan
+python scripts/discovery/assessment.py collect --plan $plan --workspace $workspace --manual-actions $count --out $observed
+python scripts/discovery/assessment.py submit --plan $plan --observed $observed --out $submission
+python scripts/discovery/assessment.py score --plan $plan --submission $submission --receipt $digest --reference $reference --out $score
+```
+
+Use a separate plan for each condition when collecting from individual workspaces. The multi-stage rehearsal instead captures each result before the next launch replaces it. To supply those observations directly, use `sledgehammer.trial-observations/1` with `plan_sha256`, `build`, `wanted_sha256`, the measured `manual_actions` count and a `choices` map. Include every case, with `null` for abstention. An optional `prepared_sha256` map must cover the same cases. Neither a source digest nor a reported action count establishes independence.
+
+A wrong address, an incorrect pointer step or an answer where the evidence requires abstention counts as `wrong`. A missing positive counts as `missed`. A correct abstention counts as `withheld`. Review every entry in `errors`. The digests detect changed inputs. They cannot establish the timing of a freeze, independence or release readiness. The [lifecycle tests](#two-builds-and-the-consumer) assess event behavior separately from these location checks.
+
 ### Two builds and the consumer
 
 Point the following commands at a compatible FableExt checkout. The consumer binary and manifest belong to that checkout. These commands create test tables in the rehearsal folder and leave the consumer's real table alone.

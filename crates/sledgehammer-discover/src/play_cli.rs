@@ -157,7 +157,7 @@ fn run(request: &Request) -> Result<ExitCode, String> {
         &sizes,
         &say,
     )?;
-    write_pretty_json_atomic(&file("learned.json").to_string_lossy(), &learned)?;
+    write_pretty_json_atomic(file("learned.json"), &learned)?;
     let page = page(&learned, &session, &names, &pictures(&request.folder)?);
     std::fs::write(file("learned.md"), &page).map_err(|e| e.to_string())?;
     println!("{page}");

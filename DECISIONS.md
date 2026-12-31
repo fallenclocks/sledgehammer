@@ -45,3 +45,10 @@
 - A review packet binds the private baseline and anonymous citations before any reply. Only the synthetic type generator and held-out lifecycle traces can score those examples. Suggestions on unjudged data stay hypotheses even when the model agrees with the rules.
 - Choose the review control from the unordered pair of roles. Using the preferred role alone leaked the baseline between balance and price. Preserve contrary fields within the citation budget and order class evidence by its visible contents.
 - In the MCP simulations, a second on the fake clock can pass in one real millisecond. Both test links wait for the fake launcher's own generation marker on the wall clock. The production boot and consent limits stay unchanged.
+
+## Private preparation and repeatable assessment
+
+- Keep a single writer per installation. Invalidate `current.json` before offline work, remember evidence by exact build and recheck opted-in recording roots on retries. A contradictory launch, changed input or failed consumer check must never restore a historical draft.
+- Count requested roles separately from alternatives, system hints and the supporting IDs of an object path. Compare every path component with the held observations. A detached number needs one spatially consistent label on both OCR scales. A selected NPC can supply a control only. Automatic evidence cannot add a writable item recipe.
+- Keep the real consumer's structural validation, readiness and release authority separate. Lock the reference before collecting predictions, bind predictions before scoring and count wrong, missed and correctly withheld results separately. Different naming conditions on one recording share evidence. Neither repeatability nor a digest establishes independent testing.
+- The Desktop crate has a separate Cargo workspace. Resolve and test its lockfile whenever a shared crate adds a dependency, even if all root workspace jobs pass.

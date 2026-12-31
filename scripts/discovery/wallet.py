@@ -22,33 +22,42 @@ def setup(root, tools, version):
     return game, base, fingerprint(game / "WalletFixture.exe")
 
 
-def record(folder, tools, build, version, launch):
-    slots = [17, 32, 48, 54, 70, 86, 105] if version == 1 else [97, 31, 58, 69, 40, 26, 13]
+def record(folder, tools, build, version, launch, *, layout=None, separate_health=False,
+           vocabulary=("Gold", "HP"), shift=0, indirect=False):
+    slots = layout or ([17, 32, 48, 54, 70, 86, 105] if version == 1 else [97, 31, 58, 69, 40, 26, 13])
     pictures, frames, rows, lines = [], [], [], []
     for i in range(15):
         # Isolated interventions in simulation. NPC selection changes, then the panel closes.
-        gold = 460 + launch * 31 + (i // 2) * 7
-        price = 125 + launch * 21 + ((i + 1) // 2) * 3
-        hp = 325 + launch * 15 - (i // 3) * 6
-        other = 208 - launch * 8 + ((i + 1) // 3) * 5 + (i // 5) * 19
+        gold = 460 + launch * 31 + (i // 2) * 7 + shift
+        price = 125 + launch * 21 + ((i + 1) // 2) * 3 + shift // 3
+        hp = 325 + launch * 15 - (i // 3) * 6 + shift // 2
+        other = 208 - launch * 8 + ((i + 1) // 3) * 5 + (i // 5) * 19 + shift // 4
         limit = 650 + launch * 19
-        displayed = [f"Player Gold {gold}", f"Price {price}", f"Player HP {hp}", f"Max HP {limit}"]
+        money, vitality = vocabulary
+        displayed = [f"Player {money} {gold}", f"Price {price}", f"Player {vitality} {hp}", f"Max HP {limit}"]
         if i < 12:
-            displayed.append(f"NPC HP {other}")
+            displayed.append(f"NPC {vitality} {other}")
         if launch >= 3:
             displayed = displayed[2:] + displayed[:2]
         lines.append([*displayed, "Buy"])
         row = [0] * 128
         wealth = gold if launch != 4 else 897 + i
         mirror = gold if launch in (1, 4) else 725 + i
-        for slot, value in zip(slots, (wealth, price, hp, hp, other, limit, mirror), strict=True):
+        # A second control lets a display copy diverge after discovery. The
+        # fourth launch switches the true location, invalidating the old route.
+        health = 873 + i if separate_health and launch == 4 else hp
+        duplicate = 672 + i if separate_health and launch in (2, 3) else hp
+        for slot, value in zip(slots, (wealth, price, health, duplicate, other, limit, mirror), strict=True):
             row[slot] = value
         rows.append(row)
         name = f"frames/{i}.jpg"
         frames.append(dict(path=str(folder / name), lines=lines[-1]))
         pictures.append(dict(type="frame", captured_ms=i * 1000 + 500, file=name,
                              game_window=True, session=f"shop-{launch}", written_ms=i * 1000 + 600, keep="rolling"))
-    invoke([tools / "examples/hud_fixture.exe", folder], dict(build=build, start=launch, rows=rows, installed=True))
+    payload = dict(build=build, start=launch, rows=rows, installed=True)
+    if indirect:
+        payload["indirect"] = True
+    invoke([tools / "examples/hud_fixture.exe", folder], payload)
     (folder / "frames").mkdir()
     invoke(powershell("render.ps1"), dict(frames=frames, font="Calibri" if launch >= 3 else "Arial",
                                          x=91 if launch >= 3 else 25))
