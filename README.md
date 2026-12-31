@@ -157,6 +157,7 @@ Rust stable with the MSVC toolchain (`x86_64-pc-windows-msvc`). Pure-Rust crates
 ```
 cargo test --workspace
 scripts/content-guard.sh
+python3 scripts/check-docs.py
 python3 scripts/release-guard.py deps
 python3 scripts/release-guard.py provenance
 pwsh -File scripts/check-proxy-exports.ps1   # Windows, MSVC developer prompt

@@ -85,6 +85,21 @@ Start with the [read-only investigation workflow](INVESTIGATIONS.md), including 
 
 [`sqlite`](SQLITE.md) finds the SQLite library inside a game's program file, its version and its functions, with no signature: SQLite carries a list of its own functions whose order never changes.
 
+### Smaller commands
+
+These answer one narrow question each. All of them read files only, except that `propagate` also writes leads into your project.
+
+| Command | What it tells you |
+| --- | --- |
+| `self-check <game.exe>` | Whether discovery works on this program: it samples functions, proposes signatures for them and checks that they lead back |
+| `rtti-trust --exe <game.exe>` | Whether the class names in the program can be relied on for matching. Scrambled names count only with `--against <other.exe>`, when they repeat in a second build |
+| `fog --exe <game.exe>` | Where reading the file has to stop without guessing: jumps and calls whose target is worked out at run time, and bytes that do not decode |
+| `propagate --project <dir> --exe <game.exe>` | Which other functions handle the same type, starting from the goals you have already observed or approved. The results are leads and approve nothing |
+| `lifecycle <os-events.json>` | Which function stands for a save, or for a load with `--kind load`, from the file accesses in a recording. `--test` checks the choice on a second session |
+| `import-marks --marks <session.jsonl> ...` | Nothing by itself: it turns a framework's marks of when an action happened into a plan for [labelled trials](DIFFERENTIAL.md) |
+
+`sledgehammer-discover help` lists their options.
+
 ## From a lead to a reviewed ID
 
 Use [differential discovery](DIFFERENTIAL.md) to rank locations from labeled training sessions, [inspect structural evidence](STRUCTURE.md) (including the opt-in managed Ghidra 12.2 + Temurin JDK 25 `toolchain`, bounded P-Code `decompile`, clean-room live structural metadata harvesting, two-build `struct-diff`, `rtti-targets`, and `object-graph`) and freeze a prediction for a fresh session. Import reflection and property schemas with [`read-reflection`](READERS.md), synthesize orthogonal locators and structure-assisted repairs with `synth-locators` and `patch-diff` under [signature agreement rules](AGREEMENT.md), compile stripped O(1) runtime tables with `compile-runtime`, and run the [framework acceptance suite](INVESTIGATIONS.md#run-the-acceptance-suite) with the sibling Fable-EXT checkout and [controlled benchmark](BENCHMARK.md). [Conflicting signatures](AGREEMENT.md) block automatic migration.
