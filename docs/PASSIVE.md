@@ -1,5 +1,7 @@
 # Passive discovery
 
+New to Sledgehammer? Read [Start here](START-HERE.md) first.
+
 Start with the installation. Take one data snapshot if the files leave useful questions open. Record ordinary play when the question depends on a visible change, such as a cost or a counter going down. None of these commands starts the game, sends input, requires a model service or approves results.
 
 For a single folder command and automatic offline progress, start with [`game --watch`](AUTOPILOT.md#start-with-a-game-folder). Use the stages below when you want to compare sources, add a snapshot or review an authorized recording. Keep the working directory private. It can include frame images, narration, raw memory, logs and build-specific addresses.

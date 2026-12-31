@@ -28,33 +28,19 @@ Mods never see Sledgehammer. They build on their framework's own API.
 
 ## Try it
 
-You need Rust stable with the MSVC toolchain. The first command needs no game and no AI account: it opens the desktop app with a made-up investigation.
-
-```powershell
-cargo run --locked --manifest-path crates/sledgehammer-desktop/Cargo.toml --target-dir target -- --demo ledger
-```
-
-Then point it at a game you own. This reads the files, starts nothing and lists what to try first:
+You need Rust stable with the MSVC toolchain. Give the tool the folder of a single-player game you own. It reads the files, starts nothing and lists what to try first:
 
 ```powershell
 cargo run --release -p sledgehammer-discover -- first-look "D:\Games\Example"
 ```
 
-For a resumable offline investigation, build the folder tools once and give them the installation directory. The optional [Blood monitor](docs/PASSIVE.md#build-once) shows progress on a second screen. If it is missing, the terminal still works.
+**[Start here](docs/START-HERE.md)** goes on from there with a free game: from its folder to the function that adds money, and to the same function after an update.
+
+To look around without any game, open the desktop app with a made-up investigation:
 
 ```powershell
-cargo build --locked --release -p sledgehammer-discover -p sledgehammer-autopilot -p sledgehammer-mcp
-$run = .\target\release\sledgehammer-discover.exe game 'D:\Games\Example' --watch --json | ConvertFrom-Json
-$run.status
-$run.next_action
-if ($run.status -eq 'ready') {
-    Get-Content (Join-Path $run.local.discovery 'files.md')
-}
+cargo run --locked --manifest-path crates/sledgehammer-desktop/Cargo.toml --target-dir target -- --demo ledger
 ```
-
-The [folder pass](docs/AUTOPILOT.md#start-with-a-game-folder) starts without a manifest, a running game or an AI account. It looks for systems such as money, health and relationships using names in the files. The private `files.md` links to suggestions and their evidence. To let your AI model investigate, [connect it over MCP](docs/AI-ASSISTANTS.md#start-with-a-game-folder) and ask “How does this game save progress?” See [the rehearsal guide](docs/DISCOVERY-REHEARSAL.md) for what the results establish.
-
-For a private [FableExt address library](docs/LIBRARY.md#prepare-a-private-fableext-library), start with `python scripts/discovery/prepare.py 'D:\Games\Example' --framework 'C:\dev\fable-ext' --watch` after building both tools. The same command can add saved observations, check a candidate against the exact executable and list what remains unverified. It never starts the game.
 
 ## Ask a game a question
 
@@ -143,8 +129,9 @@ In each test, one of the roughly 2,600 graded finds that the tool called sure wa
 
 | I want to | Read |
 | --- | --- |
-| Map a new game | [First look](docs/FIRST-LOOK.md), [finding things](docs/FINDING-THINGS.md), [offline index](docs/OFFLINE-INDEX.md) |
-| Work with an AI model | [AI assistants](docs/AI-ASSISTANTS.md), [Autopilot](docs/AUTOPILOT.md), [run directions](run-directions/README.md) |
+| Learn how it works | [Start here](docs/START-HERE.md) |
+| Map a new game | [First look](docs/FIRST-LOOK.md), [the folder pass](docs/AUTOPILOT.md#start-with-a-game-folder), [address library](docs/LIBRARY.md), [finding things](docs/FINDING-THINGS.md), [offline index](docs/OFFLINE-INDEX.md) |
+| Work with an AI model | [AI assistants](docs/AI-ASSISTANTS.md#start-with-a-game-folder), [Autopilot](docs/AUTOPILOT.md), [run directions](run-directions/README.md) |
 | Use the Windows app | [Desktop](docs/DESKTOP.md), [workbench](docs/WORKBENCH.md) |
 | Connect my framework | [Frameworks](docs/FRAMEWORKS.md), [address packages](docs/ADDRESS-PACKAGES.md), [Mini EXT starter](examples/mini-ext/README.md) |
 | Prove what a function does | [Investigations](docs/INVESTIGATIONS.md), [labelled trials](docs/DIFFERENTIAL.md), [comparisons](docs/COMPARISONS.md) |
