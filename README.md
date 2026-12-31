@@ -116,7 +116,7 @@ We mapped an old version of Cyberpunk 2077, hid the class names and looked for t
   <img src="docs/art/update-test-light.svg" alt="Blind test: from version 2.21 to 2.31, 1,473 of 1,698 classes were found again (87%) and 4 were wrong; from 2.21 to 2.51, 1,344 of 1,685 (80%) and 10 were wrong. Improved since, not blind: 1,519 (89%) with 6 wrong, and 1,420 (84%) with 15 wrong." width="100%">
 </picture>
 
-In each test, one of the roughly 2,600 graded finds that the tool called sure was wrong. The rules of the blind test had been tuned on 2.31 and 2.51, but not on 2.21. The hard part is what an update itself changed: of 103 such classes in 2.51, the blind test found 53 and the improved rules find 75. This is one game, and only a version that nobody has looked at yet can show how much of the gain holds elsewhere. [All the numbers](docs/LIVING-WORLD.md#measured).
+In each test, one of the roughly 2,600 graded finds that the tool called sure was wrong. The rules of the blind test had been tuned on 2.31 and 2.51, but not on 2.21. The hard part is what an update itself changed: of 103 such classes in 2.51, the blind test found 53 and the improved rules find 75. This is one game, and only a version that nobody has looked at yet can show how much of the gain holds elsewhere. [All the numbers](docs/LIVING-WORLD-DETAILS.md#measured).
 
 ## The rules it keeps
 

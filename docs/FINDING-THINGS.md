@@ -153,7 +153,7 @@ if ($LASTEXITCODE -in 0,2) { Start-Process "D:\Research\Example\report.html" }
 
 Reopen `report.html` offline without scanning. [The report guide](OFFLINE-INDEX.md#open-a-private-discovery-report) explains coverage, search, verification and partial results. Share only the snapshot's `counts.json`.
 
-With matching leaf recordings, [compare naming suggestions](OFFLINE-INDEX.md#compare-naming-suggestions) on a reproducible sample. Review direct evidence and added context side by side, follow citations and save private ratings.
+With matching leaf recordings, [compare naming suggestions](NAMING-REVIEW.md#compare-naming-suggestions) on a reproducible sample. Review direct evidence and added context side by side, follow citations and save private ratings.
 
 ## Exact name lookup
 
