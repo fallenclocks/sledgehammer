@@ -149,6 +149,8 @@ On Windows with Python 3.11+ and MSVC x64, run from the repository root.
 ```powershell
 cargo build --release --locked -p sledgehammer-discover --bin sledgehammer-discover
 python scripts/benchmark/replay_fixture.py --seed 270
+python scripts/benchmark/replay_fixture.py --seed 85 --variant thunked
+python scripts/benchmark/replay_fixture.py --seed 1101 --variant scrambled-rtti
 ```
 
 The script generates two versions of a program for each of six compiler and type-name conditions.
@@ -159,6 +161,13 @@ timestamps can change the executable digests on a later build. Compare the two r
 pair. To compare another trusted discovery executable on those same files, pass `--compare-tool PATH`.
 For a shorter check, pass `--variant plain --variant scrambled-rtti --variant no-rtti`.
 
+Keep the private run folder to check a later version of the matcher against the exact same inputs.
+`python scripts/benchmark/replay_fixture.py --reuse <path-to-score.json>` needs no compiler. It copies
+the two binaries, their two maps and the generated reference into a fresh private folder, checks all
+five digests, then reruns both passes. The receipt supplies the seed, module count and available
+variants. Choose a subset with `--variant`. Use a trusted local receipt and discovery tool. A digest
+detects an input changed since scoring, but cannot authenticate a rewritten receipt.
+
 Open the printed `score.json` and compare `functions`, `exact`, `wrong_by_reason` and `reflection`.
 Each listed address with a generated function counts once. The coverage table in
 `first/matches-scored.json` also counts symbols at addresses the matcher missed. Folded symbols can
@@ -167,6 +176,25 @@ identities stay fixed across builds. A removed function paired with a similarly 
 wrong. The command fails on changed reports, inconsistent inputs or incorrect exact matches.
 Non-exact mistakes and reflection decoys remain visible even on a successful run. Repeating the same
 mistake gives no additional evidence for an address.
+
+The second command exercises the dispatcher regression in the Windows match job. A shared caller
+and identical normalized bodies once made a pair look exact even when their helpers disagreed.
+Each pass now builds independent address databases for both inputs. It migrates the first database
+with both images and again with the old database alone. The first path must reproduce the standalone
+match report after removing the added old IDs. Both paths must preserve every carried ID, quarantine
+every withheld ID at zero, and reproduce the second build's active records, including vtables.
+The scorer checks the database-only matches against the same private reference and fails the run on
+any wrong exact answer in either mode. Look at `migration.with_image` and `migration.db_only` in
+`score.json` for the number of IDs carried, held and newly allocated. An empty exact count means
+the matcher abstained on every generated function in that category.
+
+The third command catches an ordering problem. The behaviour pass caps its list of candidates.
+At the cutoff, two helpers can have equal preliminary weights. Ranking those ties by address in
+both modes keeps the same runner-up and confidence margin. Fresh IDs still follow the indexer's
+allocation order. The Windows job runs both regression commands.
+
+An ID carried by a non-exact pass can still be wrong. The generated databases are private test
+artifacts. They grant no release authority.
 
 ### Other static benchmarks
 

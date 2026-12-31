@@ -44,7 +44,7 @@ pub const MIN_REGISTRY_ENTRIES: usize = 8;
 const TABLE_STRIDES: [usize; 5] = [16, 24, 32, 40, 48];
 
 /// Vtable slots read per class.
-const MAX_SLOTS: u32 = 512;
+pub const MAX_SLOTS: u32 = 512;
 
 /// Size and layout of the image.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

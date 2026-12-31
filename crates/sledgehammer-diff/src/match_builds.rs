@@ -9,6 +9,9 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use sledgehammer_scan::anchor::is_valid_sha256;
 use sledgehammer_scan::pe::PeImage;
+use sledgehammer_scan::rtti::{
+    assess_rtti_trust, assess_rtti_trust_pair, enumerate_classes, RttiTrust,
+};
 use sledgehammer_scan::rva::Rva;
 
 use sledgehammer_index::address_db::{
@@ -54,7 +57,7 @@ pub enum MatchReason {
     /// Reports written before the grade changed say `exact_unique_strings`.
     #[serde(alias = "exact_unique_strings")]
     UniqueStrings,
-    /// Matched by a globally unique `(mnemonic_hash, cfg_hash, const_hash)` (`size >= 16`).
+    /// Matched by a unique body, control-flow and constant fingerprint with no mnemonic twin.
     ExactFingerprint,
     /// Matched by iterative bijective call-graph wave propagation.
     CallGraphWave,
@@ -140,8 +143,8 @@ pub struct MatchCounts {
     /// `ambiguous`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub contested_exact: usize,
-    /// Pairs undone because the matched neighbours of the old function did not
-    /// line up with those of its partner (counted in `ambiguous`).
+    /// Pairs undone because the neighbours of the old function did not line up
+    /// with those of its partner (counted in `ambiguous`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub contradicted: usize,
 }
@@ -578,7 +581,7 @@ impl<'a> MatchState<'a> {
         }
     }
 
-    /// Pass 1d: matches globally unique `(mnemonic_hash, cfg_hash, const_hash)` for
+    /// Pass 1d: matches globally unique `(body_hash, cfg_hash, const_hash)` for
     /// non-trivial functions (`size >= 16` bytes).
     fn pass_exact_fingerprint(&mut self) {
         let coarse_counts = |fns: &[&FunctionRecord]| {
@@ -597,13 +600,8 @@ impl<'a> MatchState<'a> {
             if f.fingerprint.body_hash == 0 {
                 continue;
             }
-            let key = (
-                f.fingerprint.body_hash,
-                f.fingerprint.cfg_hash,
-                f.fingerprint.const_hash,
-            );
             old_by_fp
-                .entry(key)
+                .entry(body_key(f))
                 .and_modify(|slot| *slot = None)
                 .or_insert(Some(u));
         }
@@ -613,13 +611,8 @@ impl<'a> MatchState<'a> {
             if f.fingerprint.body_hash == 0 {
                 continue;
             }
-            let key = (
-                f.fingerprint.body_hash,
-                f.fingerprint.cfg_hash,
-                f.fingerprint.const_hash,
-            );
             new_by_fp
-                .entry(key)
+                .entry(body_key(f))
                 .and_modify(|slot| *slot = None)
                 .or_insert(Some(v));
         }
@@ -632,11 +625,7 @@ impl<'a> MatchState<'a> {
             if f.size < MIN_EXACT_FP_BYTES || f.fingerprint.body_hash == 0 {
                 continue;
             }
-            let key = (
-                f.fingerprint.body_hash,
-                f.fingerprint.cfg_hash,
-                f.fingerprint.const_hash,
-            );
+            let key = body_key(f);
             if old_by_fp.get(&key).copied().flatten() == Some(u) {
                 if let Some(Some(v)) = new_by_fp.get(&key).copied() {
                     // A body is only a name when no function in either build comes
@@ -653,6 +642,23 @@ impl<'a> MatchState<'a> {
                         self.commit(u, v, MatchReason::ExactFingerprint, 85, 85);
                     }
                 }
+            }
+        }
+    }
+
+    /// An old database stores callee counts, not edges. When changing builds without
+    /// the old image, do not transfer a multi-target function's ID on its body alone.
+    fn hold_unchecked_dispatchers(&mut self) {
+        for (u, slot) in self.old_match.iter_mut().enumerate() {
+            let Some(hit) = *slot else { continue };
+            let v = hit.new_idx;
+            if hit.reason == MatchReason::ExactFingerprint
+                && self.old_fns[u].fingerprint.callee_degree >= 2
+                && self.new_fns[v].fingerprint.callee_degree >= 2
+            {
+                *slot = None;
+                self.new_matched_to[v] = None;
+                self.ambiguous_flag[u] = true;
             }
         }
     }
@@ -739,7 +745,21 @@ impl<'a> MatchState<'a> {
                 );
                 let unsupported =
                     final_check && round == 0 && body_only && has_callers && agree_callers == 0;
-                if contradicted || unsupported || absorbed() {
+                // Call destinations are deliberately absent from the body hash. A
+                // common caller can vouch for two different dispatchers. Check the
+                // callees before the pair itself can seed the graph wave.
+                let different_targets = !final_check
+                    && hit.reason == MatchReason::ExactFingerprint
+                    && agree == agree_callers
+                    && callee_bodies_disagree(
+                        &self.old_fns,
+                        &old_adj.callees[u],
+                        u,
+                        &self.new_fns,
+                        &new_adj.callees[v],
+                        v,
+                    );
+                if contradicted || unsupported || different_targets || absorbed() {
                     undo.push((u, v));
                 }
             }
@@ -1194,6 +1214,42 @@ impl<'a> MatchState<'a> {
     }
 }
 
+fn body_key(f: &FunctionRecord) -> (u64, u64, u64) {
+    let fp = &f.fingerprint;
+    (fp.body_hash, fp.cfg_hash, fp.const_hash)
+}
+
+/// A strict majority of the distinct known callee bodies on *both* sides
+/// disappeared. Ignore self calls, missing fingerprints and repeated copies of
+/// the same helper. A single body on either side is too little evidence.
+fn callee_bodies_disagree(
+    old: &[&FunctionRecord],
+    old_targets: &[u32],
+    u: usize,
+    new: &[&FunctionRecord],
+    new_targets: &[u32],
+    v: usize,
+) -> bool {
+    if old_targets.len().min(new_targets.len()) < 2 {
+        return false;
+    }
+    let bodies = |fns: &[&FunctionRecord], targets: &[u32], caller: usize| {
+        let mut keys: Vec<_> = targets
+            .iter()
+            .map(|&i| i as usize)
+            .filter(|&i| i != caller && fns[i].fingerprint.body_hash != 0)
+            .map(|i| body_key(fns[i]))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    };
+    let a = bodies(old, old_targets, u);
+    let b = bodies(new, new_targets, v);
+    let smaller = a.len().min(b.len());
+    smaller >= 2 && a.iter().filter(|k| b.binary_search(k).is_ok()).count() * 2 < smaller
+}
+
 /// `true` when `b` (in build B) looks more like an unmatched caller `x` of `a` (in
 /// build A) than like `a`: B inlined `a` into `x`, and `x` now carries `a`'s strings
 /// or body. Evidence for `b` being `x`: functions that call `x` but not `a` whose
@@ -1611,6 +1667,14 @@ impl HarvestedPair {
     }
 }
 
+fn excluded_passes(trust: RttiTrust) -> &'static [MatchReason] {
+    if trust.allows_rtti_slot_road() {
+        &[]
+    } else {
+        &[MatchReason::ExactRttiSlot]
+    }
+}
+
 /// Runs the whole-binary matcher over two already-harvested images so callers matching
 /// multiple reference libraries against one game avoid re-harvesting the game image.
 /// `behaviour` indexes the functions in address order; it may be empty.
@@ -1623,24 +1687,19 @@ pub(crate) fn match_harvested(
     old_fns.sort_unstable_by_key(|f| f.rva);
     let mut new_fns: Vec<&FunctionRecord> = new.db.functions.iter().collect();
     new_fns.sort_unstable_by_key(|f| f.rva);
-    let trust = sledgehammer_scan::rtti::assess_rtti_trust_pair(
+    let trust = assess_rtti_trust_pair(
         &old.db.build,
         &old.rtti_classes,
         &new.db.build,
         &new.rtti_classes,
     );
-    let held_out: &[MatchReason] = if trust.trust.allows_rtti_slot_road() {
-        &[]
-    } else {
-        &[MatchReason::ExactRttiSlot]
-    };
     run_passes_without(
         old_fns,
         new_fns,
         Some(&old.call_graph),
         &new.call_graph,
         behaviour,
-        held_out,
+        excluded_passes(trust.trust),
     )
     .finalize_report(old.db.build.clone(), new.db.build.clone(), false)
     .0
@@ -1690,20 +1749,46 @@ fn migrate_impl(
         .collect();
     active_old_fns.sort_unstable_by_key(|f| f.rva);
 
-    let new_fns_refs: Vec<&FunctionRecord> = new_harvest.db.functions.iter().collect();
+    // The behaviour pass breaks candidate ties by index before applying its cap.
+    // Match in the same RVA order as a standalone comparison, but keep the fresh
+    // database's allocation order for unpaired functions (leaves come last).
+    let fresh = &new_harvest.db.functions;
+    let mut new_order: Vec<usize> = (0..fresh.len()).collect();
+    new_order.sort_unstable_by_key(|&i| fresh[i].rva);
+    let new_fns_refs: Vec<_> = new_order.iter().map(|&i| &fresh[i]).collect();
 
     let behaviour = old_image.map_or_else(Vec::new, |old_image| {
         behaviour::pairs(old_image, &active_old_fns, new_image, &new_fns_refs)
     });
 
-    let (report, old_to_new, new_matched_to) = run_passes(
+    // A database by itself cannot establish stability for opaque type names.
+    let trust = if let Some(old) = old_image {
+        let classes = enumerate_classes(old, sledgehammer_index::catalog::MAX_SLOTS);
+        assess_rtti_trust_pair(
+            &old_build,
+            &classes,
+            &new_harvest.db.build,
+            &new_harvest.rtti_classes,
+        )
+        .trust
+    } else if old_build == new_harvest.db.build {
+        RttiTrust::Trusted
+    } else {
+        assess_rtti_trust(&new_harvest.db.build, &new_harvest.rtti_classes).trust
+    };
+    let mut matches = run_passes_without(
         active_old_fns.clone(),
         new_fns_refs,
         old_cg.as_ref(),
         &new_harvest.call_graph,
         &behaviour,
-    )
-    .finalize_report(old_build, new_harvest.db.build.clone(), true);
+        excluded_passes(trust),
+    );
+    if old_image.is_none() && old_build != new_harvest.db.build {
+        matches.hold_unchecked_dispatchers();
+    }
+    let (report, old_to_new, _) =
+        matches.finalize_report(old_build, new_harvest.db.build.clone(), true);
 
     let mut active_idx_by_id: HashMap<u64, usize> = HashMap::with_capacity(active_old_fns.len());
     for (idx, f) in active_old_fns.iter().enumerate() {
@@ -1716,12 +1801,15 @@ fn migrate_impl(
         .next_id
         .max(max_fn_id.max(max_vt_id).saturating_add(1));
 
+    let mut claimed = vec![false; fresh.len()];
     let mut migrated_functions =
         Vec::with_capacity(old_db.functions.len() + new_harvest.db.functions.len());
     for old_fn in &old_db.functions {
         if let Some(&active_idx) = active_idx_by_id.get(&old_fn.id) {
             if let Some(new_idx) = old_to_new[active_idx] {
-                let matched_new = &new_harvest.db.functions[new_idx];
+                let fresh_idx = new_order[new_idx];
+                claimed[fresh_idx] = true;
+                let matched_new = &fresh[fresh_idx];
                 migrated_functions.push(FunctionRecord {
                     id: old_fn.id,
                     rva: matched_new.rva,
@@ -1750,7 +1838,7 @@ fn migrate_impl(
     }
 
     for (new_idx, new_fn) in new_harvest.db.functions.iter().enumerate() {
-        if new_matched_to[new_idx].is_some() {
+        if claimed[new_idx] {
             continue;
         }
         let id = next_id;
@@ -1781,7 +1869,8 @@ fn migrate_impl(
 
     for old_vt in &old_db.vtables {
         let key = (old_vt.class_hash, old_vt.offset);
-        let unique_old = !old_vt.quarantined
+        let unique_old = trust.allows_rtti_slot_road()
+            && !old_vt.quarantined
             && old_vt.rva != 0
             && old_vt_counts.get(&key).copied().unwrap_or(0) == 1;
         if unique_old {
@@ -1841,6 +1930,8 @@ fn migrate_impl(
 
 /// Migrates `old_db` onto `new_image` (`new_sha256`) using Pass 1 structural and semantic
 /// anchors (without an old-build executable for call-graph wave propagation).
+/// Across builds a body alone cannot carry the ID of a function with multiple
+/// call targets. Supply the old image to compare those targets.
 ///
 /// Preserves every matched function's exact `id`, quarantines unmatched/ambiguous old IDs
 /// (`rva = 0, quarantined = true`), assigns fresh monotonic IDs (`next_id..`) to newly
@@ -1956,6 +2047,71 @@ mod tests {
         );
         assert_eq!(state.contradicted_by_behaviour, 1);
         assert!(state.ambiguous_flag[2]);
+    }
+
+    #[test]
+    fn a_shared_parent_cannot_certify_two_dispatchers_with_different_targets() {
+        // Parent 0 calls dispatcher 1, whose normalized body is unique in each build.
+        // The two versions each call three helpers. Only one body is shared.
+        let mut old = shaped(5, 8);
+        for (i, f) in old.iter_mut().enumerate() {
+            f.fingerprint.body_hash = 10 + i as u64;
+        }
+        old[1].fingerprint.mnemonic_hash = 12;
+        let mut new = old.clone();
+        new[3].fingerprint.body_hash += 100;
+        new[4].fingerprint.body_hash += 100;
+        let graph = adjacency(5, &[(0, 1), (1, 2), (1, 3), (1, 4)]);
+        let mut state = MatchState::new(old.iter().collect(), new.iter().collect());
+        state.commit(0, 0, MatchReason::ExactRegistry, 100, 100);
+        state.pass_exact_fingerprint();
+        assert_eq!(
+            state.old_match[1].unwrap().reason,
+            MatchReason::ExactFingerprint
+        );
+        state.drop_contradicted(&graph, &graph, false);
+        assert_eq!(state.contradicted, 1);
+        assert!(state.ambiguous_flag[1]);
+        assert!(state.new_matched_to[1].is_none());
+        state.pass_callgraph_wave(&graph, &graph);
+        assert!(state.old_match[1..].iter().all(Option::is_none));
+        assert!(state.old_match[0].is_some());
+
+        // A separately identified callee is evidence even if its body changed.
+        let mut state = MatchState::new(old.iter().collect(), new.iter().collect());
+        state.commit(0, 0, MatchReason::ExactRegistry, 100, 100);
+        state.commit(3, 3, MatchReason::ExactRttiSlot, 100, 100);
+        state.pass_exact_fingerprint();
+        state.drop_contradicted(&graph, &graph, false);
+        assert_eq!(state.old_match[1].unwrap().new_idx, 1);
+    }
+
+    #[test]
+    fn callee_check_counts_distinct_known_nonrecursive_bodies_and_allows_partial_edits() {
+        let functions = |hashes: [u64; 6]| {
+            let mut fns = shaped(6, 1);
+            for (f, hash) in fns.iter_mut().zip(hashes) {
+                f.fingerprint.body_hash = hash;
+            }
+            fns
+        };
+        let old = functions([9, 1, 2, 3, 3, 3]);
+        let disagree = |hashes| {
+            let new = functions(hashes);
+            let targets = [0, 1, 2, 3, 4, 5];
+            super::callee_bodies_disagree(
+                &old.iter().collect::<Vec<_>>(),
+                &targets,
+                0,
+                &new.iter().collect::<Vec<_>>(),
+                &targets,
+                0,
+            )
+        };
+        assert!(disagree([9, 4, 5, 3, 3, 3])); // copies and self calls cannot pad the vote
+        assert!(!disagree([9, 4, 0, 0, 0, 0])); // too little known
+        assert!(!disagree([9, 3, 4, 0, 0, 0])); // half the smaller set survived
+        assert!(!disagree([9, 3, 2, 1, 6, 7])); // reordered with additions
     }
 
     #[test]

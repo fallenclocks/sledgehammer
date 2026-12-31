@@ -899,6 +899,129 @@ fn match_builds_fails_closed_on_callgraph_wave_conflict() {
 }
 
 #[test]
+fn one_repeated_opaque_name_cannot_transfer_a_table_or_slot() {
+    // One type happens to keep its spelling while the others change. A lone
+    // collision must not recover an otherwise unstable set of names.
+    let build = |changed: bool| {
+        let mut bytes = sledgehammer_scan::mock_world::MockWorld::new(0, 0).image_file();
+        let names: Vec<_> = bytes
+            .windows(4)
+            .enumerate()
+            .filter_map(|(i, w)| (w == b".?AV" || w == b".?AU").then_some(i))
+            .collect();
+        assert!(names.len() >= 4);
+        for (i, start) in names.into_iter().enumerate() {
+            let prefix = if changed && i > 0 { b"next" } else { b"base" };
+            bytes[start..start + 4].copy_from_slice(prefix);
+        }
+        bytes
+    };
+    let (a, b) = (build(false), build(true));
+    let (old, new) = (
+        PeImage::from_file_bytes(&a).unwrap(),
+        PeImage::from_file_bytes(&b).unwrap(),
+    );
+    let (a_sha, b_sha) = (sha256_hex(&a), sha256_hex(&b));
+    let db = build_address_db(&old, &a_sha).unwrap();
+    let fresh = build_address_db(&new, &b_sha).unwrap();
+    assert!(db
+        .vtables
+        .iter()
+        .any(|t| fresh.vtables.iter().any(|n| n.class_hash == t.class_hash)));
+    let direct = match_builds(&old, &a_sha, &new, &b_sha).unwrap();
+    let (migrated, mut report) =
+        migrate_address_db_with_old_image(&db, &old, &new, &b_sha).unwrap();
+    for row in &mut report.matches {
+        row.old_id = None;
+    }
+    assert_eq!(report, direct);
+    let (without, sparse_report) = migrate_address_db(&db, &new, &b_sha).unwrap();
+    assert_eq!(report.counts.matched_rtti_slot, 0);
+    assert_eq!(sparse_report.counts.matched_rtti_slot, 0);
+    for result in [migrated, without] {
+        for table in &db.vtables {
+            let previous = result.vtables.iter().find(|n| n.id == table.id).unwrap();
+            assert!(previous.quarantined && previous.rva == 0);
+        }
+        assert_eq!(
+            result.vtables.iter().filter(|n| !n.quarantined).count(),
+            fresh.vtables.len()
+        );
+    }
+    // Stable opaque names across the image pair can still identify the same tables.
+    let (stable, _) = migrate_address_db_with_old_image(&db, &old, &old, &a_sha).unwrap();
+    assert_eq!(stable.vtables, db.vtables);
+}
+
+#[test]
+fn matching_dispatchers_needs_callee_evidence_before_ids_move() {
+    // The dispatcher keeps its normalized instructions even when the callees
+    // change. Their short bodies cannot seed the exact pass on their own.
+    let build = |shift: usize, constants: [u32; 3]| {
+        let mut text = Blob::code(section_rva(0), 0x1000);
+        let mut rdata = Blob::data(section_rva(1), 0x400);
+        let unwind = rdata.put(0x100, &[1, 4, 0, 0]);
+        let at = 0x100 + shift;
+        let dispatch = text.put(at, &[0x48, 0x83, 0xEC, 0x28]);
+        let mut entries = vec![(dispatch, dispatch + 24, unwind)];
+        for (i, constant) in constants.into_iter().enumerate() {
+            let helper_at = 0x400 + 0x20 * i;
+            let helper = text.put(helper_at, &mov_eax_imm(constant));
+            text.put(helper_at + 5, &[0xC3]);
+            text.put_call(at + 4 + i * 5, helper);
+            entries.push((helper, helper + 6, unwind));
+        }
+        text.put(at + 19, &[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        let pdata = build_pdata_blob(section_rva(2), entries);
+        let size = pdata.bytes.len() as u32;
+        let bytes = PeBuilder::new()
+            .section(".text", SCN_CODE, text.bytes)
+            .section(".rdata", SCN_RDATA, rdata.bytes)
+            .section(".pdata", SCN_DATA, pdata.bytes)
+            .data_directory(3, section_rva(2), size)
+            .build_file();
+        (bytes, dispatch)
+    };
+    let (old, start) = build(0, [11, 22, 33]);
+    let old_img = PeImage::from_file_bytes(&old).unwrap();
+    let old_db = build_address_db(&old_img, &sha256_hex(&old)).unwrap();
+    let id = old_db.functions.iter().find(|f| f.rva == start).unwrap().id;
+    let (same, _) = migrate_address_db(&old_db, &old_img, &old_db.build).unwrap();
+    assert!(same.functions.iter().any(|f| f.id == id && f.rva == start));
+
+    for (constants, should_move) in [([22, 11, 44], true), ([44, 55, 33], false)] {
+        let (new, dest) = build(0x80, constants);
+        let new_img = PeImage::from_file_bytes(&new).unwrap();
+        let sha = sha256_hex(&new);
+        for (with_image, (db, report)) in [
+            (
+                true,
+                migrate_address_db_with_old_image(&old_db, &old_img, &new_img, &sha).unwrap(),
+            ),
+            (false, migrate_address_db(&old_db, &new_img, &sha).unwrap()),
+        ] {
+            let entry = report
+                .matches
+                .iter()
+                .find(|m| m.old_id == Some(id))
+                .unwrap();
+            let carried = db.functions.iter().find(|f| f.id == id).unwrap();
+            let assigned = db.functions.iter().find(|f| f.rva == dest).unwrap();
+            if with_image && should_move {
+                assert_eq!(entry.reason, MatchReason::ExactFingerprint);
+                assert_eq!(entry.new_rva, Some(dest));
+                assert_eq!(assigned.id, id);
+            } else {
+                assert_eq!(entry.reason, MatchReason::Ambiguous);
+                assert_eq!(entry.new_rva, None);
+                assert!(carried.quarantined && carried.rva == 0);
+                assert!(assigned.id >= old_db.next_id);
+            }
+        }
+    }
+}
+
+#[test]
 fn match_builds_handles_registry_entries_and_db_only_migration() {
     let build_variant = |shift: usize, reverse_order: bool| {
         let text_rva = section_rva(0);

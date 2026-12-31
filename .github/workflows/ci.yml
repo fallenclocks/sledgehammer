@@ -400,6 +400,12 @@ jobs:
             }
           }
           if ($failed.Count -gt 0) { throw "exact_* matches were wrong in: $($failed -join ', ')" }
+      # This pair has same-shaped dispatchers that call different helpers. Check
+      # ID migration both with and without the old image, twice on frozen inputs.
+      - name: Replay dispatcher and address ID regression
+        run: python scripts/benchmark/replay_fixture.py --seed 85 --variant thunked
+      - name: Check confidence margins with scrambled type names
+        run: python scripts/benchmark/replay_fixture.py --seed 1101 --variant scrambled-rtti
       - name: Name zlib in a generated game by library subtraction (E12)
         shell: pwsh
         run: |
