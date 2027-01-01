@@ -1,0 +1,16 @@
+## flare-engine save file ##
+name=Tester
+permadeath=0
+option=male,head_short,male01
+class=Brute,
+xp=5231
+hpmp=187,60
+build=4,1,1,1
+carried_quantity=1
+carried=0
+spawn=maps/perdition_harbor.txt,60,60
+currency=743
+powers=
+campaign=
+time_played=100
+engine_version=1.14

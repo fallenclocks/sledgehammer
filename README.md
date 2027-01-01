@@ -135,7 +135,7 @@ In each test, one of the roughly 2,600 graded finds that the tool called sure wa
 | Use the Windows app | [Desktop](docs/DESKTOP.md), [workbench](docs/WORKBENCH.md) |
 | Connect my framework | [Frameworks](docs/FRAMEWORKS.md), [address packages](docs/ADDRESS-PACKAGES.md), [Mini EXT starter](examples/mini-ext/README.md) |
 | Prove what a function does | [Investigations](docs/INVESTIGATIONS.md), [labelled trials](docs/DIFFERENTIAL.md), [comparisons](docs/COMPARISONS.md) |
-| Work on Sledgehammer | [Architecture](docs/ARCHITECTURE.md), [roadmap](docs/ROADMAP.md), [clean-room policy](CLEAN_ROOM.md), [security](SECURITY.md) |
+| Work on Sledgehammer | [Architecture](docs/ARCHITECTURE.md), [standing exam](docs/EXAM.md), [roadmap](docs/ROADMAP.md), [clean-room policy](CLEAN_ROOM.md), [security](SECURITY.md) |
 
 ## Building
 

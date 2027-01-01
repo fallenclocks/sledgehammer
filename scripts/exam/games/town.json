@@ -1,0 +1,107 @@
+{
+  "schema": "sledgehammer.exam-game/1",
+  "id": "town",
+  "set": "practice",
+  "about": "A made-up game that keeps a list of its own classes and members, like a large commercial engine. The rules of the library command were made on it.",
+  "source": "scripts/exam/town",
+  "exe": "town.exe",
+  "menu": {
+    "args": [],
+    "wait": 3
+  },
+  "load": {
+    "args": [],
+    "wait": 3,
+    "do": [
+      {
+        "file": "load",
+        "wait": 3
+      }
+    ]
+  },
+  "key": {
+    "values": {
+      "character.health": {
+        "type": "f32",
+        "at": [
+          [
+            "&g_world",
+            "&((World*)0)->player",
+            "&((Player*)0)->vital",
+            "&((VitalComponent*)0)->currentHealth"
+          ]
+        ]
+      },
+      "character.max_health": {
+        "type": "f32",
+        "at": [
+          [
+            "&g_world",
+            "&((World*)0)->player",
+            "&((Player*)0)->vital",
+            "&((VitalComponent*)0)->maxHealth"
+          ]
+        ]
+      },
+      "player.gold": {
+        "type": "i32",
+        "divide": 100,
+        "at": [
+          [
+            "&g_world",
+            "&((World*)0)->player",
+            "&((Player*)0)->wallet",
+            "&((Wallet*)0)->gold"
+          ]
+        ]
+      }
+    },
+    "player": [
+      [
+        "&g_world",
+        "&((World*)0)->player",
+        "0"
+      ]
+    ],
+    "functions": {
+      "game.save_game": [
+        "World::SaveGame"
+      ],
+      "game.load_game": [
+        "World::LoadSave"
+      ],
+      "game.world_loaded": [
+        "World::LoadSave"
+      ]
+    }
+  },
+  "play": {
+    "character.health": {
+      "set": [
+        82,
+        70,
+        93,
+        58
+      ],
+      "loaded": 93
+    },
+    "player.gold": {
+      "set": [
+        41.61,
+        39.97,
+        52.08,
+        44.13
+      ],
+      "loaded": 41.25
+    }
+  },
+  "systems": [
+    "health",
+    "money",
+    "residents",
+    "places",
+    "time",
+    "relationships",
+    "saves"
+  ]
+}
