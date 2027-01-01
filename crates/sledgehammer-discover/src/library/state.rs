@@ -44,6 +44,9 @@ pub struct State {
     /// How often functions were let save with numbers from the screen at hand.
     #[serde(default)]
     pub saves_tried: u32,
+    /// How often they were let save to tell apart places that show the same number.
+    #[serde(default)]
+    pub ties_tried: u32,
     /// Numbers that the screen showed and the game had at the place of an ID.
     #[serde(default)]
     pub on_screen: BTreeMap<String, Vec<String>>,

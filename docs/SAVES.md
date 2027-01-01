@@ -16,6 +16,7 @@ cargo run --release -p sledgehammer-discover -- saves --process Game.exe --shown
 | --- | --- |
 | `--process <game.exe>`, `--pid <N>` | The running game |
 | `--shown <name>=<number>` | What the screen shows right now, repeatable: `gold=743`, `gold=41.25`. A number below 50 proves nothing, because small numbers stand everywhere |
+| `--place <name>=<address>` | Where that number may be in the running game, in hex, repeatable. Small numbers work here too, because only these places are tried. The report says which of them the save is written from |
 | `--copy auto\|clone\|pause` | As for [`frozen`](FROZEN.md#use-it) |
 | `--minutes <N>` | Stop trying functions after about this long (default 10) |
 | `--out <report.json>` | Write the report (`sledgehammer.saves/1`). It holds paths of your PC: keep it private |
@@ -30,6 +31,17 @@ cargo run --release -p sledgehammer-discover -- saves --process Game.exe --shown
 3. **Which file is the save.** The number from the screen is changed in the copy, and the function writes again. When the file changes with it, that is the save. The innermost function that did all of the writing is the one that saves.
 4. **What reads it.** That file, with the changed number in it, is given to every function that opens the same path. The function that puts the changed number back exactly where step 3 had taken it from is the one that loads. A menu that shows what is in a save puts it somewhere else.
 5. **What tells that the world is ready.** The functions that the game calls beside the one that loads, and from a few other places too, are listed. This is a guess from the shape of the code.
+
+## Tell two equal places apart
+
+A game often has a number twice: once for the player, and once for the screen. Both change together, so no number from the screen tells them apart. The save does. In the copy, one place after the other gets another number, and the one that changes the file is where the game itself keeps it. The report lists it under `kept`, with its type: two bytes or four, whole or decimal.
+
+`library` does this by itself when a few places are left for a number. It counts only when:
+
+- the function that loads brings the number back to the same place, **or** nothing could be let load and at least two different numbers from the screen are in the file;
+- it is **one** place. When the save has both, the tie stays open.
+
+A number that the game does not save stays open too, such as the health in Flare.
 
 ## How far to trust it
 

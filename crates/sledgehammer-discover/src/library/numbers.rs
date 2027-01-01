@@ -4,7 +4,7 @@
 //! always lead to, and in the program's own data, where many games keep the clock. A few numbers
 //! one after the other leave one place there, where a search of the whole memory leaves many.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -203,6 +203,9 @@ pub struct Spot {
     /// It changed together with the screen.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub moved: bool,
+    /// The function that saves the game takes the number from here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub saved: bool,
 }
 
 pub(super) const fn one() -> u32 {
@@ -280,7 +283,9 @@ impl Spot {
     /// What speaks for it more than for others.
     #[must_use]
     pub const fn hint(&self) -> &'static str {
-        if self.minutes_behind {
+        if self.saved {
+            " (the save is written from here)"
+        } else if self.minutes_behind {
             " (the hour, and the minute stands behind it)"
         } else {
             ""
@@ -356,10 +361,70 @@ impl Where<'_> {
 }
 
 impl Numbers {
+    /// The places that can be it. Where the save is written from beats what only shows the same,
+    /// such as a copy for the screen.
+    pub fn counted(&self) -> impl Iterator<Item = &Spot> {
+        let some = self.places.iter().any(|p| p.saved);
+        self.places.iter().filter(move |p| p.saved || !some)
+    }
+
     /// More than one candidate, without evidence that all read one field.
     #[must_use]
     pub fn ambiguous(&self) -> bool {
-        self.places.len() > 1 && !self.same_field
+        self.counted().count() > 1 && !self.same_field
+    }
+
+    /// Where the candidates are right now, when knowing which of them is saved would help: to
+    /// tell them apart, or to tell two bytes from four.
+    #[must_use]
+    pub fn open(&self, at: &Where) -> Vec<u64> {
+        const MANY: usize = 24;
+        let open = !self.ran && self.places.iter().all(|p| !p.saved);
+        let good = |p: &Spot| p.moved && self.holds(p);
+        if !open || !changed(&self.shown) || !self.places.iter().all(good) {
+            return Vec::new();
+        }
+        let all: Option<BTreeSet<u64>> = self.places.iter().map(|p| at.location(p)).collect();
+        let all = all.filter(|all| all.len() <= MANY).unwrap_or_default();
+        all.into_iter().collect()
+    }
+
+    /// The one to take first. Of several ways to one place, that is the one whose last object
+    /// starts nearest to it: a way that only holds by chance mostly comes from an object in front,
+    /// over its end.
+    fn sort(&mut self) {
+        let same = self.same_field;
+        self.places.sort_by_key(|p| {
+            let way = (p.steps.is_some(), p.offset, p.steps.as_ref().map(Vec::len));
+            (!p.saved, same.then_some(way))
+        });
+    }
+
+    /// Takes in that the save is written from these places: address and type. Returns how many
+    /// of the candidates that are.
+    pub fn saved_from(&mut self, at: &Where, cells: &[(u64, ValueType)]) -> usize {
+        let mut locations = BTreeSet::new();
+        for spot in &mut self.places {
+            let Some(place) = at.location(spot) else {
+                continue;
+            };
+            for &(cell, value) in cells.iter().filter(|c| c.0 == place) {
+                // Two bytes with nothing behind them look like four.
+                let short = spot.value == ValueType::I32 && value == ValueType::I16;
+                if spot.value == value || short {
+                    spot.value = value;
+                    spot.saved = true;
+                    locations.insert(cell);
+                }
+            }
+        }
+        if !locations.is_empty() {
+            self.same_field = locations.len() == 1;
+            self.sort();
+            // What did not fit before was read in the wrong size, or was a copy.
+            self.uncertain = false;
+        }
+        locations.len()
     }
 
     /// One matching field after it changed with the screen. Keep all paths
@@ -370,7 +435,7 @@ impl Numbers {
         (!self.uncertain
             && !self.ambiguous()
             && changed(&self.shown)
-            && self.places.iter().all(|p| {
+            && self.counted().all(|p| {
                 p.moved
                     && self.holds(p)
                     && (p.value, p.divide, p.minutes_behind)
@@ -403,7 +468,13 @@ impl Numbers {
     pub fn take_in(&mut self, shown: &[String], spots: Vec<Spot>) {
         // Those that are here already had only the numbers since they were found.
         self.places.retain(|p| p.moved && p.steps.is_none());
-        self.places.extend(spots);
+        let here: HashSet<u64> = self.places.iter().filter_map(|p| p.global).collect();
+        let known = |s: &Spot| s.steps.is_none() && s.global.is_some_and(|g| here.contains(&g));
+        let new: Vec<Spot> = spots.into_iter().filter(|s| !known(s)).collect();
+        if new.is_empty() {
+            return; // What is known of them stays, such as the numbers they had before a restart.
+        }
+        self.places.extend(new);
         self.same_field = false;
         self.shown = shown.to_vec();
         self.restarted = false;
@@ -461,8 +532,8 @@ impl Numbers {
         }
         let before: Vec<Shown> = self.shown.iter().filter_map(|s| Shown::parse(s)).collect();
         let mut left = Vec::new();
-        let mut first = None;
-        let mut same_field = true;
+        let mut keys = Vec::new();
+        let saved = self.places.iter().any(|p| p.saved);
         for spot in &self.places {
             let Some(location) = at.location(spot) else {
                 continue;
@@ -470,13 +541,15 @@ impl Numbers {
             let Some(bytes) = (at.word)(location).filter(|b| spot.fits(*b, shown)) else {
                 continue;
             };
-            let key = (location, spot.value, spot.divide, spot.minutes_behind);
-            same_field &= *first.get_or_insert(key) == key;
+            if spot.saved || !saved {
+                keys.push((location, spot.value, spot.divide, spot.minutes_behind));
+            }
             let mut spot = spot.clone();
             spot.moved |= before.iter().any(|b| !spot.fits(bytes, *b));
             left.push(spot);
         }
-        if left.is_empty() {
+        if left.is_empty() || keys.is_empty() {
+            // Also when only copies of the saved place have it.
             self.uncertain = true;
             self.same_field = false;
             return Ok(Found::Nowhere(self.places.len()));
@@ -490,7 +563,8 @@ impl Numbers {
         }
         self.places = left;
         let count = self.places.len();
-        self.same_field = count > 1 && same_field;
+        self.same_field = count > 1 && keys.iter().all(|k| *k == keys[0]);
+        self.sort();
         Ok(if new {
             Found::Left(count)
         } else {
@@ -638,6 +712,7 @@ fn first(known: &Known, at: &Where, shown: Shown) -> Vec<Spot> {
         divide: 1,
         minutes_behind: false,
         moved: false,
+        saved: false,
     };
     for (thing, _, _) in at.roots {
         for (kind, path) in known.reach(*thing) {

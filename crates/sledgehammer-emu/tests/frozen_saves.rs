@@ -3,8 +3,8 @@
 
 use iced_x86::code_asm::*;
 use iced_x86::{Code, Instruction, MemoryOperand, Register};
-use sledgehammer_emu::frozen::disk::{Disk, Sought};
-use sledgehammer_emu::frozen::saves::{hunt, Limits, Saves};
+use sledgehammer_emu::frozen::disk::{Disk, Held, Sought};
+use sledgehammer_emu::frozen::saves::{hunt, Cell, Limits, Saves};
 use sledgehammer_emu::frozen::survey::survey;
 use sledgehammer_emu::frozen::{Region, Source, World};
 use sledgehammer_scan::testing::{
@@ -23,6 +23,9 @@ const IMPORTS: [&str; 5] = [
 /// Health, then gold, then the day.
 const HERO: u64 = BASE + section_rva(2) as u64 + 0x40;
 const DONE: u64 = HERO + 0x20;
+const DAY: u64 = HERO + 8;
+/// The day once more, for the screen.
+const DAY_SHOWN: u64 = HERO + 0x180;
 const SOUND: u64 = HERO + 0x40;
 const SAVE_PATH: u64 = BASE + section_rva(1) as u64 + 0x800;
 const SETTINGS_PATH: u64 = SAVE_PATH + 0x40;
@@ -169,6 +172,7 @@ fn game() -> Game {
     data.put_u32(0x44, 743);
     data.put_u32(0x48, 3);
     data.put_u32(0x80, 70);
+    data.put_u32((DAY_SHOWN - HERO) as usize + 0x40, 3);
     let image = PeBuilder::new()
         .section(".text", SCN_CODE, text.bytes)
         .section(".rdata", SCN_RDATA, tables.bytes)
@@ -230,6 +234,10 @@ impl Disk for Folder {
 }
 
 fn found(numbers: &[f64]) -> Saves {
+    search(numbers, &[], &Folder)
+}
+
+fn search(numbers: &[f64], places: &[(usize, u64)], disk: &dyn Disk) -> Saves {
     let game = game();
     let world = World::new(&game).unwrap();
     let numbers: Vec<Sought> = (numbers.iter().enumerate())
@@ -238,8 +246,8 @@ fn found(numbers: &[f64]) -> Saves {
     let classes = survey(&world, &[]).classes;
     hunt(
         &world,
-        &Folder,
-        &numbers,
+        disk,
+        (&numbers, places),
         &classes,
         &Limits::default(),
         &|_| {},
@@ -255,11 +263,11 @@ fn the_number_on_the_screen_goes_into_the_save_and_comes_back_out() {
     assert_eq!(save.numbers, [0]);
     let load = &found.readers[0];
     assert_eq!(load.function, at("load"));
-    assert!(load.home);
+    assert!(load.home());
     // The menu and the page about the hero have the number as well.
     let preview = &found.readers[1];
     assert_eq!(preview.function, at("preview"));
-    assert!(preview.numbers == [0] && !preview.home);
+    assert!(preview.numbers == [0] && !preview.home());
     let page = found
         .writers
         .iter()
@@ -270,12 +278,52 @@ fn the_number_on_the_screen_goes_into_the_save_and_comes_back_out() {
     assert!(other.next().expect("a file too").numbers.is_empty());
 }
 
+/// No save was ever written here.
+struct Empty;
+
+impl Disk for Empty {
+    fn read(&self, _: &str) -> Option<Vec<u8>> {
+        None
+    }
+    fn look(&self, path: &str) -> Option<(bool, u64)> {
+        let folder = path.trim_end_matches('\\').ends_with("game");
+        folder.then_some((true, 0))
+    }
+    fn list(&self, _: &str) -> Vec<(String, bool, u64)> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn the_save_tells_apart_two_places_with_the_same_small_number() {
+    // A 3 is everywhere, so nothing is claimed of it without places to try.
+    assert!(found(&[3.0]).writers.iter().all(|w| w.cells.is_empty()));
+    let found = search(&[3.0], &[(0, DAY_SHOWN), (0, DAY)], &Folder);
+    let day = Cell {
+        number: 0,
+        at: DAY,
+        held: Held::Whole(4),
+    };
+    assert_eq!(found.writers[0].function, at("save"));
+    assert_eq!(found.writers[0].cells, [day], "{found:#x?}");
+    assert_eq!(found.readers[0].function, at("load"));
+    assert_eq!(found.readers[0].cells, [day]);
+}
+
+#[test]
+fn a_save_that_is_not_on_the_disk_yet_is_loaded_too() {
+    let found = search(&[743.0], &[], &Empty);
+    assert!(!found.writers[0].on_disk);
+    assert_eq!(found.readers[0].function, at("load"), "{found:#x?}");
+    assert!(found.readers[0].home());
+}
+
 #[test]
 fn without_a_number_nothing_is_claimed_but_the_save_still_comes_first() {
     let found = found(&[]);
     assert_eq!(found.writers[0].function, at("save"));
     assert!(found.readers.iter().any(|r| r.function == at("load")));
-    assert!(found.readers.iter().all(|r| !r.home));
+    assert!(found.readers.iter().all(|r| !r.home()));
     let all = found.writers.iter().chain(&found.readers);
     assert!(all.clone().count() > 2);
     assert!(all.clone().all(|l| l.numbers.is_empty()));

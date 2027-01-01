@@ -666,7 +666,7 @@ impl Maker<'_> {
         // synchronised display copy. Only inherit unambiguous observations.
         let spot = self.from.numbers.get(id).filter(|n| {
             n.sure().is_some()
-                && n.places.iter().any(|s| {
+                && n.counted().any(|s| {
                     (s.kind, s.global, s.offset) == (place.kind, place.global, place.offset)
                         && (s.value, s.divide) == (place.value, place.divide)
                         && s.steps == place.steps

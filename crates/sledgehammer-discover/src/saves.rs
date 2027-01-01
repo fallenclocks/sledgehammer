@@ -4,11 +4,12 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use sledgehammer_emu::frozen::disk::{Disk, Sought};
+use sledgehammer_emu::frozen::disk::{Disk, Held, Sought};
 use sledgehammer_emu::frozen::saves::{Lead, Saves};
 use sledgehammer_emu::frozen::World;
 
 use crate::library::numbers::Shown;
+use crate::living::names::ValueType;
 
 /// Schema of [`SavesFound`].
 pub const SAVES_SCHEMA: &str = "sledgehammer.saves/1";
@@ -33,6 +34,24 @@ pub struct SavesFound {
     pub candidates: usize,
     /// How many of them were tried in the given time.
     pub tried: usize,
+    /// Where the game keeps the numbers that went into the save.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<Kept>,
+}
+
+/// A place from which a number goes into the save. Right only as long as the game runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Kept {
+    /// The number, by the name that was passed.
+    pub id: String,
+    /// Its address in the running game.
+    pub address: u64,
+    /// How it is kept there.
+    #[serde(rename = "type")]
+    pub value: ValueType,
+    /// The function that loads puts it back there.
+    pub back: bool,
 }
 
 /// A function that writes or reads a file.
@@ -138,7 +157,7 @@ pub fn report(
     };
     // A page about the character, or a preview in the menu, can have the number too. But only the
     // game's own save goes back to where it came from, and only one function does that.
-    let home = found.readers.iter().filter(|r| r.home).count();
+    let home = found.readers.iter().filter(|r| r.home()).count();
     let mut save: Vec<FileFunction> = Vec::new();
     for (i, lead) in found.writers.iter().enumerate() {
         let proven = i == 0 && home > 0 && !lead.numbers.is_empty() && !lead.made_up();
@@ -148,7 +167,7 @@ pub fn report(
         }
     }
     let mut load: Vec<FileFunction> = (found.readers.iter().enumerate())
-        .map(|(i, r)| one(r, i == 0 && r.home && home == 1))
+        .map(|(i, r)| one(r, i == 0 && r.home() && home == 1))
         .collect();
     load.extend(found.handed.iter().map(|&f| FileFunction {
         rva: rva(f),
@@ -159,6 +178,27 @@ pub fn report(
         itself: r.itself,
         callers: r.callers,
     });
+    // A made-up path says nothing of what the file is for.
+    let first = found.writers.first().filter(|w| !w.made_up());
+    let cells = first.map_or(&[][..], |w| &w.cells);
+    let kept = cells.iter().filter_map(|cell| {
+        Some(Kept {
+            id: shown.get(cell.number)?.0.clone(),
+            address: cell.at,
+            value: match cell.held {
+                Held::Whole(2) => ValueType::I16,
+                Held::Whole(4) => ValueType::I32,
+                Held::Whole(_) => ValueType::I64,
+                Held::Decimal(4) => ValueType::F32,
+                Held::Decimal(_) => ValueType::F64,
+            },
+            back: found
+                .readers
+                .first()
+                .is_some_and(|r| r.cells.contains(cell)),
+        })
+    });
+    let kept = kept.collect();
     SavesFound {
         schema: SAVES_SCHEMA.into(),
         build: build.into(),
@@ -168,6 +208,22 @@ pub fn report(
         ready: ready.collect(),
         candidates: found.candidates,
         tried: found.tried,
+        kept,
+    }
+}
+
+impl SavesFound {
+    /// Places that the save is surely written from, for one number. A page about the character
+    /// has one number as well. So the number has to come back there, or, when nothing could be
+    /// let load, the file has to hold several.
+    #[must_use]
+    pub fn kept_at(&self, id: &str) -> Vec<(u64, ValueType)> {
+        let several = self.kept.iter().any(|k| k.id != self.kept[0].id);
+        let read = self.load.iter().any(|l| l.path.is_some());
+        let own = self.kept.iter().filter(|k| k.id == id);
+        own.filter(|k| k.back || several && !read)
+            .map(|k| (k.address, k.value))
+            .collect()
     }
 }
 
@@ -240,7 +296,7 @@ pub fn summary(report: &SavesFound) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{sought, FileFunction, SavesFound, Shown};
+    use super::{sought, FileFunction, Kept, SavesFound, Shown, ValueType};
 
     #[test]
     fn money_is_looked_for_in_cents_too_and_a_time_is_not() {
@@ -251,6 +307,34 @@ mod tests {
         ];
         let all: Vec<_> = sought(&shown).iter().map(|s| (s.number, s.value)).collect();
         assert_eq!(all, [(0, 41.25), (0, 4125.0), (2, 93.0)]);
+    }
+
+    #[test]
+    fn a_place_counts_when_the_number_comes_back_there_or_several_are_saved() {
+        let kept = |id: &str, back| Kept {
+            id: id.into(),
+            address: 0x10,
+            value: ValueType::I16,
+            back,
+        };
+        let mut found = SavesFound {
+            kept: vec![kept("health", false)],
+            ..SavesFound::default()
+        };
+        assert!(found.kept_at("health").is_empty(), "a page can have one");
+        found.kept[0].back = true;
+        assert_eq!(found.kept_at("health"), [(0x10, ValueType::I16)]);
+        found.kept = vec![kept("health", false), kept("gold", false)];
+        assert_eq!(found.kept_at("gold").len(), 1);
+        found.load = vec![FileFunction {
+            path: Some("hero.sav".into()),
+            ..FileFunction::default()
+        }];
+        assert!(
+            found.kept_at("gold").is_empty(),
+            "it was read, and no number came back"
+        );
+        assert!(SavesFound::default().kept_at("gold").is_empty());
     }
 
     #[test]

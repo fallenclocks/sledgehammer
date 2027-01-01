@@ -96,7 +96,7 @@ The places that had both numbers are listed, with the thing that leads to them. 
 - **A wrong number** is taken back with `--forget`. Then begin again.
 - **Pass money as you see it**, such as `41.25`. If the game keeps cents, the answer says `"divide": 100`.
 - **Pass a time while time runs**, such as `12:16`, and again when half an hour or more is over in the game.
-- **Two places can show the same number**, such as the player's health and a copy for the screen. Then it stays open.
+- **Two places can show the same number**, such as the player's health and a copy for the screen. The command then lets the game save in a frozen copy, and takes the place that the [save is written from](SAVES.md#tell-two-equal-places-apart). If that does not tell, it stays open.
 
 [More on clocks, copies and values far from any thing](LIBRARY-REFERENCE.md#finding-a-value-by-its-number).
 

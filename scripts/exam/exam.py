@@ -22,7 +22,7 @@ import score
 from live import Desk, Running, put_save
 
 HERE = Path(__file__).resolve().parent
-RULES = 1  # Raise it whenever the operator or the scoring changes. Old scores then stop comparing.
+RULES = 2  # Raise it whenever the operator or the scoring changes. Old scores then stop comparing.
 STEP = 420  # Seconds for one call of the tool.
 
 
@@ -50,6 +50,7 @@ class Tool:
     def __init__(self, args, game, desk, work, log):
         self.args, self.game, self.desk, self.work, self.log = args, game, desk, work, log
         self.seconds, self.calls, self.problems = 0.0, 0, []
+        self.matches, self.asks = {}, []
         self.folder = args.shelf / "games" / game["id"]
 
     @staticmethod
@@ -75,7 +76,9 @@ class Tool:
             why = err.decode(errors="replace").strip().splitlines()
             self.problems.append(f"{' '.join(more) or 'names at the menu'}: {why[-1] if why else code}")
             return None
-        return json.loads(out)
+        said = json.loads(out)
+        self.asks = said["next"].get("about", [])
+        return said
 
     def read(self, name):
         path = self.work / name
@@ -103,6 +106,13 @@ def decide(tool, wanted):
         common = [k for k in leads[0] if all(k in other for other in leads)]
         if common:
             player = answers["things"]["player"] = dict(kind=common[0], why="leads to the numbers on the screen")
+    if len(settled) > 1 and not player:
+        # The same where the map has no kind for it: one thing behind a global that holds them all.
+        held = [{(s["global"], tuple(s["steps"])) for s in spots if "steps" in s} for spots in settled.values()]
+        common = sorted(set.intersection(*held), key=lambda way: (len(way[1]), way))
+        if common:
+            player = answers["things"]["player"] = dict(
+                {"global": f"{common[0][0]:#x}"}, steps=list(common[0][1]), why="holds the numbers on the screen")
     for name, spots in settled.items():
         # A member needs the player to start from. Without one, the full way says it all.
         spot = spots[0] if player else next((s for s in spots if "global" in s), spots[0])
@@ -115,8 +125,10 @@ def decide(tool, wanted):
     for name, found in candidates["functions"].items():
         # Only a name that says exactly this, and only when no other says it as well.
         best = [c for c in found if c["score"] == found[0]["score"]]
-        if len(best) == 1 and best[0]["score"] >= 35 and name not in answers["functions"]:
-            answers["functions"][name] = dict(rva=best[0]["rva"], why="its own name says so")
+        # An answer stands until the tool itself asks for it again.
+        open_ = name not in answers["functions"] or name in tool.asks
+        if len(best) == 1 and best[0]["score"] >= 35 and open_:
+            answers["functions"][name] = dict(rva=best[0]["rva"], why=best[0].get("from", "its own name says so"))
     write(tool.work / "answers.json", answers)
 
 
@@ -210,7 +222,6 @@ def sit(args, game, number):
             raise RuntimeError("the key is of another build")
         desk = Desk(number, args.shelf / "wine" / str(number))
         tool = Tool(args, game, desk, folder / "work", folder / "tool.log")
-        tool.matches = {}
         player = Player(game, key, tool, desk, folder)
         wanted = args.wanted
         ledger = {}
