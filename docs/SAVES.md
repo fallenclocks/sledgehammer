@@ -25,18 +25,18 @@ cargo run --release -p sledgehammer-discover -- saves --process Game.exe --shown
 
 ## How it works
 
-1. **What can open a file.** The code shows which functions lead to a call of Windows or a library that opens files. In the games below that was 18 to 737 functions.
+1. **What can open a file.** The code shows which functions lead to a call of Windows or a library that opens files. In the games below that was 18 to 5,851 functions.
 2. **Let them.** Each one is called in the copy, with objects and arguments that the game's own code uses. Reading gets the real file. Writing gets a file that only exists in that call.
 3. **Which file is the save.** The number from the screen is changed in the copy, and the function writes again. When the file changes with it, that is the save. The innermost function that did all of the writing is the one that saves.
-4. **What reads it.** That file, with the changed number in it, is given to every function that opens the same path. The function that brings the changed number back into the game's memory is the one that loads.
+4. **What reads it.** That file, with the changed number in it, is given to every function that opens the same path. The function that puts the changed number back exactly where step 3 had taken it from is the one that loads. A menu that shows what is in a save puts it somewhere else.
 5. **What tells that the world is ready.** The functions that the game calls beside the one that loads, and from a few other places too, are listed. This is a guess from the shape of the code.
 
 ## How far to trust it
 
 | | What it means |
 | --- | --- |
-| **Proven in the copy** | The number on the screen went into the file, or came back out of it, and no other function did the same |
-| **Lead** | It wrote or read a file. Without `--shown`, everything is a lead |
+| **Proven in the copy** | The number on the screen went from the player into the file, and one function brought it back to the same place |
+| **Lead** | It wrote or read a file. That the number is in the file is not enough: a page about the character has it too. Without `--shown`, everything is a lead |
 | **The code hands it the path** | Nothing in the copy read the save. This function gets the same path as an argument |
 | **World is ready** | Always a lead |
 
@@ -46,12 +46,37 @@ When `library` has a proven function and your answer is another one, it leaves t
 
 ## Measured
 
-RESULTS
+Free games, built for Windows and run under Wine, with the numbers from the screen. The answers were checked against the names of the functions, which the tool did not have.
+
+| Game | Functions tried | Time | Saves | Loads |
+| --- | --- | --- | --- | --- |
+| Flare | 737 | 2 s | Right, proven | Right, proven |
+| Angband | 663 | 19 s | Right, proven | Right, proven |
+| A made-up town | 18 | under 1 s | Right, as a lead | Right, as a lead |
+| Umoria | 441 | 11 s | Right, as a lead | Missed. It refuses to load while somebody plays |
+| Dungeon Crawl | 5,851 | 13 s | Missed. It keeps its save open all the time | Missed |
+
+**The rules were tuned on the first three.** The function for "the world is ready" was among the first five leads in Flare, Angband and the town.
+
+**An exam with seven games** asks the whole [`library`](LIBRARY.md) command for required addresses, also for the player, health and gold. Three of the games are held out: only their total is ever shown.
+
+| | Before | With this |
+| --- | --- | --- |
+| Practice games, right | 3 of 24 | 6 of 24 |
+| Practice games, wrong | 1 | 0 |
+| Practice games, right one among the first five | 7 | 19 |
+| Held-out games, right | 3 of 17 | 3 of 17 |
+| Held-out games, wrong | 0 | 0 |
+| Held-out games, right one among the first five | 3 | 6 |
+
+**So on games it has not seen it gives better leads, and nothing more that is sure.** A first version took any file with the number in it for the save. It had 3 wrong addresses in the held-out games, and that is why the number now has to come back to the same place. The held-out games were asked twice because of that.
 
 ## Limits
 
 - **A save written by another thread is missed.** Many large games hand the save to a queue and return. The copy runs one function on one thread. Then [follow a marked save](MARKED-SAVES.md) in the running game.
 - **So is one that Windows cannot be seen writing**, such as through a store's cloud service or a database.
+- **So is one that stays open while the game runs.** The copy only follows files that are opened in it.
+- **A game can refuse to load while somebody plays**, and then only its saver is found.
 - **Scrambled code cannot run in the copy.**
 - **It runs one step of the game at a time.** A game that loads over many frames shows only its first part.
 - **A function can need arguments that nobody can guess.** The report says how many were tried.

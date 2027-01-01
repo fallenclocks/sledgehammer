@@ -50,7 +50,8 @@ pub struct FileFunction {
     pub numbers: Vec<String>,
     /// The file is also on the disk.
     pub on_disk: bool,
-    /// The numbers leave no other function.
+    /// The save: a function put its number back where this one had taken it from. The loader:
+    /// it is the only function that did so.
     pub proven: bool,
 }
 
@@ -135,28 +136,19 @@ pub fn report(
         on_disk: lead.on_disk,
         proven,
     };
-    let given_back = found.readers.first().is_some_and(|r| !r.numbers.is_empty());
-    let first = found.writers.first().map(|w| w.function);
-    // Without a function that takes the number back out, another file with it could be the save.
-    let others = found.writers.iter().skip(1);
-    let alone = !others
-        .clone()
-        .any(|w| !w.numbers.is_empty() && Some(w.function) != first);
+    // A page about the character, or a preview in the menu, can have the number too. But only the
+    // game's own save goes back to where it came from, and only one function does that.
+    let home = found.readers.iter().filter(|r| r.home).count();
     let mut save: Vec<FileFunction> = Vec::new();
     for (i, lead) in found.writers.iter().enumerate() {
-        let proven = i == 0 && !lead.numbers.is_empty() && (given_back || alone) && !lead.made_up();
+        let proven = i == 0 && home > 0 && !lead.numbers.is_empty() && !lead.made_up();
         // One function often writes several files.
         if save.iter().all(|s| s.rva != rva(lead.function)) {
             save.push(one(lead, proven));
         }
     }
-    let ties = found
-        .readers
-        .iter()
-        .filter(|r| !r.numbers.is_empty())
-        .count();
     let mut load: Vec<FileFunction> = (found.readers.iter().enumerate())
-        .map(|(i, r)| one(r, i == 0 && ties == 1))
+        .map(|(i, r)| one(r, i == 0 && r.home && home == 1))
         .collect();
     load.extend(found.handed.iter().map(|&f| FileFunction {
         rva: rva(f),

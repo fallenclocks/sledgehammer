@@ -58,6 +58,9 @@ pub struct Lead {
     /// place in the list that was asked for. A change of the number changed the file. For one
     /// that reads: the numbers that it took from the file into the game's memory.
     pub numbers: Vec<usize>,
+    /// For a function that reads: it put a number back where the one that saves had taken it
+    /// from. A page that only shows what is in a save puts it elsewhere.
+    pub home: bool,
     /// The file is also on the disk.
     pub on_disk: bool,
     /// How much of what it wrote is also in the file on the disk, from 0 to 1.
@@ -321,7 +324,7 @@ pub fn hunt(
             break;
         }
         let readers = hunt.readers(&tried, &out.writers[i], numbers);
-        let whole = readers.first().is_some_and(|r| !r.numbers.is_empty());
+        let whole = readers.first().is_some_and(|r| r.home);
         if i == 0 || whole {
             out.readers = readers;
             let save = out.writers.remove(i);
@@ -555,6 +558,7 @@ impl<'a> Hunt<'a> {
             bytes: own.uses[n].wrote,
             size: bytes.len() as u64,
             numbers: Vec::new(),
+            home: false,
             on_disk: false,
             alike: 0.0,
             roots,
@@ -661,8 +665,7 @@ impl<'a> Hunt<'a> {
             }
         }
         jobs.truncate(MOST_READERS);
-        let marked = &marked;
-        let bytes = &bytes;
+        let (marked, bytes, changes) = (&marked, &bytes, &changes);
         let found = in_parallel(
             jobs.len(),
             1,
@@ -695,6 +698,7 @@ impl<'a> Hunt<'a> {
                     bytes: file.read,
                     size: file.bytes.len() as u64,
                     numbers: taken,
+                    home: own.met.iter().any(|m| changes.iter().any(|c| c.0 == m.at)),
                     on_disk: save.on_disk,
                     alike: 0.0,
                     roots: 1,
@@ -807,6 +811,7 @@ impl Lead {
         let part = self.bytes.min(self.size) as f64 / self.size.max(1) as f64;
         let made_up = self.made_up();
         self.numbers.len() as f64 * 10.0
+            + f64::from(u8::from(self.home)) * 20.0
             + f64::from(u8::from(self.on_disk && !made_up)) * 2.0
             + self.alike * 2.0
             + f64::from(u8::from(speaks_of_saves(&self.path) && !made_up)) * 3.0

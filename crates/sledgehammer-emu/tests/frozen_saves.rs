@@ -26,9 +26,12 @@ const DONE: u64 = HERO + 0x20;
 const SOUND: u64 = HERO + 0x40;
 const SAVE_PATH: u64 = BASE + section_rva(1) as u64 + 0x800;
 const SETTINGS_PATH: u64 = SAVE_PATH + 0x40;
+const PAGE_PATH: u64 = SAVE_PATH + 0x80;
+/// What a menu shows of a save.
+const SLOT: u64 = HERO + 0x100;
 const SLOTS: u64 = BASE + section_rva(1) as u64 + 0x400;
 
-const NAMES: [&str; 8] = [
+const NAMES: [&str; 10] = [
     "save",
     "load",
     "write_settings",
@@ -37,6 +40,8 @@ const NAMES: [&str; 8] = [
     "new_game",
     "nothing",
     "count",
+    "preview",
+    "write_page",
 ];
 
 fn at(name: &str) -> u64 {
@@ -91,6 +96,8 @@ fn code(name: &str) -> Vec<u8> {
             "save" => whole(&mut a, true, SAVE_PATH, HERO, 0x10)?,
             "load" => whole(&mut a, false, SAVE_PATH, HERO, 0x10)?,
             "write_settings" => whole(&mut a, true, SETTINGS_PATH, SOUND, 0x40)?,
+            "preview" => whole(&mut a, false, SAVE_PATH, SLOT, 0x10)?,
+            "write_page" => whole(&mut a, true, PAGE_PATH, HERO, 0x8)?,
             "world_ready" => calls(&mut a, &["count", "nothing"])?,
             "continue" => calls(&mut a, &["load", "world_ready"])?,
             "new_game" => calls(&mut a, &["nothing", "world_ready"])?,
@@ -156,6 +163,7 @@ fn game() -> Game {
     }
     tables.put_cstr(0x800, "C:\\game\\hero.sav");
     tables.put_cstr(0x840, "C:\\game\\sound.ini");
+    tables.put_cstr(0x880, "C:\\game\\hero.txt");
     let mut data = Blob::data(section_rva(2), 0x1000);
     data.put_u32(0x40, 93);
     data.put_u32(0x44, 743);
@@ -247,18 +255,27 @@ fn the_number_on_the_screen_goes_into_the_save_and_comes_back_out() {
     assert_eq!(save.numbers, [0]);
     let load = &found.readers[0];
     assert_eq!(load.function, at("load"));
-    assert_eq!(load.numbers, [0]);
-    let other = found.writers.iter().find(|w| w.function != save.function);
-    let other = other.expect("the settings are a file too");
-    assert_eq!(other.function, at("write_settings"));
-    assert!(other.numbers.is_empty());
+    assert!(load.home);
+    // The menu and the page about the hero have the number as well.
+    let preview = &found.readers[1];
+    assert_eq!(preview.function, at("preview"));
+    assert!(preview.numbers == [0] && !preview.home);
+    let page = found
+        .writers
+        .iter()
+        .find(|w| w.function == at("write_page"));
+    assert_eq!(page.expect("a file too").numbers, [0]);
+    let other = found.writers.iter();
+    let mut other = other.filter(|w| w.function == at("write_settings"));
+    assert!(other.next().expect("a file too").numbers.is_empty());
 }
 
 #[test]
 fn without_a_number_nothing_is_claimed_but_the_save_still_comes_first() {
     let found = found(&[]);
     assert_eq!(found.writers[0].function, at("save"));
-    assert_eq!(found.readers[0].function, at("load"));
+    assert!(found.readers.iter().any(|r| r.function == at("load")));
+    assert!(found.readers.iter().all(|r| !r.home));
     let all = found.writers.iter().chain(&found.readers);
     assert!(all.clone().count() > 2);
     assert!(all.clone().all(|l| l.numbers.is_empty()));
