@@ -34,9 +34,9 @@ python3 scripts/exam/exam.py compare ~/exam-old/score.json ~/exam-new/score.json
 1. **Files.** `library --offline` reads the folder.
 2. **Menu.** The game starts, and the tool looks at it once.
 3. **Play.** The exam's save is loaded. The tool looks again, then gets the numbers on the screen five times: twice in this start, three times after a restart.
-4. **Judge.** The game starts once more. The tool never sees this start. Every claim of the draft library is followed here, and has to end at the place that the answer key ends at.
+4. **Judge.** The game starts once more. The tool never sees this start. Every claim of the draft library is followed here, and has to end at a place that the answer key ends at, or at the one that the exam writes the number to.
 
-A fixed operator answers the tool's questions in between, by the same rules for every game. It accepts a number only when the tool says that one field is left, and a function only when a single candidate has a strong name. It never sees the answer key. A person or an AI model may do better, but would not decide the same way twice.
+A fixed operator answers the tool's questions in between, by the same rules for every game. It accepts a number only when the tool says that one field is left, and a function only when a single candidate has a strong name or was proven in a copy. It changes an answer only when the tool asks for it again. The player is the nearest thing that leads to all of its numbers. It never sees the answer key. A person or an AI model may do better, but would not decide the same way twice.
 
 The keys come from debug information. Each game is built once with it, and the tool gets a copy without it.
 

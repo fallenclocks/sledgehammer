@@ -72,16 +72,20 @@ Free games, built for Windows and run under Wine, with the numbers from the scre
 
 **An exam with seven games** asks the whole [`library`](LIBRARY.md) command for required addresses, also for the player, health and gold. Three of the games are held out: only their total is ever shown.
 
-| | Before | With this |
-| --- | --- | --- |
-| Practice games, right | 3 of 24 | 6 of 24 |
-| Practice games, wrong | 1 | 0 |
-| Practice games, right one among the first five | 7 | 19 |
-| Held-out games, right | 3 of 17 | 3 of 17 |
-| Held-out games, wrong | 0 | 0 |
-| Held-out games, right one among the first five | 3 | 6 |
+| | Without it | Functions found | Equal places told apart too |
+| --- | --- | --- | --- |
+| Practice games, right | 3 of 24 | 7 of 24 | 14 of 24 |
+| Practice games, wrong | 1 | 0 | 0 |
+| Practice games, right one among the first five | 7 | 19 | 20 |
+| Held-out games, right | 3 of 17 | 3 of 17 | 4 of 17 |
+| Held-out games, wrong | 0 | 0 | 0 |
+| Held-out games, right one among the first five | 3 | 6 | 6 |
 
-**So on games it has not seen it gives better leads, and nothing more that is sure.** A first version took any file with the number in it for the save. It had 3 wrong addresses in the held-out games, and that is why the number now has to come back to the same place. The held-out games were asked twice because of that.
+The last two columns were scored by newer rules of the exam than the first. By the old rules, the second had 6 of 24.
+
+**So the practice games doubled, and the games it has not seen gained one address.** Practice results say what the method can do, and held-out results what to expect. Umoria is in neither set. There it went from 0 to 2 of 6, and its run uncovered two mistakes that were then fixed.
+
+A first version took any file with the number in it for the save. It had 3 wrong addresses in the held-out games, and that is why the number now has to come back to the same place. The held-out games were asked several times while this was built.
 
 ## Limits
 
