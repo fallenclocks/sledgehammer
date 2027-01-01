@@ -20,6 +20,7 @@ pub fn report(build: &str, found: Vec<Found>) -> FrozenTypes {
         places: Vec::new(),
         functions: Vec::new(),
         values: Vec::new(),
+        libraries: Vec::new(),
     }
 }
 

@@ -24,7 +24,7 @@
 - Derive the opt-in narration meter from PCM accepted by the WAV writer. An open device alone is insufficient. Distinguish no device, missing buffers, quiet PCM, recovery and dropped audio. Preserve interruptions in the final summary even after recovery. A level measures signal energy and cannot identify a speaker or judge speech clarity.
 - Keep readable-page masks independent from compact nonzero payloads during capture and replay. This preserves zero-valued evidence and holes. Only fixed program data can use the optional temporary file. Leave live pages in RAM and preserve the memory and change file formats. Expire noise before the eight-bit sweep clock wraps. Bound change batches and checkpoint queues independently.
 - Reconcile the last monitor reading after both capture threads finish. A key or stop file can interrupt a sweep, so the picture thread can finish first. A periodic checkpoint records the last sample time, which can precede the instant the file was written. Report that sample time separately from elapsed recording time.
-- Keep activity prompts optional. They use elapsed time and explicit marks. The viewer does not infer what the player did. Measure capture with the synthetic `recording_budget` example and confirm real game performance separately. See [the passive guide](docs/PASSIVE.md#long-sessions).
+- Keep activity prompts optional. They use elapsed time and explicit marks. The viewer does not infer what the player did. Measure capture with the synthetic `recording_budget` example and confirm real game performance separately. See [the passive guide](docs/PASSIVE-REFERENCE.md#long-sessions).
 
 ## Monitor artwork and unattended library discovery
 

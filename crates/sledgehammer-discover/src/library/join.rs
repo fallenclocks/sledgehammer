@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::numbers::Numbers;
 use super::traces::Walk;
-use super::{fits, words_of, Answers, Need, Wanted};
+use super::{fits, is_bundled, words_of, Answers, Need, Wanted};
 use crate::frozen_types::{FieldSeen, FrozenTypes, TypeSeen, ValuesSeen};
 use crate::living::map::{KindSeen, Map};
 use crate::living::names::ValueType;
@@ -196,6 +196,11 @@ impl Known {
             map,
             ..Self::default()
         };
+        // A copy of the game's memory can hold a library's list as well, without saying so.
+        let theirs: HashSet<String> = (reports.iter())
+            .flat_map(|r| &r.libraries)
+            .flat_map(|l| l.types.iter().cloned())
+            .collect();
         for report in reports {
             known.choices.extend(report.values);
             for f in report.functions {
@@ -206,6 +211,9 @@ impl Known {
                 });
             }
             for t in report.types {
+                if theirs.contains(&t.name) || is_bundled(&t.name) {
+                    continue;
+                }
                 for f in &t.functions {
                     known.functions.extend(f.rva.map(|rva| NamedFunction {
                         name: format!("{}::{}", t.name, f.name),
@@ -508,7 +516,9 @@ impl Known {
         let mut out = Vec::new();
         for (kind, k) in map.kinds.iter().enumerate() {
             let name = self.name_of(kind);
-            let named = name.map_or(0, |n| fits(n, &thing.words, &thing.not));
+            let named = name
+                .filter(|n| !is_bundled(n))
+                .map_or(0, |n| fits(n, &thing.words, &thing.not));
             let led_by = self.led_by(kind);
             let led = led_by.map_or(0, |(_, f)| fits(&f.name, &thing.words, &thing.not));
             let society = map.societies.contains(&kind);
@@ -671,7 +681,8 @@ impl Known {
     }
 
     fn functions(&self, function: &super::Function) -> Vec<FunctionCandidate> {
-        let found = self.functions.iter().filter_map(|f| {
+        let own = self.functions.iter().filter(|f| !is_bundled(&f.name));
+        let found = own.filter_map(|f| {
             let score = fits(&f.name, &function.words, &function.not);
             (score > 0).then(|| FunctionCandidate {
                 score,

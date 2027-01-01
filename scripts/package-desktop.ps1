@@ -75,8 +75,8 @@ try {
     }
     $docs = New-Item -ItemType Directory -Path (Join-Path $dest 'docs')
     $repository = 'https://github.com/fallenclocks/sledgehammer/blob/main'
-    $bundled = @('WORKBENCH','DESKTOP','FRAMEWORKS','OFFLINE-INDEX','AI-ASSISTANTS','START-HERE',
-        'AUTOPILOT','ADDRESS-PACKAGES','ROADMAP','FRAMEWORK-PILOT','BENCHMARK','CAPABILITY-SCORING','DIFFERENTIAL','COMPARISONS','DISCOVERY-REHEARSAL')
+    $bundled = @('WORKBENCH','DESKTOP','DESKTOP-REFERENCE','FRAMEWORKS','OFFLINE-INDEX','OFFLINE-REFERENCE','NAMING-REVIEW','AI-ASSISTANTS','AI-ASSISTANTS-REFERENCE','START-HERE',
+        'AUTOPILOT','AUTOPILOT-FOLDER','AUTOPILOT-REFERENCE','AUTOPILOT-APPROVALS','AUTOPILOT-LIVE','AUTOPILOT-HUNTS','AUTOPILOT-TESTS','ADDRESS-PACKAGES','ADDRESS-PACKAGES-REFERENCE','ROADMAP','FRAMEWORK-PILOT','BENCHMARK','CAPABILITY-SCORING','DIFFERENTIAL','DIFFERENTIAL-REFERENCE','COMPARISONS','DISCOVERY-REHEARSAL')
     # A bundled guide links to the repository for any guide that is not bundled.
     $external = (Get-ChildItem -LiteralPath 'docs' -Filter '*.md').BaseName | Where-Object { $_ -notin $bundled }
     foreach ($guide in $bundled) {

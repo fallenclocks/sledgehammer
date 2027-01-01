@@ -62,7 +62,7 @@ cargo run --locked --manifest-path crates/sledgehammer-desktop/Cargo.toml --targ
 | What changed while I just played? | [`play`](docs/PLAY.md) | Yes, you play as you like |
 | Can a screen reader discover values and test its predictions? | [HUD lab](docs/HUD-LAB.md) | No, use the synthetic game or a completed recording |
 | What code touches the values in my save? | [`goals watch marked`](docs/MARKED-SAVES.md) | Yes |
-| Where did everything go after the patch? | [`match-builds`](docs/FINDING-THINGS.md#addresses-and-patch-day), [`living-world carry`](docs/LIVING-WORLD.md#use-it) | No, once both versions are mapped |
+| Where did everything go after the patch? | [`match-builds`](docs/STRUCTURE.md#match-two-versions), [`living-world carry`](docs/LIVING-WORLD.md#use-it) | No, once both versions are mapped |
 
 [Finding things in a game](docs/FINDING-THINGS.md) explains every command.
 
@@ -117,7 +117,7 @@ We mapped an old version of Cyberpunk 2077, hid the class names and looked for t
   <img src="docs/art/update-test-light.svg" alt="Blind test: from version 2.21 to 2.31, 1,473 of 1,698 classes were found again (87%) and 4 were wrong; from 2.21 to 2.51, 1,344 of 1,685 (80%) and 10 were wrong. Improved since, not blind: 1,519 (89%) with 6 wrong, and 1,420 (84%) with 15 wrong." width="100%">
 </picture>
 
-In each test, one of the roughly 2,600 graded finds that the tool called sure was wrong. The rules of the blind test had been tuned on 2.31 and 2.51, but not on 2.21. The hard part is what an update itself changed: of 103 such classes in 2.51, the blind test found 53 and the improved rules find 75. This is one game, and only a version that nobody has looked at yet can show how much of the gain holds elsewhere. [All the numbers](docs/LIVING-WORLD.md#measured).
+In each test, one of the roughly 2,600 graded finds that the tool called sure was wrong. The rules of the blind test had been tuned on 2.31 and 2.51, but not on 2.21. The hard part is what an update itself changed: of 103 such classes in 2.51, the blind test found 53 and the improved rules find 75. This is one game, and only a version that nobody has looked at yet can show how much of the gain holds elsewhere. [All the numbers](docs/LIVING-WORLD-DETAILS.md#measured).
 
 ## The rules it keeps
 
@@ -136,7 +136,7 @@ In each test, one of the roughly 2,600 graded finds that the tool called sure wa
 | Use the Windows app | [Desktop](docs/DESKTOP.md), [workbench](docs/WORKBENCH.md) |
 | Connect my framework | [Frameworks](docs/FRAMEWORKS.md), [address packages](docs/ADDRESS-PACKAGES.md), [Mini EXT starter](examples/mini-ext/README.md) |
 | Prove what a function does | [Investigations](docs/INVESTIGATIONS.md), [labelled trials](docs/DIFFERENTIAL.md), [comparisons](docs/COMPARISONS.md) |
-| Work on Sledgehammer | [Architecture](docs/ARCHITECTURE.md), [roadmap](docs/ROADMAP.md), [clean-room policy](CLEAN_ROOM.md), [security](SECURITY.md) |
+| Work on Sledgehammer | [Architecture](docs/ARCHITECTURE.md), [standing exam](docs/EXAM.md), [roadmap](docs/ROADMAP.md), [clean-room policy](CLEAN_ROOM.md), [security](SECURITY.md) |
 
 ## Building
 

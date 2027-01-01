@@ -1,5 +1,7 @@
 # What can discovery establish?
 
+*For people who test Sledgehammer itself.* These rehearsals run the discovery tools on invented games whose answers are known, and count what was right, wrong and withheld. To look into a real game, read [Start here](START-HERE.md).
+
 Start with the [offline folder pass](AUTOPILOT.md#start-with-a-game-folder). It selects the executable, checks the installation and available file metadata, resumes the private index, suggests systems and reports open goals. The [passive workflow](PASSIVE.md) adds a snapshot or a recording only when you choose to collect one. Neither needs a model service.
 
 A **name** is text observed in a source. A **hypothesis** is an interpretation with a rival and a way to disprove it. A **private draft** is a candidate read for one exact build. A production address library also needs owner checks, independent results and the consumer's release checks. A high score on a simulator cannot replace those checks.

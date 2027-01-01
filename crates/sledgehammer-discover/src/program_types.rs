@@ -7,7 +7,8 @@ use std::fmt::Write as _;
 use sledgehammer_index::type_list::{Doubt, Grade, Member, ProgramTypes, Source};
 
 use crate::frozen_types::{
-    show, FieldSeen, FrozenTypes, NamedCode, ReadFrom, TypeSeen, ValuesSeen, FROZEN_TYPES_SCHEMA,
+    show, FieldSeen, FrozenTypes, LibrarySeen, NamedCode, ReadFrom, TypeSeen, ValuesSeen,
+    FROZEN_TYPES_SCHEMA,
 };
 
 /// Read the same file-only report for the folder workflow and the types CLI.
@@ -41,7 +42,14 @@ pub fn report(build: &str, found: ProgramTypes) -> FrozenTypes {
         values: v.values,
         read_from: read_from(v.source, None),
     });
+    let libraries = found.libraries.into_iter().map(|l| LibrarySeen {
+        name: l.library.into(),
+        unnamed: l.types.iter().filter(|t| t.name.is_none()).count(),
+        fields: l.types.iter().map(|t| t.members.len()).sum(),
+        types: l.types.into_iter().filter_map(|t| t.name).collect(),
+    });
     FrozenTypes {
+        libraries: libraries.collect(),
         schema: FROZEN_TYPES_SCHEMA.into(),
         build: build.into(),
         copied_by: "file".into(),
@@ -161,6 +169,11 @@ pub fn counts(report: &FrozenTypes) -> String {
         }
     }
     let _ = writeln!(out, "data: named functions: {}", report.functions.len());
+    for l in &report.libraries {
+        let types = l.types.len() + l.unnamed;
+        let _ = writeln!(out, "left out, of {}: types: {types}", l.name);
+        let _ = writeln!(out, "left out, of {}: fields: {}", l.name, l.fields);
+    }
     out
 }
 
@@ -183,6 +196,15 @@ pub fn summary(report: &FrozenTypes, find: &[String]) -> String {
         report.functions.len(),
         report.values.len(),
     );
+    for l in &report.libraries {
+        let _ = writeln!(
+            out,
+            "Left out: {} types with {} fields of {}, a library that the program carries",
+            l.types.len() + l.unnamed,
+            l.fields,
+            l.name,
+        );
+    }
     for text in find {
         show(&mut out, text, &matching(report, text));
     }
@@ -263,7 +285,7 @@ fn matching(report: &FrozenTypes, text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sledgehammer_index::type_list::{NamedFunction, ProgramType, Values};
+    use sledgehammer_index::type_list::{LibraryTypes, NamedFunction, ProgramType, Values};
 
     fn found() -> ProgramTypes {
         let member = |name: &str, offset, doubt: Option<Doubt>| Member {
@@ -306,7 +328,35 @@ mod tests {
                 at: 0x6000,
             }],
             function_tables: Vec::new(),
+            libraries: Vec::new(),
         }
+    }
+
+    #[test]
+    fn what_a_library_brought_is_counted_and_not_listed() {
+        let mut found = found();
+        let theirs = ProgramType {
+            name: Some("CMS_Receipt".into()),
+            ..found.types[0].clone()
+        };
+        let unnamed = ProgramType {
+            name: None,
+            ..theirs.clone()
+        };
+        found.libraries.push(LibraryTypes {
+            library: "OpenSSL",
+            types: vec![theirs, unnamed],
+        });
+        let report = report("abc", found);
+        assert_eq!(report.types.len(), 1);
+        assert_eq!(report.libraries[0].types, ["CMS_Receipt"]);
+        let text = summary(&report, &["health".into()]);
+        assert!(
+            text.contains("\nLeft out: 2 types with 6 fields of OpenSSL,"),
+            "{text}"
+        );
+        assert_eq!(text.matches("+0x18: health").count(), 1, "{text}");
+        assert!(counts(&report).contains("left out, of OpenSSL: types: 2\n"));
     }
 
     #[test]

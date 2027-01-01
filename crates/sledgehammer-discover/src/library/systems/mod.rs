@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use super::join::{type_of, Known};
-use super::words_of;
+use super::{is_bundled, words_of};
 use crate::frozen_types::FieldSeen;
 use crate::living::names::ValueType;
 
@@ -283,7 +283,7 @@ pub fn find(known: &Known, list: &Vocabulary, also: &Also<'_>, build: &str) -> S
         let mut parts = f.name.rsplit("::");
         let last = parts.next().unwrap_or(&f.name);
         let of_itself = parts.next() == Some(last) || last.starts_with('~');
-        if of_itself || list.part(&words_of(&f.name)) != Part::Game {
+        if of_itself || part_of(list, &f.name) != Part::Game {
             continue;
         }
         for hit in list.hits(&words_of(last)).iter().filter(|h| h.strong) {
@@ -357,13 +357,21 @@ pub fn find(known: &Known, list: &Vocabulary, also: &Also<'_>, build: &str) -> S
     }
 }
 
+/// What a name is for. A library that the game carries is machinery, whatever its words say.
+fn part_of(list: &Vocabulary, name: &str) -> Part {
+    if is_bundled(name) {
+        Part::Machinery
+    } else {
+        list.part(&words_of(name))
+    }
+}
+
 /// Every class that has a name, once.
 fn classes<'a>(known: &'a Known, list: &Vocabulary) -> Vec<Class<'a>> {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut out = Vec::new();
     let mut add = |name: &'a str, fields: &'a [FieldSeen], parent: Option<&'a str>, kind| {
-        let words = words_of(name);
-        if words.is_empty() || !seen.insert(name) {
+        if words_of(name).is_empty() || !seen.insert(name) {
             return;
         }
         // A list of things is no thing of its own: `Handler<Player>`.
@@ -376,7 +384,7 @@ fn classes<'a>(known: &'a Known, list: &Vocabulary) -> Vec<Class<'a>> {
             fields,
             parent,
             kind,
-            part: list.part(&words),
+            part: part_of(list, name),
             hits: list.hits(&last),
             words: last,
         });
@@ -454,7 +462,7 @@ fn by_fields(known: &Known, list: &Vocabulary, all: &mut [Evidence], c: usize, c
 /// What a list of choices speaks of: by its name, or by most of its choices.
 fn by_choices(list: &Vocabulary, all: &mut [Evidence], choice: &crate::frozen_types::ValuesSeen) {
     let name = choice.name.as_deref().unwrap_or("");
-    if name.is_empty() || list.part(&words_of(name)) != Part::Game {
+    if name.is_empty() || part_of(list, name) != Part::Game {
         return;
     }
     let last = name.rsplit("::").next().unwrap_or(name);

@@ -1,0 +1,117 @@
+{
+  "schema": "sledgehammer.exam-game/1",
+  "id": "angband",
+  "set": "practice",
+  "about": "Angband 4.2.5. C, turn by turn. Used once before, to test the frozen-world search after its rules were final. Its health is a 16-bit number.",
+  "source": "angband/angband, tag 4.2.5",
+  "exe": "angband.exe",
+  "window": "^Angband$",
+  "menu": {
+    "args": [],
+    "wait": 5
+  },
+  "load": {
+    "args": [
+      "lib\\user\\save\\test"
+    ],
+    "wait": 6
+  },
+  "save": {
+    "from": "angband",
+    "in_game": ".",
+    "clean": [
+      "lib/user/*.lok",
+      "lib/user/save/*"
+    ]
+  },
+  "key": {
+    "values": {
+      "character.health": {
+        "type": "i16",
+        "at": [
+          [
+            "&player",
+            "&((struct player*)0)->chp"
+          ]
+        ]
+      },
+      "character.max_health": {
+        "type": "i16",
+        "at": [
+          [
+            "&player",
+            "&((struct player*)0)->mhp"
+          ]
+        ]
+      },
+      "player.gold": {
+        "type": "i32",
+        "at": [
+          [
+            "&player",
+            "&((struct player*)0)->au"
+          ]
+        ]
+      }
+    },
+    "player": [
+      [
+        "&player",
+        "0"
+      ]
+    ],
+    "functions": {
+      "game.save_game": [
+        "savefile_save",
+        "save_game",
+        "save_game_checked"
+      ],
+      "game.load_game": [
+        "savefile_load"
+      ],
+      "game.world_loaded": [
+        "on_new_level"
+      ]
+    }
+  },
+  "play": {
+    "character.health": {
+      "set": [
+        17,
+        11,
+        14,
+        9
+      ],
+      "loaded": 20
+    },
+    "player.gold": {
+      "set": [
+        743,
+        706,
+        851,
+        664
+      ],
+      "loaded": 134
+    }
+  },
+  "systems": [
+    "health",
+    "energy",
+    "money",
+    "experience",
+    "skills",
+    "stats",
+    "magic",
+    "combat",
+    "effects",
+    "inventory",
+    "shops",
+    "monsters",
+    "food",
+    "places",
+    "saves",
+    "death",
+    "time",
+    "stealth"
+  ]
+}

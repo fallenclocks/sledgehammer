@@ -579,13 +579,15 @@ fn from_files(work: &mut Work, image: &PeImage<'_>) -> Result<(), String> {
             let fields: usize = report.types.iter().map(|t| t.fields.len()).sum();
             write_json(&work.file("types-file.json"), &report)?;
             let types = report.types.len();
-            Ok((
-                fields > 0 || !report.functions.is_empty(),
-                format!(
-                    "{types} types with {fields} fields, {} functions",
-                    report.functions.len()
-                ),
-            ))
+            let mut note = format!(
+                "{types} types with {fields} fields, {} functions",
+                report.functions.len()
+            );
+            for l in &report.libraries {
+                let theirs = l.types.len() + l.unnamed;
+                note += &format!("; left out {theirs} types of {}, a library", l.name);
+            }
+            Ok((fields > 0 || !report.functions.is_empty(), note))
         })?;
     }
     if !work.state.is_over(NAMES_IN_PROGRAM) {

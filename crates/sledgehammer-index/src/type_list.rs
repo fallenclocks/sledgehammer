@@ -20,6 +20,7 @@ use sledgehammer_scan::pe::PeImage;
 use crate::values::{self, Program};
 
 mod beside;
+mod bundled;
 mod code;
 mod data;
 mod group;
@@ -125,11 +126,22 @@ pub struct NamedFunction {
     pub at: u32,
 }
 
+/// Types of a public library that the program carries. They say nothing about the game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryTypes {
+    /// What the library is called.
+    pub library: &'static str,
+    /// Its types.
+    pub types: Vec<ProgramType>,
+}
+
 /// Everything that a program's lists say.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProgramTypes {
-    /// By name.
+    /// By name. Those of a library that the program carries are left out.
     pub types: Vec<ProgramType>,
+    /// The types of such libraries.
+    pub libraries: Vec<LibraryTypes>,
     /// Lists of choices.
     pub values: Vec<Values>,
     /// Functions, by address.
@@ -159,7 +171,10 @@ pub struct FunctionTable {
 /// members of types.
 #[must_use]
 pub fn read_tables(program: &PeImage<'_>) -> ProgramTypes {
-    data::read(&image::Image::new(program), &|_| {})
+    let image = image::Image::new(program);
+    let mut found = data::read(&image, &|_| {});
+    bundled::set_apart(&image, &mut found);
+    found
 }
 
 /// Reads the lists of a program. Gives nothing for a program that has none.
@@ -197,6 +212,14 @@ pub fn read(program: &PeImage<'_>, tell: &dyn Fn(String)) -> ProgramTypes {
     found
         .types
         .sort_by(|a, b| (&a.name, a.source).cmp(&(&b.name, b.source)));
+    bundled::set_apart(&image, &mut found);
+    for theirs in &found.libraries {
+        tell(format!(
+            "{} types of a library in the program, {}, left out",
+            theirs.types.len(),
+            theirs.library
+        ));
+    }
     found
 }
 

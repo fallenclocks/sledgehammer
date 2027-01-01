@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::living::names::ValueType;
 
+mod bundled;
 pub mod ids;
 pub mod join;
 pub mod numbers;
@@ -26,6 +27,8 @@ mod tests;
 pub mod traces;
 #[cfg(test)]
 mod traces_tests;
+
+pub use bundled::is_bundled;
 
 /// Schema of [`Wanted`].
 pub const WANTED_SCHEMA: &str = "sledgehammer.wanted/1";

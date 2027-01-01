@@ -1,23 +1,22 @@
-# Comparing two functions on held-out recordings
+# Comparing two functions on a fresh recording
 
-Choose a candidate RVA and a plausible rival on training data. Before inspecting
-held-out function counts, freeze the prediction, matching rules and thresholds.
-Use a fresh recording for the test. Label the action, a similar moment without
-the action, and a plausible confounder independently of either function's
-activity. For example, compare accepting an offer with reading the same panel
-and with receiving a similar notification from another action.
+You think a function belongs to an action, and another function could be the answer too. This checks both on recordings that played no part in choosing them.
 
-Run a comparison on an existing project or include it in a project run.
+To find a candidate first, use [labelled trials](DIFFERENTIAL.md).
+
+## How to run it
+
+1. Choose the candidate and the rival from your training recordings.
+2. Fix the plan below, before you look at the new recording.
+3. Record again, and label three kinds of moments by what you saw: the action, the same moment without it, and something similar. For example: accepting an offer, reading the same panel, and getting a similar message from something else.
+4. Run the comparison, by itself or as part of a project run:
 
 ```text
 sledgehammer-discover compare --project <project> --recordings <folder> --plan <json>
 sledgehammer-discover run ... --recordings <folder> --comparison <json>
 ```
 
-Both commands use the same JSON plan. The example shows one label per role.
-Replace the placeholders with lowercase SHA-256 digests from the import and
-add at least five separate moments **per role per split**, including test labels.
-RVAs are decimal integers relative to the selected executable.
+The plan shows one label of each kind. You need at least five **of each kind in both** the training and the test recordings. Checksums are lowercase SHA-256 from the import. The two addresses are ordinary (decimal) numbers, counted from the start of the program.
 
 ```json
 {
@@ -39,39 +38,29 @@ RVAs are decimal integers relative to the selected executable.
 }
 ```
 
-Only `manual` and `independent_marker` are accepted. Use a consistent trigger
-instant throughout. Optional `uncertainty_ms` defaults to zero. Recollections
-and detector-selected peaks are unsuitable. The tool checks distinct file
-digests, build identity and label membership. It cannot verify that two
-different files represent independent play, that a manual annotation was
-blind, or that the plan was frozen in advance. Keep the original plan and
-compare its exact file digest with `plan_sha256`. Use a new test session if
-you change the hypothesis after seeing results.
+`source` is `manual` or `independent_marker`. Always mark the same instant of the action. Do not label from memory, or from peaks a detector found. `uncertainty_ms` is optional and zero if left out.
 
-## Reading the report
+Keep the original plan. Its checksum must equal `plan_sha256` in the answer. If you change your idea after seeing the result, record a new test.
 
-* All sessions must use the same window length and count type. Positive
-  before and after spans must each cover at least one window. The limit is
-  4096 labels per plan. Both splits need valid examples of every declared
-  role/cohort combination. Each session needs both positives and matched
-  negatives. Stack-only data yields `insufficient_evidence`.
-* Check `trials` and `dropped` first. The occurrence scorer merges nearby
-  triggers of the same role and cohort within the after span. It excludes
-  overlapping trials, incomplete coverage, loads, pauses, focus loss and
-  uncertainty larger than the after span. The minimum of five applies
-  separately to each role after filtering.
-* Each valid trial contributes at most one hit per function in the after
-  span. The score is the positive hit rate minus the highest rate among
-  matched-negative and confounder cohorts. Each control pair gives hits
-  and valid trials. The preceding score describes activity before the
-  trigger and plays no part in selection.
-* A null function row means zero positive hits. The candidate must clear
-  `min_score` in (0, 1] and beat the rival by at least `min_margin` in (0, 2]
-  in **both** splits. With zero rival positive hits, its score is at most
-  zero. The reported margin then uses zero as a conservative upper bound
-  for the rival and sets `margin_is_lower_bound`.
-* `supported` means both splits met the thresholds. `rejected` means at least
-  one threshold failed with adequate data. `insufficient_evidence` takes
-  precedence when support is inadequate. Check `reasons` for the split
-  and failed check. These are descriptive associations only. No result
-  proves a role or a call, assigns a name, or binds an ID.
+## What you get
+
+| Answer | Meaning |
+| --- | --- |
+| `supported` | The candidate passed in both sets of recordings |
+| `rejected` | There was enough data, and at least one threshold failed |
+| `insufficient_evidence` | Too little usable data to say |
+
+`reasons` names the set of recordings and the check that failed. Look at `trials` and `dropped` before the scores.
+
+- **Score.** How often the function ran after the action, minus how often it ran in the worst of the other groups. Each try counts once for each function.
+- **Passing.** In both sets, the candidate must reach `min_score` (above 0, at most 1) and beat the rival by `min_margin` (above 0, at most 2).
+- **No row for a function** means that it never ran after the action. If the rival never did, its score counts as zero, and `margin_is_lower_bound` says so.
+- **Dropped tries.** Tries of the same group that lie close together become one. Left out are tries that overlap, that miss part of the recording, or that fall in loading, a pause or lost focus, and those whose uncertainty is longer than `after_ms`. The minimum of five counts what is left.
+- **`preceding`** describes the time before the action. It does not count.
+
+## Limits
+
+- All recordings need the same window length and the same kind of counts. The spans before and after must each cover at least one window. A plan holds at most 4,096 labels.
+- Both sets need usable examples of every group you name, and each recording needs positives and matched negatives. Recordings with call stacks only give `insufficient_evidence`.
+- The tool checks files, version and labels. It cannot know whether two files are separate play, whether you labelled blind, or whether the plan came first.
+- The answer is about a link in time. It proves no role and no call, gives no name and binds no ID.

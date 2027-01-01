@@ -1,0 +1,136 @@
+{
+  "schema": "sledgehammer.exam-game/1",
+  "id": "flare",
+  "set": "practice",
+  "about": "Flare 1.14 with its campaign. C++, an action role-playing game. Rules of the frozen-world search were made on it.",
+  "exe": "flare.exe",
+  "menu": {
+    "args": [
+      "--renderer=sdl",
+      "--no-audio",
+      "--mods=fantasycore,empyrean_campaign"
+    ],
+    "wait": 8
+  },
+  "load": {
+    "args": [
+      "--renderer=sdl",
+      "--no-audio",
+      "--mods=fantasycore,empyrean_campaign",
+      "--load-slot=1"
+    ],
+    "wait": 10
+  },
+  "save": {
+    "from": "flare",
+    "to": "flare"
+  },
+  "key": {
+    "values": {
+      "character.health": {
+        "type": "f32",
+        "at": [
+          [
+            "&pc",
+            "&((Avatar*)0)->stats.hp"
+          ]
+        ]
+      },
+      "character.max_health": {
+        "type": "f32",
+        "at": [
+          [
+            "&pc",
+            "&((Avatar*)0)->stats.current",
+            "0"
+          ]
+        ]
+      },
+      "player.gold": {
+        "type": "i32",
+        "at": [
+          [
+            "&menu",
+            "&((MenuManager*)0)->inv",
+            "&((MenuInventory*)0)->currency"
+          ],
+          [
+            "&pc",
+            "&((Avatar*)0)->stats.currency"
+          ]
+        ]
+      }
+    },
+    "player": [
+      [
+        "&pc",
+        "0"
+      ]
+    ],
+    "functions": {
+      "game.save_game": [
+        "SaveLoad::saveGame"
+      ],
+      "game.load_game": [
+        "SaveLoad::loadGame"
+      ],
+      "game.world_loaded": [
+        "GameStatePlay::resetGame",
+        "MapRenderer::load"
+      ]
+    }
+  },
+  "play": {
+    "character.health": {
+      "set": [
+        173,
+        131,
+        158,
+        97
+      ]
+    },
+    "player.gold": {
+      "set": [
+        743,
+        706,
+        851,
+        664
+      ],
+      "write": {
+        "type": "i32",
+        "at": [
+          "&menu",
+          "&((MenuManager*)0)->inv",
+          "&((MenuInventory*)0)->inventory[1].storage",
+          "&((ItemStack*)0)->quantity"
+        ]
+      },
+      "loaded": 743
+    }
+  },
+  "systems": [
+    "health",
+    "energy",
+    "money",
+    "experience",
+    "skills",
+    "stats",
+    "magic",
+    "combat",
+    "effects",
+    "inventory",
+    "shops",
+    "quests",
+    "dialogue",
+    "companions",
+    "monsters",
+    "places",
+    "saves",
+    "death",
+    "time"
+  ],
+  "hold": [
+    "Escape"
+  ],
+  "source": "flareteam/flare-engine and flare-game, tag v1.14"
+}

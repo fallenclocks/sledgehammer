@@ -2,3 +2,5 @@
 *.ps1 text eol=crlf
 *.cmd text eol=crlf
 *.def text eol=crlf
+# Saves of the standing exam stay as the games wrote them.
+scripts/exam/games/saves/** -text

@@ -965,3 +965,42 @@ fn functions_get_to_save_after_the_second_start_when_nobody_named_them() {
     answers.none.insert(none, "it has no saves".into());
     assert_ne!(what(&state, &answers, now), Do::Run(SAVES));
 }
+
+/// A report of a program with a library whose types have names that would fit.
+fn with_a_library(libraries: &serde_json::Value) -> Known {
+    let report = json!({
+        "schema": "sledgehammer.frozen-types/1", "build": "b", "copied_by": "file",
+        "types": [], "libraries": libraries,
+    });
+    // A copy of the memory has the same types, and does not know whose they are.
+    let memory = json!({
+        "schema": "sledgehammer.frozen-types/1", "build": "b", "copied_by": "data",
+        "types": [
+            { "name": "CMS_Health", "size": 0x20, "objects": 0, "fields": [
+                { "name": "health", "offset": 8, "kind": "float", "size": 4 }] },
+            { "name": "physx::Health", "size": 0x20, "objects": 0, "fields": [
+                { "name": "health", "offset": 8, "kind": "float", "size": 4 }] },
+        ],
+    });
+    let read = |r| serde_json::from_value(r).unwrap();
+    Known::new(vec![read(memory), read(report)], None)
+}
+
+#[test]
+fn a_library_gives_no_candidates_and_no_systems() {
+    let theirs = json!([{ "name": "OpenSSL", "types": ["CMS_Health"], "fields": 1 }]);
+    assert_eq!(with_a_library(&theirs).types(), 0);
+    // Without the program's word for it, only the namespace tells.
+    let known = with_a_library(&json!([]));
+    assert_eq!(known.types(), 1);
+    assert!(known.class("CMS_Health").is_some());
+
+    let mut known = with_a_library(&theirs);
+    known.class_names = ["IJob", "IJobScheduler", "JobQueue"]
+        .map(|name| format!("Graphine::Granite::{name}"))
+        .to_vec();
+    let list = super::systems::vocabulary::Vocabulary::new();
+    let found = super::systems::find(&known, &list, &super::systems::Also::default(), "b");
+    assert!(found.systems.is_empty(), "{:?}", found.systems);
+    assert_eq!(found.classes, [3, 0]);
+}
