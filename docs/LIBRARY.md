@@ -124,6 +124,7 @@ A step that found nothing does not end the work. The command says what it means 
 | Types were left out, of a library | The program carries a public library with a list of its own, such as OpenSSL. Its types say nothing about the game, so they are no candidates and speak for no system |
 | Names such as `#1A2B3C4D` | The game keeps only a hash of each name. Judge those by the type and by what the value did. The hash stays the same after an update |
 | No list of names in the running game | Things have no names. Look at them with `living-world show`, and find the player's values by `--shown` |
+| No function saves or loads in the copy | The game may do it on another thread, or only from its menu. [Follow it in the running game](MARKED-SAVES.md) |
 | A step failed twice | The command goes on without it. The log with its name says why. When the cause is gone, use `--again` |
 | The gate refused to look at the running game | The work goes on with the files only. Nothing here goes around the gate |
 | No kind fits a wanted thing | Load a save where it is there. For people that is a town, not a cave |
@@ -171,7 +172,7 @@ A framework keeps this file. It holds no addresses and nothing from a game, so i
 ## Limits
 
 - **Large games are hard.** Two tries of this command on a large commercial game found the clock, but neither the money nor the player. The other measurements are from small games. [The results](LIBRARY-REFERENCE.md#measured).
-- **Functions are not found by this command.** It lists functions by the names that the game gives them. Without such names, saving and loading have to come from [marked saves](MARKED-SAVES.md), [a frozen copy](FROZEN.md) or [Autopilot goals](AUTOPILOT.md), and go into `answers.json` by hand.
+- **Only functions about saves are found without names**: the one that saves, the one that loads, and leads for when the world is ready ([how, and what it misses](SAVES.md#limits)). All others are listed by the names that the game gives them. Without a name, they have to come from [marked saves](MARKED-SAVES.md), [a frozen copy](FROZEN.md) or [Autopilot goals](AUTOPILOT.md), and go into `answers.json` by hand.
 - **Somebody has to start the game and load a save**, once and then once more after a restart. The command only watches.
 - **The right name does not prove the meaning.** `health` can be the health of the thing that the player last hit. That is why the screen is asked.
 - **Values that the game keeps scrambled in memory** are not found by the screen's number. Nor are those that only a long way leads to: more than three objects for a number, more than two for the player.

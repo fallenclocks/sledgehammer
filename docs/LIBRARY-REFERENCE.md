@@ -80,9 +80,10 @@ With `--json`, stdout contains one JSON document. Keep stderr separate for progr
 2. **The names.** At the main menu it reads the game's own list of classes and members, [from its data alone](GAME-TYPES.md#from-the-games-data-alone) and then with its code. A game with scrambled code only gets the first.
 3. **The world.** With a save loaded, it [maps the world](LIVING-WORLD.md): the kinds of things, what each value does, who belongs to whom, and the [way from the program to each of them](LIVING-WORLD.md#ways-from-the-program).
 4. **The candidates.** It joins the names with the map. A kind of thing without a class name gets one when its size and places fit one of the game's types clearly better than any other. The page says so, because that is a guess. For each wanted entry it lists what it could be, best first, and why.
-5. **The systems.** It names [the systems that the game has](SYSTEMS.md), such as money or relationships, without being asked for any, and says how sure it is.
-6. **The table.** Your answers become IDs: a global for each way, a field for each step and value, a signature where the program's code surely uses the place, and the recipes that say how to read it.
-7. **The proof.** A number from the screen has to stand at the place that the table says. After a restart, the way has to lead there again.
+5. **Saving and loading.** It lets the game's functions [save and load in a copy](SAVES.md), as soon as a number of the player is passed or after the second start. No save on the disk is changed.
+6. **The systems.** It names [the systems that the game has](SYSTEMS.md), such as money or relationships, without being asked for any, and says how sure it is.
+7. **The table.** Your answers become IDs: a global for each way, a field for each step and value, a signature where the program's code surely uses the place, and the recipes that say how to read it.
+8. **The proof.** A number from the screen has to stand at the place that the table says. After a restart, the way has to lead there again.
 
 ## Finding a value by its number
 

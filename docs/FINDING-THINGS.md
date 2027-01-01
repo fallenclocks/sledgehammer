@@ -31,6 +31,7 @@ For offline, single-player games. Each guide says what it does to the game.
 | Learn values while I play as I like | [`play`](PLAY.md) |
 | Map people, homes and families while nobody plays | [`living-world`](LIVING-WORLD.md) |
 | Find what changes a number, with one paused screen | [`frozen`](FROZEN.md) |
+| Find the functions that save and load the game | [`saves`](SAVES.md) |
 | Find the code that loads a value, from an edited save | [`goals watch marked`](MARKED-SAVES.md) |
 | Use the file tools on a game whose code is scrambled on disk | [A snapshot](SNAPSHOT.md) |
 | Go from files to snapshot to recording, step by step | [Passive discovery](PASSIVE.md) |
