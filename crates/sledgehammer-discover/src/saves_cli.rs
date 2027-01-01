@@ -24,6 +24,9 @@ Options:
   --pid <N>             The same by process ID
   --shown <name=number> What the screen shows right now, such as gold=743 or gold=41.25
                         (repeatable). Numbers below 50 prove nothing
+  --place <name=address>
+                        An address that changed with this number, in hex (repeatable). Tells
+                        whether the save is written from there, also for a small number
   --copy <how>          auto (default), clone (the game plays on), or pause (the game stands
                         still for the copy)
   --minutes <N>         Stop trying functions after about this long (default 10)
@@ -34,6 +37,7 @@ Options:
 struct Request {
     game: Game,
     shown: Vec<(String, Shown)>,
+    places: Vec<(String, u64)>,
     minutes: u64,
     out: Option<PathBuf>,
     json: bool,
@@ -43,6 +47,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
     let mut request = Request {
         game: Game::default(),
         shown: Vec::new(),
+        places: Vec::new(),
         minutes: 10,
         out: None,
         json: false,
@@ -68,6 +73,15 @@ fn parse(args: &[String]) -> Result<Request, String> {
                     .shown
                     .push(shown.ok_or("--shown needs <name>=<number>")?);
             }
+            "--place" => {
+                let place = value.split_once('=').and_then(|(name, at)| {
+                    let at = u64::from_str_radix(at.trim_start_matches("0x"), 16).ok()?;
+                    Some((name.to_owned(), at))
+                });
+                request
+                    .places
+                    .push(place.ok_or("--place needs <name>=<address in hex>")?);
+            }
             "--minutes" => {
                 request.minutes = (value.parse().ok())
                     .filter(|m| (1..=600).contains(m))
@@ -78,6 +92,10 @@ fn parse(args: &[String]) -> Result<Request, String> {
         }
     }
     request.game.check()?;
+    let known = |(name, _): &(String, u64)| request.shown.iter().any(|(n, _)| n == name);
+    if !request.places.iter().all(known) {
+        return Err("--place needs a --shown with the same name".into());
+    }
     Ok(request)
 }
 
@@ -111,10 +129,16 @@ fn look(request: &Request) -> Result<ExitCode, String> {
         ..Limits::default()
     };
     let sought = saves::sought(&request.shown);
+    let places: Vec<(usize, u64)> = (request.places.iter())
+        .filter_map(|(name, at)| {
+            let number = request.shown.iter().position(|(n, _)| n == name)?;
+            Some((number, *at))
+        })
+        .collect();
     let found = hunt(
         &world,
         &saves::RealDisk,
-        &sought,
+        (&sought, &places),
         &objects.classes,
         &limits,
         &|line| eprintln!("{line}"),
@@ -151,6 +175,8 @@ mod tests {
             "--pid 4 --shown gold",
             "--pid 4 --shown =5",
             "--pid 4 --minutes 0",
+            "--pid 4 --place gold=10",
+            "--pid 4 --shown gold=743 --place gold=here",
             "--pid 4 --wat 1",
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad}");

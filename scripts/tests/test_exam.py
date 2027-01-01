@@ -69,6 +69,14 @@ class Scorer(unittest.TestCase):
         self.assertEqual(judged(table(kind="u32"))["character.health"], "right")
         self.assertEqual(judged(table(divide=1))["player.gold"], "wrong")
 
+    def test_where_the_exam_writes_a_number_is_right_as_well(self):
+        key = dict(KEY, values=dict(KEY["values"], **{"player.gold": dict(KEY["values"]["player.gold"], at=[[0x999]])}))
+        place = dict(type=KEY["values"]["player.gold"]["type"], at=KEY["values"]["player.gold"]["at"][0])
+        self.assertEqual(judged(table(), key)["player.gold"], "wrong")
+        self.assertEqual(judged(table(), dict(key, write={"player.gold": place}))["player.gold"], "right")
+        other = dict(key, write={"player.gold": dict(place, type="f64")})
+        self.assertEqual(judged(table(), other)["player.gold"], "wrong")
+
     def test_a_value_without_its_way_is_incomplete(self):
         made = table()
         del made["gameplay"]["functions"]["health"]
@@ -169,14 +177,14 @@ class HeldOut(unittest.TestCase):
 
 
 class Operator(unittest.TestCase):
-    def decide(self, state, functions, matches):
+    def decide(self, state, functions, matches, answered=None, asks=()):
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)
             files = {"state.json": state, "candidates.json": dict(functions=functions),
-                     "answers.json": dict(values={}, things={}, functions={})}
+                     "answers.json": dict(values={}, things={}, functions=answered or {})}
             for name, what in files.items():
                 (work / name).write_text(json.dumps(what))
-            tool = SimpleNamespace(work=work, matches=matches, read=lambda n: json.loads((work / n).read_text()))
+            tool = SimpleNamespace(work=work, matches=matches, asks=asks, read=lambda n: json.loads((work / n).read_text()))
             exam.decide(tool, WANTED)
             return json.loads((work / "answers.json").read_text())
 
@@ -200,6 +208,24 @@ class Operator(unittest.TestCase):
         got = self.decide(dict(numbers={"player.gold": dict(places=spots)}), {}, {"player.gold": True})
         self.assertEqual(got["values"]["player.gold"]["global"], "0x100")
         self.assertNotIn("kind", got["values"]["player.gold"])
+
+    def test_without_kinds_the_player_is_the_one_thing_that_holds_all_its_numbers(self):
+        def way(root, *steps, offset=16):
+            return {"global": root, "steps": list(steps), "offset": offset, "type": "i32"}
+        state = dict(numbers={"character.health": dict(places=[way(0x200, 8), way(0x100, offset=4)]),
+                              "player.gold": dict(places=[way(0x200, 24), way(0x100)])})
+        both = {"character.health": True, "player.gold": True}
+        player = self.decide(state, {}, both)["things"]["player"]
+        self.assertEqual((player["global"], player["steps"]), ("0x100", []))
+        state["numbers"]["player.gold"]["places"].pop()
+        self.assertEqual(self.decide(state, {}, both)["things"], {})
+
+    def test_an_answer_changes_only_when_the_tool_asks_again(self):
+        found = {"game.save_game": [dict(rva="0x2", score=70)]}
+        old = {"game.save_game": dict(rva="0x1", why="its name")}
+        for asks, rva in (((), "0x1"), (("game.save_game",), "0x2")):
+            got = self.decide(dict(numbers={}), found, {}, json.loads(json.dumps(old)), asks)
+            self.assertEqual(got["functions"]["game.save_game"]["rva"], rva)
 
     def test_a_tie_or_a_weak_name_is_no_answer(self):
         functions = {"game.save_game": [dict(rva="0x1", score=40), dict(rva="0x2", score=40)],

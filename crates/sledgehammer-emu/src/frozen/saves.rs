@@ -16,7 +16,7 @@ use iced_x86::{Decoder, DecoderOptions, FlowControl, OpKind, Register};
 
 use crate::cpu::{R8, R9, RCX, RDX};
 
-use super::disk::{ends, Disk, Met, Sought};
+use super::disk::{ends, Disk, Held, Met, Sought};
 use super::run::{base_register, Args, End, Runner};
 use super::survey::Class;
 use super::world::World;
@@ -58,9 +58,10 @@ pub struct Lead {
     /// place in the list that was asked for. A change of the number changed the file. For one
     /// that reads: the numbers that it took from the file into the game's memory.
     pub numbers: Vec<usize>,
-    /// For a function that reads: it put a number back where the one that saves had taken it
-    /// from. A page that only shows what is in a save puts it elsewhere.
-    pub home: bool,
+    /// Where the numbers are kept. For a function that writes: a change there changed the file.
+    /// For one that reads: it put a number back where the one that saves had taken it from. A
+    /// page that only shows what is in a save puts it elsewhere.
+    pub cells: Vec<Cell>,
     /// The file is also on the disk.
     pub on_disk: bool,
     /// How much of what it wrote is also in the file on the disk, from 0 to 1.
@@ -75,6 +76,17 @@ pub struct Lead {
     pub began: (u64, Args),
 }
 
+/// A place in the game's memory that has one of the numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cell {
+    /// The number, by its place in the list that was asked for.
+    pub number: usize,
+    /// Its address.
+    pub at: u64,
+    /// How it is kept there.
+    pub held: Held,
+}
+
 /// A function that is called beside the one that loads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ready {
@@ -85,6 +97,9 @@ pub struct Ready {
     /// Functions whose code calls it.
     pub callers: usize,
 }
+
+/// Numbers to look for, and addresses that changed with the screen, each with its number.
+pub type Numbers<'a> = (&'a [Sought], &'a [(usize, u64)]);
 
 /// What a hunt did.
 #[derive(Debug, Default)]
@@ -223,6 +238,8 @@ struct Tried {
     seen: Vec<Seen>,
     /// It asked for the made-up file, so it takes a path.
     asks: bool,
+    /// Files that it asked for and that are not there.
+    missed: Vec<String>,
     returned: bool,
 }
 
@@ -264,7 +281,7 @@ struct Hunt<'a> {
 pub fn hunt(
     world: &World<'_>,
     disk: &dyn Disk,
-    numbers: &[Sought],
+    (numbers, places): Numbers<'_>,
     classes: &BTreeMap<u64, Class>,
     limits: &Limits,
     progress: &(dyn Fn(&str) + Sync),
@@ -315,7 +332,7 @@ pub fn hunt(
         tried.len(),
         tried.iter().filter(|t| !t.1.seen.is_empty()).count()
     ));
-    out.writers = hunt.writers(&tried, numbers);
+    out.writers = hunt.writers(&tried, (numbers, places));
     progress(&format!("{} files are written", out.writers.len()));
     // A page about the character holds the money too. But only the save is read again, and gives
     // the number back.
@@ -324,7 +341,7 @@ pub fn hunt(
             break;
         }
         let readers = hunt.readers(&tried, &out.writers[i], numbers);
-        let whole = readers.first().is_some_and(|r| r.home);
+        let whole = readers.first().is_some_and(Lead::home);
         if i == 0 || whole {
             out.readers = readers;
             let save = out.writers.remove(i);
@@ -470,13 +487,14 @@ impl<'a> Hunt<'a> {
         Tried {
             args,
             asks: files.missed.iter().any(|m| asked(&m.0)),
+            missed: files.missed.iter().map(|m| m.0.clone()).collect(),
             seen,
             returned: end == End::Returned,
         }
     }
 
     /// Looks closer at the files that were written. Also gives what the first one holds.
-    fn writers(&self, tried: &[(u64, Tried)], numbers: &[Sought]) -> Vec<Lead> {
+    fn writers(&self, tried: &[(u64, Tried)], numbers: Numbers<'_>) -> Vec<Lead> {
         // By file: the runs that wrote it, the one that wrote most first.
         let mut files: BTreeMap<String, Vec<(u64, usize)>> = BTreeMap::new();
         for (i, (_, t)) in tried.iter().enumerate() {
@@ -533,7 +551,7 @@ impl<'a> Hunt<'a> {
         root: u64,
         args: &Args,
         roots: usize,
-        numbers: &[Sought],
+        (numbers, places): Numbers<'_>,
     ) -> Option<Lead> {
         let written = |runner: &Runner<'a>| {
             let all = runner.space.files().iter();
@@ -558,7 +576,7 @@ impl<'a> Hunt<'a> {
             bytes: own.uses[n].wrote,
             size: bytes.len() as u64,
             numbers: Vec::new(),
-            home: false,
+            cells: Vec::new(),
             on_disk: false,
             alike: 0.0,
             roots,
@@ -575,12 +593,13 @@ impl<'a> Hunt<'a> {
         for sought in numbers {
             let ours = |m: &&Met| m.number == sought.number && m.value == sought.value;
             let cells: Vec<&Met> = met.iter().filter(ours).collect();
-            let some = (1..=MOST_CELLS).contains(&cells.len());
-            if !some || sought.value.abs() < TELLING || outcome.end == End::Budget {
-                continue;
-            }
-            let mut follow = Vec::new();
-            for cell in cells {
+            // A place that changed with the screen needs no rare number.
+            let (asked, rest): (Vec<&Met>, Vec<&Met>) =
+                (cells.into_iter()).partition(|m| places.contains(&(m.number, m.at)));
+            let some = (1..=MOST_CELLS).contains(&rest.len());
+            let some = some && sought.value.abs() >= TELLING && outcome.end != End::Budget;
+            let mut follow: Vec<Cell> = Vec::new();
+            for cell in asked.into_iter().chain(rest.into_iter().filter(|_| some)) {
                 let change = (
                     cell.at,
                     cell.held.size(),
@@ -589,12 +608,13 @@ impl<'a> Hunt<'a> {
                 self.call(runner, root, args, self.limits.long, Some(change));
                 let now = written(runner).map(|n| &runner.space.files()[n].bytes);
                 if now.is_some_and(|now| *now != bytes) {
-                    follow.push(cell.at);
+                    follow.push(cell.cell());
                 }
             }
             if !follow.is_empty() && follow.len() <= FEW {
                 lead.numbers.push(sought.number);
-                leading.extend(follow);
+                leading.extend(follow.iter().map(|c| c.at));
+                lead.cells.extend(follow);
             }
         }
         if !leading.is_empty() {
@@ -622,7 +642,7 @@ impl<'a> Hunt<'a> {
             return Vec::new();
         };
         for met in &files.met {
-            if save.numbers.contains(&met.number) {
+            if save.cells.contains(&met.cell()) {
                 let value = met.value + 3.0;
                 let mark = Sought {
                     number: met.number,
@@ -659,7 +679,9 @@ impl<'a> Hunt<'a> {
 
         let mut jobs: Vec<(u64, Args)> = Vec::new();
         for (f, t) in tried {
+            // The first save of a game is on no disk yet.
             let read = t.seen.iter().any(|s| !s.written && is(&s.path));
+            let read = read || t.missed.iter().any(|m| is(m));
             if read || t.asks {
                 jobs.push((*f, t.args));
             }
@@ -698,7 +720,10 @@ impl<'a> Hunt<'a> {
                     bytes: file.read,
                     size: file.bytes.len() as u64,
                     numbers: taken,
-                    home: own.met.iter().any(|m| changes.iter().any(|c| c.0 == m.at)),
+                    cells: (own.met.iter())
+                        .filter(|m| changes.iter().any(|c| c.0 == m.at))
+                        .map(Met::cell)
+                        .collect(),
                     on_disk: save.on_disk,
                     alike: 0.0,
                     roots: 1,
@@ -799,6 +824,12 @@ impl Tried {
 }
 
 impl Lead {
+    /// Whether it put a number back where the function that saves had taken it from.
+    #[must_use]
+    pub fn home(&self) -> bool {
+        !self.cells.is_empty()
+    }
+
     /// It was given a path that this search made up, so nothing tells what the game uses it for.
     #[must_use]
     pub fn made_up(&self) -> bool {
@@ -811,7 +842,7 @@ impl Lead {
         let part = self.bytes.min(self.size) as f64 / self.size.max(1) as f64;
         let made_up = self.made_up();
         self.numbers.len() as f64 * 10.0
-            + f64::from(u8::from(self.home)) * 20.0
+            + f64::from(u8::from(self.home())) * 20.0
             + f64::from(u8::from(self.on_disk && !made_up)) * 2.0
             + self.alike * 2.0
             + f64::from(u8::from(speaks_of_saves(&self.path) && !made_up)) * 3.0

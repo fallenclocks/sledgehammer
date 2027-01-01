@@ -167,6 +167,7 @@ impl Trace {
             divide: here.divide,
             minutes_behind: false,
             moved: true,
+            saved: false,
         };
         let own = |here: &Here| moment.is_in(base, here.at).then(|| here.at - base);
         let mut out: Vec<Spot> = (left.iter())

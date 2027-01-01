@@ -17,20 +17,22 @@ def offsets(table):
 
 
 def recipe(table, wanted, name):
-    """How the table says that a value is read: the list of IDs, ending in the place itself, and scale."""
+    """How the table says that a value is read: the list of IDs, ending in the place itself, the scale,
+    and the type when it does not stand with the ID."""
     value, play = wanted["values"][name], table.get("gameplay", {})
     found = (play.get("functions", {}).get(value.get("reads"))
              or play.get("items", {}).get(value.get("item")))
     if found and found["kind"] == "field":
-        return [*found["object"], found["field"]], found.get("divide", 1)
+        return [*found["object"], found["field"]], found.get("divide", 1), None
     if found and found["kind"] == "global":
-        return [found["parts"][0]["data"]], found["parts"][0].get("divide", 1)
+        part = found["parts"][0]
+        return [part["data"]], part.get("divide", 1), part.get("type")
     if table["ids"][name]["kind"] == "data":
-        return [name], None
+        return [name], None, None
     # An item without a recipe can still have its way written out.
     root = f"{name}_root"
     if root in table["ids"]:
-        return [*way(table, root), name], None
+        return [*way(table, root), name], None, None
     raise Unusable
 
 
@@ -51,9 +53,9 @@ def places(table, wanted):
     for name in wanted["values"]:
         if name in table["ids"]:
             try:
-                ids, divide = recipe(table, wanted, name)
+                ids, divide, kind = recipe(table, wanted, name)
                 field = table["ids"][name].get("field", {})
-                claims[name] = dict(at=[at[i] for i in ids], divide=divide, type=field.get("type"))
+                claims[name] = dict(at=[at[i] for i in ids], divide=divide, type=field.get("type") or kind)
             except Unusable:
                 claims[name] = None
     for name in wanted["functions"]:
@@ -69,6 +71,15 @@ def reads_alike(claim, truth):
 
     return truth is not None and claim["divide"] in (None, truth["divide"]) and (
         claim["type"] is None or plain(claim["type"]) == plain(truth["type"]))
+
+
+def truths(key, name):
+    """Every right way to a number. Where the exam writes it is the game's own place for it, and the
+    others can be copies that the game makes of it. A place of another type or scale does not count."""
+    truth = key["values"].get(name, {})
+    place = key.get("write", {}).get(name)
+    same = place and place["type"] == truth.get("type")
+    return [*truth.get("at", []), *([place["at"]] if same else [])]
 
 
 def judge(claims, key, follow, asked=REQUIRED):
@@ -88,7 +99,7 @@ def judge(claims, key, follow, asked=REQUIRED):
             right = set(key["functions"][name])
             given = {claims[name]} if name in claims else set()
         else:
-            paths = key["player"] if name == "player" else key["values"].get(name, {}).get("at", [])
+            paths = key["player"] if name == "player" else truths(key, name)
             right = ends(paths) if name in claims else set(map(tuple, paths))
             given = ends([claims[name]["at"]]) if claims.get(name) else set()
             if given and name != "player" and not reads_alike(claims[name], key["values"].get(name)):
@@ -117,7 +128,7 @@ def number_ranks(state, key, world, follow):
     out = {}
     for name, truth in key["values"].items():
         right = set()
-        for path in truth["at"]:
+        for path in truths(key, name):
             try:
                 right.add(follow(path))
             except OSError:

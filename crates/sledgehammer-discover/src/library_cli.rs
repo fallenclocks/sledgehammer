@@ -358,7 +358,7 @@ fn run(mut request: Request) -> Result<ExitCode, String> {
         }
         if step == SAVES {
             let pid = pid.ok_or("the game does not run")?;
-            find_saves(&mut work, pid, request.copy.as_deref(), &[])?;
+            find_saves(&mut work, pid, request.copy.as_deref(), &[], &[])?;
             continue;
         }
         with_game(
@@ -380,9 +380,28 @@ fn run(mut request: Request) -> Result<ExitCode, String> {
             &open_game(pid.ok_or("--shown needs the running game")?)?,
             &image,
         )?;
-        if can_prove_saves(&work, &wanted, &answers, &request.shown) {
-            let pid = pid.ok_or("--shown needs the running game")?;
-            find_saves(&mut work, pid, request.copy.as_deref(), &request.shown)?;
+        let game = pid.ok_or("--shown needs the running game")?;
+        let open = open_places(
+            &work,
+            &made,
+            &seen,
+            (&wanted, &answers),
+            &request.shown,
+            game,
+        )?;
+        let tied = open.tied && work.state.ties_tried < TIES;
+        if tied || can_prove_saves(&work, &wanted, &answers, &request.shown) {
+            match tied {
+                true => work.state.ties_tried += 1,
+                false => work.state.saves_tried += 1,
+            }
+            let copy = request.copy.as_deref();
+            let found = find_saves(&mut work, game, copy, &request.shown, &open.places)?;
+            if let Some(found) = found {
+                let game = open_game(game)?;
+                settle(&mut work, &made, &seen, (&wanted, &answers), &game, &found);
+                work.keep()?;
+            }
         }
         let known = known(&work)?;
         made = put_together(&mut work, &wanted, &answers, &known, &image)?;
@@ -816,17 +835,21 @@ fn find_saves(
     pid: u32,
     copy: Option<&str>,
     shown: &[(String, String)],
-) -> Result<(), String> {
+    places: &[(String, u64)],
+) -> Result<Option<SavesFound>, String> {
     let new = work.file("saves-new.json");
     let mut args: Vec<String> = vec![SAVES.into(), "--pid".into(), pid.to_string()];
     for (id, number) in shown {
         args.extend(["--shown".into(), format!("{id}={number}")]);
     }
+    for (id, at) in places {
+        args.extend(["--place".into(), format!("{id}={at:#x}")]);
+    }
     if let Some(copy) = copy.filter(|c| *c != "live") {
         args.extend(["--copy".into(), copy.into()]);
     }
     args.extend(["--out".into(), new.to_string_lossy().into_owned()]);
-    work.state.saves_tried += u32::from(!shown.is_empty());
+    let mut kept = None;
     work.step(SAVES, |work| {
         if new.exists() {
             std::fs::remove_file(&new).map_err(|e| format!("{}: {e}", new.display()))?;
@@ -837,9 +860,13 @@ fn find_saves(
         let to = work.file(SAVES_FILE);
         let old: Option<SavesFound> = read_json(&to).ok();
         // A later try with other numbers takes away nothing that an earlier one proved.
-        let best = old
+        let mut best = old
             .filter(|old| proven(old) > proven(&found))
-            .unwrap_or(found);
+            .unwrap_or_else(|| found.clone());
+        kept = Some(found);
+        // Addresses are worth nothing in the next start.
+        best.kept.clear();
+        let _ = std::fs::remove_file(&new);
         write_json(&to, &best)?;
         let note = format!(
             "{} functions write a file and {} read the save, {} proven",
@@ -848,7 +875,88 @@ fn find_saves(
             proven(&best)
         );
         Ok((!best.save.is_empty(), note))
-    })
+    })?;
+    Ok(kept)
+}
+
+/// How often ties between places may cost a run of the save functions.
+const TIES: u32 = 3;
+
+/// Where the candidates of the numbers on the screen are in this start of the game.
+#[derive(Default)]
+struct OpenPlaces {
+    places: Vec<(String, u64)>,
+    /// Some number has several that nothing else tells apart.
+    tied: bool,
+}
+
+/// The few places that changed with each number on the screen and have no answer yet.
+fn open_places(
+    work: &Work,
+    made: &Made,
+    known: &Known,
+    (wanted, answers): (&Wanted, &Answers),
+    shown: &[(String, String)],
+    pid: u32,
+) -> Result<OpenPlaces, String> {
+    let state = &work.state;
+    let mut open = OpenPlaces::default();
+    if state.scrambled || state.live_refused.is_some() {
+        return Ok(open);
+    }
+    let game = open_game(pid)?;
+    let word = |at: u64| game.word(at);
+    for (id, _) in shown.iter().filter(|(id, _)| !made.reads.contains_key(id)) {
+        let (Some(value), Some(numbers)) = (wanted.values.get(id), state.numbers.get(id)) else {
+            continue;
+        };
+        let roots = roots(known, answers, made, &value.of);
+        let found = numbers.open(&plain(&roots, game.base, &word));
+        open.tied |= !found.is_empty() && numbers.sure().is_none();
+        open.places
+            .extend(found.into_iter().map(|at| (id.clone(), at)));
+    }
+    Ok(open)
+}
+
+/// Marks the candidates that the save is written from.
+fn settle(
+    work: &mut Work,
+    made: &Made,
+    known: &Known,
+    (wanted, answers): (&Wanted, &Answers),
+    game: &Game,
+    found: &SavesFound,
+) {
+    let word = |at: u64| game.word(at);
+    for (id, numbers) in &mut work.state.numbers {
+        let cells = found.kept_at(id);
+        let Some(value) = wanted.values.get(id).filter(|_| !cells.is_empty()) else {
+            continue;
+        };
+        let roots = roots(known, answers, made, &value.of);
+        if numbers.saved_from(&plain(&roots, game.base, &word), &cells) > 0 {
+            eprintln!(
+                "{id}: the save is written from {}",
+                numbers.places[0].answer()
+            );
+        }
+    }
+}
+
+/// Where to look when only known places are read.
+fn plain<'a>(
+    roots: &'a [(usize, u64, Vec<u32>)],
+    base: u64,
+    word: &'a dyn Fn(u64) -> Option<[u8; 8]>,
+) -> Where<'a> {
+    Where {
+        roots,
+        program: &[],
+        base,
+        word,
+        wait: None,
+    }
 }
 
 fn screen_binding(wanted: &Wanted, answers: &Answers, made: &Made, id: &str) -> Option<String> {

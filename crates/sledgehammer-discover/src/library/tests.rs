@@ -15,6 +15,7 @@ use super::state::{
 };
 use super::{fits, words_of, Answers, Function, FunctionAnswer, Role, ValueAnswer, Wanted};
 use crate::living::map::Map;
+use crate::living::names::ValueType;
 use crate::living::tests::{look, world, World, PEOPLE_GLOBAL, PLAYER_GLOBAL, PROGRAM};
 use crate::living::ways::{Entries, Length, Slots};
 use crate::saves::{FileFunction, ReadyFunction, SavesFound};
@@ -703,6 +704,103 @@ fn a_clock_is_found_by_watching_it_run() {
     let mut numbers = Numbers::default();
     assert!(matches!(look(&mut numbers, "12:10"), Found::Left(n) if n > 500));
     assert!(!numbers.ran && numbers.best().is_none());
+}
+
+/// Two globals that show the same, as a hero and a copy for the screen do, and how to read them.
+fn two_globals() -> Numbers {
+    serde_json::from_value(json!({
+        "shown": ["70", "65"],
+        "places": [
+            {"global": 16, "offset": 0, "type": "i32", "moved": true},
+            {"global": 32, "offset": 0, "type": "i32", "moved": true}
+        ]
+    }))
+    .unwrap()
+}
+
+fn holding(first: u64, second: u64) -> impl Fn(u64) -> Option<[u8; 8]> {
+    move |address| match address {
+        a if a == PROGRAM + 16 => Some(first.to_le_bytes()),
+        a if a == PROGRAM + 32 => Some(second.to_le_bytes()),
+        _ => None,
+    }
+}
+
+#[test]
+fn of_two_places_that_show_the_same_the_saved_one_counts() {
+    let known = known(None);
+    let mut numbers = two_globals();
+    let same = holding(65, 65);
+    assert_eq!(numbers.open(&at(&[], &same)), [PROGRAM + 16, PROGRAM + 32]);
+    assert!(numbers.ambiguous());
+    // A place that is no candidate changes nothing.
+    let other = [(PROGRAM + 48, ValueType::I32)];
+    assert_eq!(numbers.saved_from(&at(&[], &same), &other), 0);
+    assert!(numbers.ambiguous());
+    // Two bytes that looked like four are read as two from here on.
+    let saved = [(PROGRAM + 32, ValueType::I16)];
+    assert_eq!(numbers.saved_from(&at(&[], &same), &saved), 1);
+    assert!(
+        numbers.open(&at(&[], &same)).is_empty(),
+        "nothing is left to ask"
+    );
+    let sure = numbers.sure().expect("one counts").clone();
+    assert_eq!((sure.global, sure.value), (Some(32), ValueType::I16));
+    // The copy may fall behind. It may not take over.
+    let behind = holding(65, 9 << 16 | 50);
+    numbers.look(&known, &at(&[], &behind), "50").unwrap();
+    assert_eq!(numbers.sure().unwrap().global, Some(32));
+    let mut numbers = two_globals();
+    numbers.saved_from(&at(&[], &same), &saved);
+    let found = numbers.look(&known, &at(&[], &holding(40, 41)), "40");
+    assert!(matches!(found, Ok(Found::Nowhere(_))));
+    assert!(numbers.sure().is_none());
+}
+
+#[test]
+fn a_save_with_both_places_settles_nothing() {
+    let mut numbers = two_globals();
+    let same = holding(65, 65);
+    let both = [16, 32].map(|g| (PROGRAM + g, ValueType::I32));
+    assert_eq!(numbers.saved_from(&at(&[], &same), &both), 2);
+    assert!(numbers.ambiguous() && numbers.sure().is_none());
+}
+
+#[test]
+fn of_several_ways_to_one_place_the_one_from_the_nearest_object_comes_first() {
+    let known = known(None);
+    let mut numbers: Numbers = serde_json::from_value(json!({
+        "shown": ["70", "65"], "restarted": true,
+        "places": [
+            {"global": 16, "steps": [], "offset": 44, "type": "i32", "moved": true},
+            {"global": 24, "steps": [0], "offset": 4, "type": "i32", "moved": true}
+        ]
+    }))
+    .unwrap();
+    let read = |address| {
+        let value: u64 = match address {
+            a if a == PROGRAM + 16 => 100,
+            a if a == PROGRAM + 24 => 500,
+            500 => 140,
+            144 => 50,
+            _ => return None,
+        };
+        Some(value.to_le_bytes())
+    };
+    numbers.look(&known, &at(&[], &read), "50").unwrap();
+    assert!(numbers.same_field);
+    assert_eq!(numbers.sure().unwrap().global, Some(24));
+}
+
+#[test]
+fn a_place_that_is_found_twice_stays_one_and_keeps_what_is_known() {
+    let mut numbers = two_globals();
+    let spots = vec![numbers.places.pop().unwrap()];
+    numbers.take_in(&["65".into()], numbers.places.clone());
+    assert_eq!((numbers.places.len(), numbers.shown.len()), (1, 2));
+    assert!(numbers.sure().is_some());
+    numbers.take_in(&["65".into()], spots);
+    assert_eq!((numbers.places.len(), numbers.shown.len()), (2, 1));
 }
 
 #[test]

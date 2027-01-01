@@ -216,6 +216,16 @@ pub(super) struct Met {
     frames: Vec<Frame>,
 }
 
+impl Met {
+    pub(super) fn cell(&self) -> super::saves::Cell {
+        super::saves::Cell {
+            number: self.number,
+            at: self.at,
+            held: self.held,
+        }
+    }
+}
+
 /// Cells kept for one run.
 const MOST_MET: usize = 256;
 /// Largest file that is read from the disk.
