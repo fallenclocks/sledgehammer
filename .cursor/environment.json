@@ -1,0 +1,6 @@
+{
+  "platform": "windows",
+  "baseInstall": "Set-Location C:\\Windows\\Temp; if (-not (Test-Path 'C:\\agent\\repos\\sledgehammer\\.cursor\\base-install.ps1')) { throw 'missing C:\\agent\\repos\\sledgehammer\\.cursor\\base-install.ps1' }; powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\\agent\\repos\\sledgehammer\\.cursor\\base-install.ps1'",
+  "install": "if (-not (Test-Path 'C:\\agent\\repos\\sledgehammer')) { throw 'sledgehammer checkout missing' }; Set-Location 'C:\\agent\\repos\\sledgehammer'; powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\\agent\\repos\\sledgehammer\\.cursor\\install.ps1'",
+  "start": ""
+}
